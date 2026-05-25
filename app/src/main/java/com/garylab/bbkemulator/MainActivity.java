@@ -1,0 +1,2389 @@
+package com.garylab.bbkemulator;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
+import android.util.Log;
+import android.view.Choreographer;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+
+public final class MainActivity extends Activity {
+    private static final int REQUEST_OPEN_ROM = 1001;
+    private static final int REQUEST_OPEN_DISK = 1002;
+    private static final long RENDER_DELAY_MS = 20;
+    private static final long EMULATION_FRAME_NS = 20_000_000L;
+    private static final float SB2K_REQUESTED_FRAME_RATE = 50f;
+    private static final int MACHINE_BBK = 0;
+    private static final int MACHINE_SB2K = 1;
+    private static final int AUDIO_SOURCE_APU = 0;
+    private static final int AUDIO_SOURCE_LPC = 1;
+    private static final int AUDIO_SOURCE_DAC = 2;
+    private static final long SB2K_AUDIO_PREROLL_MS = 180;
+    private static final long SB2K_AUDIO_PREROLL_POLL_MS = 5;
+    private static final String TAG_AUDIO = "BBKAudio";
+
+    private static final DeviceProfile BBK_PROFILE = new DeviceProfile(
+            MACHINE_BBK,
+            "BBK Emulator",
+            "bbk-img-pack",
+            "bbk_bios10.nes",
+            R.drawable.app_icon,
+            "步步高软驱一号复刻版",
+            "步步高软驱一号学生电脑是90年代国内教育电子市场的代表性设备之一，"
+                    + "它结合了基础计算机操作与学习功能，旨在帮助学生接触信息技术并辅助学科学习，"
+                    + "同时推动了计算机教育普及，降低了学习门槛。谨以此机致敬前辈开发者们！");
+    private static final DeviceProfile SB2K_PROFILE = new DeviceProfile(
+            MACHINE_SB2K,
+            "SB2K",
+            "sb2k-img-pack",
+            "SB2K_BIOS.NES",
+            R.drawable.sb2k_icon,
+            "小霸王 SB2K 学习机",
+            "SB2K 是小霸王学习机系列中具有独立硬件特征的一台机器，"
+                    + "本入口复用同一套模拟器操作界面，并切换到底层 SB2K BIOS、软驱镜像与机器核心。");
+
+    private static final int JOY_A = 1;
+    private static final int JOY_B = 1 << 1;
+    private static final int JOY_SELECT = 1 << 2;
+    private static final int JOY_START = 1 << 3;
+    private static final int JOY_UP = 1 << 4;
+    private static final int JOY_DOWN = 1 << 5;
+    private static final int JOY_LEFT = 1 << 6;
+    private static final int JOY_RIGHT = 1 << 7;
+
+    private static final int MODE_GAMEPAD = 0;
+    private static final int MODE_KEYBOARD = 1;
+    private static final int MODE_MOUSE = 2;
+
+    private static final int MOUSE_LEFT = 1;
+    private static final int MOUSE_RIGHT = 1 << 1;
+    private static final int MOUSE_MIDDLE = 1 << 2;
+    private static final long MOUSE_TAP_CLICK_MS = 70;
+
+    static {
+        System.loadLibrary("bbk_native");
+    }
+
+    private static native String nativeStatus();
+    private static native int nativeLoadMachinePath(int machine, String romPath, String diskPath);
+    private static native void nativeUnload();
+    private static native boolean nativeStepFrame();
+    private static native int nativeFrameWidth();
+    private static native int nativeFrameHeight();
+    private static native boolean nativeIsLoaded();
+    private static native void nativeSetJoypad(int player, int mask);
+    private static native void nativeSetKey(int usage, boolean pressed);
+    private static native void nativeSetMouse(int buttons, int dx, int dy);
+    private static native int nativeAudioSampleRate();
+    private static native int nativeReadAudio(int source, short[] target, int maxSamples);
+    private static native String nativeDebugStats();
+    private static native long nativeFrameSerial();
+    private static native String nativeLastError();
+    private static native boolean nativeReadFrame(int[] target);
+    private static native boolean nativeDiskAccess();
+    private static native boolean nativeDiskDirty();
+    private static native boolean nativeSaveDiskImage();
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private EmulatorView emulatorView;
+    private GamepadView gamepadView;
+    private InputModeButton modeButton;
+    private DiskLedView diskLedView;
+    private DiskSaveButton diskSaveButton;
+    private LinearLayout topBar;
+    private AudioOutput audioOutput;
+    private DeviceProfile currentDevice = BBK_PROFILE;
+    private String currentRomPath;
+    private String currentDiskPath;
+    private int joypadMask;
+    private int inputMode = MODE_KEYBOARD;
+    private int mouseButtons;
+    private float lastMouseX;
+    private float lastMouseY;
+    private float mouseDownX;
+    private float mouseDownY;
+    private boolean mouseTracking;
+    private boolean mouseTapCandidate;
+    private boolean syntheticMouseClickActive;
+    private boolean activityResumed;
+    private boolean emulatorUiActive;
+    private volatile boolean running;
+    private Thread emulationThread;
+    private long nextSb2kIndicatorMs;
+
+    private static final class DeviceProfile {
+        final int machine;
+        final String name;
+        final String assetDir;
+        final String biosAsset;
+        final int iconResId;
+        final String launcherTitle;
+        final String launcherAbout;
+
+        DeviceProfile(int machine, String name, String assetDir, String biosAsset,
+                      int iconResId, String launcherTitle, String launcherAbout) {
+            this.machine = machine;
+            this.name = name;
+            this.assetDir = assetDir;
+            this.biosAsset = biosAsset;
+            this.iconResId = iconResId;
+            this.launcherTitle = launcherTitle;
+            this.launcherAbout = launcherAbout;
+        }
+    }
+
+    private final Runnable frameTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!running || emulatorView == null || diskLedView == null || diskSaveButton == null) {
+                return;
+            }
+
+            if (nativeIsLoaded()) {
+                emulatorView.refreshFromNative();
+                diskLedView.setActive(nativeDiskAccess());
+                diskSaveButton.setDirty(nativeDiskDirty());
+            } else {
+                diskLedView.setActive(false);
+                diskSaveButton.setDirty(false);
+            }
+            handler.postDelayed(this, RENDER_DELAY_MS);
+        }
+    };
+
+    private final Runnable mouseTapRelease = () -> {
+        syntheticMouseClickActive = false;
+        mouseButtons &= ~MOUSE_LEFT;
+        nativeSetMouse(mouseButtons, 0, 0);
+        if (gamepadView != null) gamepadView.invalidate();
+    };
+
+    private final Choreographer.FrameCallback sb2kFrameTick = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            if (!running || currentDevice.machine != MACHINE_SB2K
+                    || emulatorView == null || diskLedView == null || diskSaveButton == null) {
+                return;
+            }
+
+            if (nativeIsLoaded()) {
+                emulatorView.refreshFromNative(true);
+                long now = SystemClock.uptimeMillis();
+                if (now >= nextSb2kIndicatorMs) {
+                    diskLedView.setActive(nativeDiskAccess());
+                    diskSaveButton.setDirty(nativeDiskDirty());
+                    nextSb2kIndicatorMs = now + 100;
+                }
+            } else {
+                diskLedView.setActive(false);
+                diskSaveButton.setDirty(false);
+                nextSb2kIndicatorMs = 0;
+            }
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        hideSystemBars();
+
+        showHome();
+        handleLaunchIntent(getIntent());
+    }
+
+    private void showHome() {
+        stopEmulatorRuntime();
+        clearInputState();
+        nativeUnload();
+        currentRomPath = null;
+        currentDiskPath = null;
+        setPreferredRefreshRate(0f);
+        emulatorUiActive = false;
+        emulatorView = null;
+        gamepadView = null;
+        modeButton = null;
+        diskLedView = null;
+        diskSaveButton = null;
+        topBar = null;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setBackgroundColor(0xFF101418);
+        root.setPadding(dp(24), dp(52), dp(24), dp(24));
+
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.HORIZONTAL);
+        grid.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams gridParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        gridParams.topMargin = dp(96);
+        root.addView(grid, gridParams);
+
+        LinearLayout bbkItem = makeHomeIcon(BBK_PROFILE.name, BBK_PROFILE.iconResId);
+        bbkItem.setOnClickListener(v -> showDeviceEmulator(BBK_PROFILE, true));
+        grid.addView(bbkItem, new LinearLayout.LayoutParams(dp(128), dp(184)));
+
+        LinearLayout sb2kItem = makeHomeIcon(SB2K_PROFILE.name, SB2K_PROFILE.iconResId);
+        sb2kItem.setOnClickListener(v -> showDeviceEmulator(SB2K_PROFILE, true));
+        LinearLayout.LayoutParams sb2kParams = new LinearLayout.LayoutParams(dp(128), dp(184));
+        sb2kParams.leftMargin = dp(16);
+        grid.addView(sb2kItem, sb2kParams);
+
+        setContentView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        applyRequestedFrameRate(root, 0f);
+        applyHomeSafeAreaInsets(root);
+    }
+
+    private LinearLayout makeHomeIcon(String label, int iconResId) {
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.VERTICAL);
+        item.setGravity(Gravity.CENTER_HORIZONTAL);
+        item.setClickable(true);
+        item.setFocusable(true);
+        item.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(iconResId);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setAdjustViewBounds(false);
+        icon.setContentDescription(label);
+        item.addView(icon, new LinearLayout.LayoutParams(dp(116), dp(142)));
+
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextColor(0xFFEAF0F4);
+        name.setTextSize(14);
+        name.setGravity(Gravity.CENTER);
+        name.setMaxLines(2);
+        name.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        nameParams.topMargin = dp(10);
+        item.addView(name, nameParams);
+        return item;
+    }
+
+    private void applyHomeSafeAreaInsets(LinearLayout root) {
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int safeTop = dp(52);
+            int safeBottom = dp(24);
+            if (android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                safeTop = Math.max(safeTop,
+                        Math.min(insets.getDisplayCutout().getSafeInsetTop() + dp(24), dp(80)));
+                safeBottom = Math.max(safeBottom,
+                        insets.getDisplayCutout().getSafeInsetBottom() + dp(16));
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
+                safeBottom = Math.max(safeBottom, nav.bottom + dp(16));
+            }
+            root.setPadding(dp(24), safeTop, dp(24), safeBottom);
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
+
+    private void showBbkEmulator(boolean showLauncherIfNeeded) {
+        if (emulatorUiActive) {
+            startEmulatorRuntime();
+            if (showLauncherIfNeeded && currentRomPath == null) {
+                handler.post(this::showLauncher);
+            }
+            return;
+        }
+
+        emulatorView = new EmulatorView(this);
+        emulatorView.setOnTouchListener((v, event) -> {
+            if (inputMode != MODE_MOUSE) return false;
+            handleMouseTouch(event, 1f);
+            return true;
+        });
+        gamepadView = new GamepadView(this);
+
+        Button openButton = makeToolbarButton("ROM");
+        openButton.setOnClickListener(v -> confirmDiskSafe(this::openRomPicker));
+
+        Button diskButton = makeToolbarButton("DISK");
+        diskButton.setOnClickListener(v -> openDiskPicker());
+
+        diskLedView = new DiskLedView(this);
+        diskSaveButton = new DiskSaveButton(this);
+        diskSaveButton.setVisibility(View.GONE);
+        diskSaveButton.setOnClickListener(v -> saveDiskImage());
+
+        modeButton = new InputModeButton(this);
+        modeButton.setMode(inputMode);
+        modeButton.setAlpha(0.58f);
+        modeButton.setOnClickListener(v -> cycleInputMode());
+
+        LinearLayout bar = new LinearLayout(this);
+        topBar = bar;
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        bar.setBackgroundColor(0xF00B0F12);
+        bar.addView(diskButton, new LinearLayout.LayoutParams(dp(72), dp(42)));
+        LinearLayout.LayoutParams romParams = new LinearLayout.LayoutParams(dp(72), dp(42));
+        romParams.leftMargin = dp(8);
+        bar.addView(openButton, romParams);
+        LinearLayout.LayoutParams ledParams = new LinearLayout.LayoutParams(dp(42), dp(32));
+        ledParams.leftMargin = dp(8);
+        bar.addView(diskLedView, ledParams);
+        LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(dp(34), dp(32));
+        saveParams.leftMargin = dp(2);
+        bar.addView(diskSaveButton, saveParams);
+        View spacer = new View(this);
+        bar.addView(spacer, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(dp(42), dp(32));
+        modeParams.leftMargin = dp(10);
+        bar.addView(modeButton, modeParams);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.BLACK);
+        root.addView(bar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(74)));
+        root.addView(emulatorView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(gamepadView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(220)));
+
+        setContentView(root, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        applyRequestedFrameRate(root,
+                currentDevice.machine == MACHINE_SB2K ? SB2K_REQUESTED_FRAME_RATE : 0f);
+        applySafeAreaInsets(root, bar);
+        root.setFocusableInTouchMode(true);
+        root.requestFocus();
+
+        emulatorUiActive = true;
+        startEmulatorRuntime();
+        if (showLauncherIfNeeded && currentRomPath == null) {
+            handler.post(this::showLauncher);
+        }
+    }
+
+    private void showDeviceEmulator(DeviceProfile profile, boolean showLauncherIfNeeded) {
+        if (currentDevice != profile) {
+            stopEmulatorRuntime();
+            clearInputState();
+            nativeUnload();
+            currentDevice = profile;
+            if (showLauncherIfNeeded) {
+                currentRomPath = null;
+                currentDiskPath = null;
+            }
+            if (profile.machine == MACHINE_SB2K) {
+                inputMode = MODE_KEYBOARD;
+                if (modeButton != null) modeButton.setMode(inputMode);
+                if (gamepadView != null) gamepadView.setMode(inputMode);
+            }
+        }
+        setPreferredRefreshRate(profile.machine == MACHINE_SB2K ? preferredSb2kRefreshRate() : 0f);
+        showBbkEmulator(showLauncherIfNeeded);
+    }
+
+    private void clearInputState() {
+        handler.removeCallbacks(mouseTapRelease);
+        joypadMask = 0;
+        mouseButtons = 0;
+        mouseTracking = false;
+        mouseTapCandidate = false;
+        syntheticMouseClickActive = false;
+        if (gamepadView != null) gamepadView.releaseKeys();
+        nativeSetJoypad(0, 0);
+        nativeSetMouse(0, 0, 0);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleLaunchIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        startEmulatorRuntime();
+    }
+
+    @Override
+    protected void onPause() {
+        activityResumed = false;
+        stopEmulatorRuntime();
+        super.onPause();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (emulatorUiActive) {
+            confirmDiskSafe(this::showHome);
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    private void startEmulatorRuntime() {
+        if (!activityResumed || !emulatorUiActive || emulatorView == null || running) {
+            return;
+        }
+        audioOutput = new AudioOutput(currentDevice.machine);
+        audioOutput.start();
+        running = true;
+        startEmulationThread();
+        if (currentDevice.machine == MACHINE_SB2K) {
+            nextSb2kIndicatorMs = 0;
+            Choreographer.getInstance().postFrameCallback(sb2kFrameTick);
+        } else {
+            handler.post(frameTick);
+        }
+    }
+
+    private void stopEmulatorRuntime() {
+        running = false;
+        handler.removeCallbacks(frameTick);
+        handler.removeCallbacks(mouseTapRelease);
+        Choreographer.getInstance().removeFrameCallback(sb2kFrameTick);
+        stopEmulationThread();
+        if (audioOutput != null) {
+            audioOutput.stop();
+            audioOutput = null;
+        }
+    }
+
+    private void setPreferredRefreshRate(float refreshRate) {
+        Window window = getWindow();
+        WindowManager.LayoutParams params = window.getAttributes();
+        if (params.preferredRefreshRate == refreshRate) {
+            return;
+        }
+        params.preferredRefreshRate = refreshRate;
+        window.setAttributes(params);
+    }
+
+    private float preferredSb2kRefreshRate() {
+        if (android.os.Build.VERSION.SDK_INT < 23) {
+            return 0f;
+        }
+        Display display = getWindowManager().getDefaultDisplay();
+        if (display == null) {
+            return 0f;
+        }
+        float best = 0f;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            float rate = mode.getRefreshRate();
+            if (rate > best) {
+                best = rate;
+            }
+        }
+        return best >= 60f ? best : 0f;
+    }
+
+    private void applyRequestedFrameRate(View root, float frameRate) {
+        if (android.os.Build.VERSION.SDK_INT < 35) {
+            return;
+        }
+        float request = frameRate > 0f
+                ? frameRate
+                : View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE;
+        root.setRequestedFrameRate(request);
+        if (emulatorView != null) {
+            emulatorView.setRequestedFrameRate(request);
+        }
+        if (gamepadView != null) {
+            gamepadView.setRequestedFrameRate(request);
+        }
+        if (topBar != null) {
+            topBar.setRequestedFrameRate(request);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if ((requestCode != REQUEST_OPEN_ROM && requestCode != REQUEST_OPEN_DISK)
+                || resultCode != RESULT_OK || data == null) {
+            return;
+        }
+
+        Uri uri = data.getData();
+        if (uri == null) return;
+
+        try {
+            if (requestCode == REQUEST_OPEN_ROM) {
+                File romFile = copyUriToPrivateFile(uri, "selected.nes");
+                currentRomPath = romFile.getAbsolutePath();
+                loadCurrentSelection();
+            } else {
+                File diskFile = copyUriToPrivateFile(uri, "selected.img");
+                currentDiskPath = diskFile.getAbsolutePath();
+                if (currentRomPath != null) {
+                    loadCurrentSelection();
+                } else {
+                    showMessage("Disk selected. Open a ROM to boot with it.");
+                }
+            }
+        } catch (Exception e) {
+            showMessage(e.getMessage());
+        }
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (!emulatorUiActive) {
+            return super.onKeyDown(keyCode, event);
+        }
+        int bit = inputMode == MODE_GAMEPAD ? joyBitForKey(keyCode) : 0;
+        if (bit != 0) {
+            setJoyBit(bit, true);
+            return true;
+        }
+        int usage = hidUsageForKey(keyCode);
+        if (usage >= 0) {
+            nativeSetKey(usage, true);
+            if (gamepadView != null) gamepadView.setHardwareKey(usage, true);
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (!emulatorUiActive) {
+            return super.onKeyUp(keyCode, event);
+        }
+        int bit = inputMode == MODE_GAMEPAD ? joyBitForKey(keyCode) : 0;
+        if (bit != 0) {
+            setJoyBit(bit, false);
+            return true;
+        }
+        int usage = hidUsageForKey(keyCode);
+        if (usage >= 0) {
+            nativeSetKey(usage, false);
+            if (gamepadView != null) gamepadView.setHardwareKey(usage, false);
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
+    }
+
+    private Button makeToolbarButton(String label) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setPadding(0, 0, 0, 0);
+        return button;
+    }
+
+    private void applySafeAreaInsets(LinearLayout root, LinearLayout bar) {
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int safeTop = dp(14);
+            int safeBottom = dp(12);
+            if (android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                safeTop = Math.max(safeTop,
+                        Math.min(insets.getDisplayCutout().getSafeInsetTop(), dp(34)));
+                safeBottom = Math.max(safeBottom, insets.getDisplayCutout().getSafeInsetBottom());
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
+                safeBottom = Math.max(safeBottom, nav.bottom);
+            }
+            bar.setPadding(dp(10), dp(6) + safeTop, dp(10), dp(6));
+            ViewGroup.LayoutParams barParams = bar.getLayoutParams();
+            if (barParams != null) {
+                int targetHeight = dp(54) + safeTop;
+                if (barParams.height != targetHeight) {
+                    barParams.height = targetHeight;
+                    bar.setLayoutParams(barParams);
+                }
+            }
+            if (gamepadView != null) {
+                gamepadView.setSafeBottom(safeBottom);
+            }
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
+
+    private void showLauncher() {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(14), dp(16), dp(8));
+
+        TextView title = new TextView(this);
+        title.setText(currentDevice.launcherTitle);
+        title.setTextSize(22);
+        title.setTextColor(Color.WHITE);
+        title.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.addView(title, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView about = new TextView(this);
+        about.setText(currentDevice.launcherAbout);
+        about.setTextSize(13);
+        about.setTextColor(0xFFE4E8EE);
+        about.setLineSpacing(dp(2), 1.02f);
+        about.setPadding(0, dp(10), 0, dp(10));
+        content.addView(about);
+
+        RetroComputerView retroView = new RetroComputerView(this);
+        LinearLayout.LayoutParams retroParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(118));
+        retroParams.topMargin = dp(2);
+        retroParams.bottomMargin = dp(4);
+        content.addView(retroView, retroParams);
+
+        TextView credits = new TextView(this);
+        credits.setText("作者：GaryLee\n"
+                + "特别致谢：钳工\n"
+                + "鸣谢：BaNuI、重庆仔、轻舞飘扬、VB 步步高、富安华科电子、STAR、"
+                + "汤圆、花生壳、天の邪鬼、惊风");
+        credits.setTextSize(12);
+        credits.setTextColor(0xFFB8C0CC);
+        credits.setLineSpacing(dp(2), 1.0f);
+        credits.setPadding(0, dp(12), 0, dp(2));
+        content.addView(credits);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER);
+        actions.setPadding(0, dp(12), 0, 0);
+        Button bundledButton = makeLauncherButton("选择内置磁盘");
+        Button externalButton = makeLauncherButton("外部磁盘");
+        Button biosButton = makeLauncherButton("仅启动 BIOS");
+        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(
+                0, dp(42), 1f);
+        actions.addView(bundledButton, actionParams);
+        LinearLayout.LayoutParams externalParams = new LinearLayout.LayoutParams(
+                0, dp(42), 1f);
+        externalParams.leftMargin = dp(6);
+        actions.addView(externalButton, externalParams);
+        LinearLayout.LayoutParams biosParams = new LinearLayout.LayoutParams(
+                0, dp(42), 1f);
+        biosParams.leftMargin = dp(6);
+        actions.addView(biosButton, biosParams);
+        content.addView(actions);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+
+        final AlertDialog[] dialogHolder = new AlertDialog[1];
+        View.OnClickListener dismissLauncher = v -> {
+            if (dialogHolder[0] != null) dialogHolder[0].dismiss();
+        };
+        content.setClickable(true);
+        content.setOnClickListener(dismissLauncher);
+        scroll.setClickable(true);
+        scroll.setOnClickListener(dismissLauncher);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(scroll)
+                .create();
+        dialogHolder[0] = dialog;
+        dialog.setCanceledOnTouchOutside(true);
+        bundledButton.setOnClickListener(v -> {
+            dialog.dismiss();
+            openDiskPicker();
+        });
+        externalButton.setOnClickListener(v -> {
+            dialog.dismiss();
+            openExternalDiskPicker();
+        });
+        biosButton.setOnClickListener(v -> {
+            dialog.dismiss();
+            loadBundledBiosOnly();
+        });
+        dialog.show();
+    }
+
+    private Button makeLauncherButton(String label) {
+        Button button = new Button(this);
+        button.setText(label);
+        button.setAllCaps(false);
+        button.setTextSize(12);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setPadding(dp(2), 0, dp(2), 0);
+        return button;
+    }
+
+    private void loadBundledBiosOnly() {
+        try {
+            currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+            currentDiskPath = null;
+            loadCurrentSelection();
+        } catch (Exception e) {
+            showMessage(e.getMessage());
+        }
+    }
+
+    private void openRomPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQUEST_OPEN_ROM);
+    }
+
+    private void openDiskPicker() {
+        confirmDiskSafe(this::showDiskPicker);
+    }
+
+    private void showDiskPicker() {
+        try {
+            String[] names = getAssets().list(currentDevice.assetDir);
+            ArrayList<String> images = new ArrayList<>();
+            if (names != null) {
+                for (String name : names) {
+                    String lower = name.toLowerCase(Locale.US);
+                    if (lower.endsWith(".img")
+                            || lower.endsWith(".ima")
+                            || lower.endsWith(".imz")) {
+                        images.add(name);
+                    }
+                }
+            }
+            Collections.sort(images);
+            images.add("Open external file...");
+            String[] choices = images.toArray(new String[0]);
+            new AlertDialog.Builder(this)
+                    .setTitle(currentDevice.name + " disk image")
+                    .setItems(choices, (dialog, which) -> {
+                        String choice = choices[which];
+                        if ("Open external file...".equals(choice)) {
+                            openExternalDiskPickerUnchecked();
+                        } else {
+                            loadBundledDisk(choice);
+                        }
+                    })
+                    .show();
+        } catch (Exception e) {
+            showMessage(e.getMessage());
+            openExternalDiskPickerUnchecked();
+        }
+    }
+
+    private void openExternalDiskPicker() {
+        confirmDiskSafe(this::openExternalDiskPickerUnchecked);
+    }
+
+    private void openExternalDiskPickerUnchecked() {
+        if (currentRomPath == null) {
+            try {
+                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+            } catch (Exception e) {
+                showMessage(e.getMessage());
+            }
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQUEST_OPEN_DISK);
+    }
+
+    private void loadCurrentSelection() {
+        int result = nativeLoadMachinePath(currentDevice.machine, currentRomPath, currentDiskPath);
+        if (result == 0) {
+            nativeStepFrame();
+            emulatorView.refreshFromNative();
+            diskSaveButton.setDirty(nativeDiskDirty());
+        } else {
+            showMessage(nativeLastError());
+        }
+    }
+
+    private void loadBundledDisk(String diskName) {
+        try {
+            if (currentRomPath == null) {
+                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+            }
+            currentDiskPath = copyAssetToPrivateFile(diskName).getAbsolutePath();
+            loadCurrentSelection();
+        } catch (Exception e) {
+            showMessage(e.getMessage());
+        }
+    }
+
+    private void confirmDiskSafe(Runnable action) {
+        if (!nativeIsLoaded() || !nativeDiskDirty()) {
+            action.run();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("软盘镜像已修改")
+                .setMessage("是否先保存当前软盘镜像？")
+                .setPositiveButton("保存并继续", (dialog, which) -> {
+                    if (nativeSaveDiskImage()) {
+                        diskSaveButton.setDirty(false);
+                        action.run();
+                    } else {
+                        showMessage(nativeLastError());
+                    }
+                })
+                .setNegativeButton("不保存", (dialog, which) -> {
+                    diskSaveButton.setDirty(false);
+                    action.run();
+                })
+                .setNeutralButton("取消", null)
+                .show();
+    }
+
+    private void saveDiskImage() {
+        if (nativeSaveDiskImage()) {
+            diskSaveButton.setDirty(nativeDiskDirty());
+        }
+        showMessage(nativeLastError());
+    }
+
+    private void showMessage(String message) {
+        if (message == null || message.isEmpty()) return;
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    private void handleLaunchIntent(Intent intent) {
+        if (intent == null) return;
+        String romPath = intent.getStringExtra("romPath");
+        String diskPath = intent.getStringExtra("diskPath");
+        if (romPath == null) return;
+
+        currentRomPath = romPath;
+        currentDiskPath = diskPath;
+        int machine = intent.getIntExtra("machine", MACHINE_BBK);
+        showDeviceEmulator(machine == MACHINE_SB2K ? SB2K_PROFILE : BBK_PROFILE, false);
+        loadCurrentSelection();
+    }
+
+    private File copyUriToPrivateFile(Uri uri, String fileName) throws Exception {
+        File dir = new File(getFilesDir(), "imports");
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IllegalStateException("Unable to create import directory.");
+        }
+
+        File outFile = new File(dir, fileName);
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(outFile)) {
+            if (in == null) throw new IllegalStateException("Unable to open selected file.");
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+        }
+        return outFile;
+    }
+
+    private File copyAssetToPrivateFile(String assetName) throws Exception {
+        File dir = new File(new File(getFilesDir(), "bundled"), currentDevice.assetDir);
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IllegalStateException("Unable to create bundled asset directory.");
+        }
+
+        String lower = assetName.toLowerCase(Locale.US);
+        if (lower.endsWith(".imz")) {
+            return extractZipAssetToPrivateFile(assetName, dir);
+        }
+
+        File outFile = new File(dir, assetName);
+        if (outFile.exists() && outFile.length() > 0) {
+            return outFile;
+        }
+
+        try (InputStream in = getAssets().open(currentDevice.assetDir + "/" + assetName);
+             FileOutputStream out = new FileOutputStream(outFile)) {
+            copyStream(in, out);
+        }
+        return outFile;
+    }
+
+    private File extractZipAssetToPrivateFile(String assetName, File dir) throws Exception {
+        String baseName = assetName.substring(0, assetName.length() - 4);
+        File outFile = new File(dir, baseName + ".img");
+        if (outFile.exists() && outFile.length() > 0) {
+            return outFile;
+        }
+
+        try (ZipInputStream zip = new ZipInputStream(
+                getAssets().open(currentDevice.assetDir + "/" + assetName))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                try (FileOutputStream out = new FileOutputStream(outFile)) {
+                    copyStream(zip, out);
+                }
+                return outFile;
+            }
+        }
+        throw new IllegalStateException("No disk image found in " + assetName + ".");
+    }
+
+    private void copyStream(InputStream in, FileOutputStream out) throws Exception {
+        byte[] buffer = new byte[64 * 1024];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+    }
+
+    private int joyBitForKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_W:
+                return JOY_UP;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_S:
+                return JOY_DOWN;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_A:
+                return JOY_LEFT;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_D:
+                return JOY_RIGHT;
+            case KeyEvent.KEYCODE_SPACE:
+            case KeyEvent.KEYCODE_BUTTON_A:
+                return JOY_A;
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+            case KeyEvent.KEYCODE_SHIFT_RIGHT:
+            case KeyEvent.KEYCODE_BUTTON_B:
+                return JOY_B;
+            case KeyEvent.KEYCODE_TAB:
+            case KeyEvent.KEYCODE_BUTTON_SELECT:
+                return JOY_SELECT;
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_BUTTON_START:
+                return JOY_START;
+            default:
+                return 0;
+        }
+    }
+
+    private void setJoyBit(int bit, boolean pressed) {
+        if (pressed) {
+            joypadMask |= bit;
+        } else {
+            joypadMask &= ~bit;
+        }
+        nativeSetJoypad(0, joypadMask);
+        if (gamepadView != null) {
+            gamepadView.setMask(joypadMask);
+        }
+    }
+
+    private void cycleInputMode() {
+        inputMode = (inputMode + 1) % 3;
+        if (modeButton != null) {
+            modeButton.setMode(inputMode);
+        }
+        if (gamepadView != null) {
+            gamepadView.setMode(inputMode);
+        }
+        releasePanelKeys();
+        if (inputMode != MODE_GAMEPAD && joypadMask != 0) {
+            joypadMask = 0;
+            nativeSetJoypad(0, 0);
+        }
+        if (inputMode != MODE_MOUSE) {
+            mouseButtons = 0;
+            mouseTracking = false;
+            nativeSetMouse(0, 0, 0);
+        }
+    }
+
+    private void releasePanelKeys() {
+        if (gamepadView != null) gamepadView.releaseKeys();
+    }
+
+    private void startEmulationThread() {
+        if (emulationThread != null) return;
+        final boolean sb2kMode = currentDevice.machine == MACHINE_SB2K;
+        emulationThread = new Thread(() -> {
+            if (sb2kMode) {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+            }
+            long nextFrame = System.nanoTime();
+            while (running) {
+                if (nativeIsLoaded()) {
+                    nativeStepFrame();
+                    nextFrame += EMULATION_FRAME_NS;
+                    long sleepNs = nextFrame - System.nanoTime();
+                    if (sleepNs > 0) {
+                        sleepForNanos(sleepNs);
+                    } else {
+                        nextFrame = System.nanoTime();
+                    }
+                } else {
+                    sleepForNanos(EMULATION_FRAME_NS);
+                    nextFrame = System.nanoTime();
+                }
+            }
+        }, "BBKEmulation");
+        emulationThread.start();
+    }
+
+    private void stopEmulationThread() {
+        Thread thread = emulationThread;
+        emulationThread = null;
+        if (thread == null) return;
+        try {
+            thread.join(500);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void sleepForNanos(long nanos) {
+        if (nanos <= 0) return;
+        try {
+            long millis = nanos / 1_000_000L;
+            int extraNanos = (int) (nanos % 1_000_000L);
+            Thread.sleep(millis, extraNanos);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private boolean handleMouseTouch(MotionEvent event, float sensitivity) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            handler.removeCallbacks(mouseTapRelease);
+            if (syntheticMouseClickActive) {
+                syntheticMouseClickActive = false;
+                mouseButtons &= ~MOUSE_LEFT;
+            }
+            mouseTracking = true;
+            lastMouseX = event.getX(0);
+            lastMouseY = event.getY(0);
+            mouseDownX = lastMouseX;
+            mouseDownY = lastMouseY;
+            mouseTapCandidate = action == MotionEvent.ACTION_DOWN && mouseButtons == 0;
+            // Moving the pointer must not imply a click; mouse buttons are handled separately.
+            nativeSetMouse(mouseButtons, 0, 0);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_MOVE && mouseTracking) {
+            float x = event.getX(0);
+            float y = event.getY(0);
+            int dx = Math.round((x - lastMouseX) * sensitivity);
+            int dy = Math.round((y - lastMouseY) * sensitivity);
+            lastMouseX = x;
+            lastMouseY = y;
+            float tapSlop = dp(8);
+            if (Math.abs(x - mouseDownX) > tapSlop || Math.abs(y - mouseDownY) > tapSlop) {
+                mouseTapCandidate = false;
+            }
+            nativeSetMouse(mouseButtons, dx, dy);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+                || action == MotionEvent.ACTION_CANCEL) {
+            boolean tapClick = action == MotionEvent.ACTION_UP && mouseTapCandidate && mouseButtons == 0;
+            mouseTracking = false;
+            mouseTapCandidate = false;
+            if (tapClick) {
+                mouseButtons |= MOUSE_LEFT;
+                syntheticMouseClickActive = true;
+                nativeSetMouse(mouseButtons, 0, 0);
+                if (gamepadView != null) gamepadView.invalidate();
+                handler.postDelayed(mouseTapRelease, MOUSE_TAP_CLICK_MS);
+            } else {
+                nativeSetMouse(mouseButtons, 0, 0);
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private void setMouseButton(int button, boolean pressed) {
+        if (pressed) {
+            mouseButtons |= button;
+        } else {
+            mouseButtons &= ~button;
+        }
+        nativeSetMouse(mouseButtons, 0, 0);
+    }
+
+    private int hidUsageForKey(int keyCode) {
+        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+            return 0x04 + keyCode - KeyEvent.KEYCODE_A;
+        }
+        if (keyCode >= KeyEvent.KEYCODE_1 && keyCode <= KeyEvent.KEYCODE_9) {
+            return 0x1E + keyCode - KeyEvent.KEYCODE_1;
+        }
+        if (keyCode == KeyEvent.KEYCODE_0) return 0x27;
+        if (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12) {
+            return 0x3A + keyCode - KeyEvent.KEYCODE_F1;
+        }
+
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                return 0x28;
+            case KeyEvent.KEYCODE_ESCAPE:
+                return 0x29;
+            case KeyEvent.KEYCODE_DEL:
+                return 0x2A;
+            case KeyEvent.KEYCODE_TAB:
+                return 0x2B;
+            case KeyEvent.KEYCODE_SPACE:
+                return 0x2C;
+            case KeyEvent.KEYCODE_MINUS:
+                return 0x2D;
+            case KeyEvent.KEYCODE_EQUALS:
+                return 0x2E;
+            case KeyEvent.KEYCODE_LEFT_BRACKET:
+                return 0x2F;
+            case KeyEvent.KEYCODE_RIGHT_BRACKET:
+                return 0x30;
+            case KeyEvent.KEYCODE_BACKSLASH:
+                return 0x31;
+            case KeyEvent.KEYCODE_SEMICOLON:
+                return 0x33;
+            case KeyEvent.KEYCODE_APOSTROPHE:
+                return 0x34;
+            case KeyEvent.KEYCODE_GRAVE:
+                return 0x35;
+            case KeyEvent.KEYCODE_COMMA:
+                return 0x36;
+            case KeyEvent.KEYCODE_PERIOD:
+                return 0x37;
+            case KeyEvent.KEYCODE_SLASH:
+                return 0x38;
+            case KeyEvent.KEYCODE_CAPS_LOCK:
+                return 0x39;
+            case KeyEvent.KEYCODE_INSERT:
+                return 0x49;
+            case KeyEvent.KEYCODE_MOVE_HOME:
+                return 0x4A;
+            case KeyEvent.KEYCODE_PAGE_UP:
+                return 0x4B;
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                return 0x4C;
+            case KeyEvent.KEYCODE_MOVE_END:
+                return 0x4D;
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+                return 0x4E;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                return 0x4F;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                return 0x50;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                return 0x51;
+            case KeyEvent.KEYCODE_DPAD_UP:
+                return 0x52;
+            case KeyEvent.KEYCODE_NUM_LOCK:
+                return 0x53;
+            case KeyEvent.KEYCODE_NUMPAD_DIVIDE:
+                return 0x54;
+            case KeyEvent.KEYCODE_NUMPAD_MULTIPLY:
+                return 0x55;
+            case KeyEvent.KEYCODE_NUMPAD_SUBTRACT:
+                return 0x56;
+            case KeyEvent.KEYCODE_NUMPAD_ADD:
+                return 0x57;
+            case KeyEvent.KEYCODE_NUMPAD_1:
+                return 0x59;
+            case KeyEvent.KEYCODE_NUMPAD_2:
+                return 0x5A;
+            case KeyEvent.KEYCODE_NUMPAD_3:
+                return 0x5B;
+            case KeyEvent.KEYCODE_NUMPAD_4:
+                return 0x5C;
+            case KeyEvent.KEYCODE_NUMPAD_5:
+                return 0x5D;
+            case KeyEvent.KEYCODE_NUMPAD_6:
+                return 0x5E;
+            case KeyEvent.KEYCODE_NUMPAD_7:
+                return 0x5F;
+            case KeyEvent.KEYCODE_NUMPAD_8:
+                return 0x60;
+            case KeyEvent.KEYCODE_NUMPAD_9:
+                return 0x61;
+            case KeyEvent.KEYCODE_NUMPAD_0:
+                return 0x62;
+            case KeyEvent.KEYCODE_NUMPAD_DOT:
+                return 0x63;
+            case KeyEvent.KEYCODE_CTRL_LEFT:
+                return 0xE0;
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+                return 0xE1;
+            case KeyEvent.KEYCODE_ALT_LEFT:
+                return 0xE2;
+            case KeyEvent.KEYCODE_CTRL_RIGHT:
+                return 0xE4;
+            case KeyEvent.KEYCODE_SHIFT_RIGHT:
+                return 0xE5;
+            case KeyEvent.KEYCODE_ALT_RIGHT:
+                return 0xE6;
+            default:
+                return -1;
+        }
+    }
+
+    private KeySpec[] keyboardSpecs() {
+        return currentDevice.machine == MACHINE_SB2K ? SB2K_KEYS : BBK_KEYS;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void hideSystemBars() {
+        View decor = getWindow().getDecorView();
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = decor.getWindowInsetsController();
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            decor.setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+    }
+
+    private static final class AudioOutput implements Runnable {
+        private static final int AUDIO_CHUNK_SAMPLES = 960;
+        private final int sampleRate = nativeAudioSampleRate();
+        private final boolean stableSb2kMode;
+        private final short[] apuBuffer = new short[AUDIO_CHUNK_SAMPLES];
+        private final short[] speechBuffer = new short[AUDIO_CHUNK_SAMPLES];
+        private final short[] dacBuffer = new short[AUDIO_CHUNK_SAMPLES];
+        private final short[] mixBuffer = new short[AUDIO_CHUNK_SAMPLES];
+        private final AudioTrack audioTrack;
+        private Thread thread;
+        private volatile boolean active;
+
+        AudioOutput(int machine) {
+            stableSb2kMode = machine == MACHINE_SB2K;
+            int min = AudioTrack.getMinBufferSize(sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            int bufferBytes = Math.max(min, sampleRate / 5 * 2);
+            audioTrack = buildTrack(bufferBytes);
+        }
+
+        void start() {
+            active = true;
+            thread = new Thread(this, "BBKAudio");
+            thread.start();
+            if (!stableSb2kMode) {
+                audioTrack.play();
+            }
+        }
+
+        void stop() {
+            active = false;
+            if (thread != null) {
+                try {
+                    thread.join(300);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                thread = null;
+            }
+            audioTrack.pause();
+            audioTrack.flush();
+            audioTrack.release();
+        }
+
+        @Override
+        public void run() {
+            if (stableSb2kMode) {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+                runStableSb2k();
+                return;
+            }
+            runLegacy();
+        }
+
+        private void runLegacy() {
+            while (active) {
+                int apu = nativeReadAudio(AUDIO_SOURCE_APU, apuBuffer, apuBuffer.length);
+                int speech = nativeReadAudio(AUDIO_SOURCE_LPC, speechBuffer, speechBuffer.length);
+                int samples = Math.max(apu, speech);
+                if (samples > 0) {
+                    mix(apu, speech, samples);
+                    writeFully(audioTrack, mixBuffer, samples);
+                    continue;
+                }
+                try {
+                    Thread.sleep(3);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
+        private void runStableSb2k() {
+            waitForSb2kAudioPreroll();
+            if (!active) return;
+            audioTrack.play();
+            long nextStatsAt = SystemClock.uptimeMillis() + 1000;
+            while (active) {
+                int apu = nativeReadAudio(AUDIO_SOURCE_APU, apuBuffer, AUDIO_CHUNK_SAMPLES);
+                int speech = nativeReadAudio(AUDIO_SOURCE_LPC, speechBuffer, AUDIO_CHUNK_SAMPLES);
+                int dac = nativeReadAudio(AUDIO_SOURCE_DAC, dacBuffer, AUDIO_CHUNK_SAMPLES);
+                mixSb2k(apu, speech, dac);
+                writeFully(audioTrack, mixBuffer, AUDIO_CHUNK_SAMPLES);
+
+                long now = SystemClock.uptimeMillis();
+                if (now >= nextStatsAt) {
+                    String stats = nativeDebugStats();
+                    if (android.os.Build.VERSION.SDK_INT >= 24) {
+                        stats += " trackUnderrun=" + audioTrack.getUnderrunCount();
+                    }
+                    Log.d(TAG_AUDIO, stats);
+                    nextStatsAt = now + 1000;
+                }
+            }
+        }
+
+        private void waitForSb2kAudioPreroll() {
+            long loadedAt = 0;
+            while (active) {
+                long now = SystemClock.uptimeMillis();
+                if (nativeIsLoaded()) {
+                    if (loadedAt == 0) {
+                        loadedAt = now;
+                    } else if (now - loadedAt >= SB2K_AUDIO_PREROLL_MS) {
+                        return;
+                    }
+                } else {
+                    loadedAt = 0;
+                }
+                try {
+                    Thread.sleep(SB2K_AUDIO_PREROLL_POLL_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
+        private void mix(int apuSamples, int speechSamples, int sampleCount) {
+            for (int i = 0; i < sampleCount; i++) {
+                int sample = 0;
+                if (i < apuSamples) sample += apuBuffer[i];
+                if (i < speechSamples) sample += speechBuffer[i];
+                if (sample > Short.MAX_VALUE) sample = Short.MAX_VALUE;
+                if (sample < Short.MIN_VALUE) sample = Short.MIN_VALUE;
+                mixBuffer[i] = (short) sample;
+            }
+        }
+
+        private void mixSb2k(int apuSamples, int speechSamples, int dacSamples) {
+            for (int i = 0; i < AUDIO_CHUNK_SAMPLES; i++) {
+                int sample = 0;
+                if (i < apuSamples) sample += apuBuffer[i];
+                if (i < speechSamples) sample += speechBuffer[i];
+                if (i < dacSamples) sample += dacBuffer[i];
+                if (sample > Short.MAX_VALUE) sample = Short.MAX_VALUE;
+                if (sample < Short.MIN_VALUE) sample = Short.MIN_VALUE;
+                mixBuffer[i] = (short) sample;
+            }
+        }
+
+        private void writeFully(AudioTrack track, short[] buffer, int sampleCount) {
+            int offset = 0;
+            while (active && offset < sampleCount) {
+                int wrote = track.write(buffer, offset, sampleCount - offset,
+                        AudioTrack.WRITE_BLOCKING);
+                if (wrote <= 0) return;
+                offset += wrote;
+            }
+        }
+
+        private AudioTrack buildTrack(int bufferBytes) {
+            return new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build())
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .build();
+        }
+    }
+
+    private static final class EmulatorView extends View {
+        private final int width = nativeFrameWidth();
+        private final int height = nativeFrameHeight();
+        private final int[] pixels = new int[width * height];
+        private final Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final RectF dest = new RectF();
+        private long lastFrameSerial = -1;
+
+        EmulatorView(Activity activity) {
+            super(activity);
+            paint.setFilterBitmap(false);
+        }
+
+        void refreshFromNative() {
+            refreshFromNative(false);
+        }
+
+        void refreshFromNative(boolean onlyIfNew) {
+            long frameSerial = 0;
+            if (onlyIfNew) {
+                frameSerial = nativeFrameSerial();
+                if (frameSerial == lastFrameSerial) {
+                    return;
+                }
+            }
+            if (nativeReadFrame(pixels)) {
+                if (onlyIfNew) {
+                    lastFrameSerial = frameSerial;
+                }
+                bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            canvas.drawColor(Color.BLACK);
+
+            float scale = Math.min((float) getWidth() / width, (float) getHeight() / height);
+            float drawWidth = width * scale;
+            float drawHeight = height * scale;
+            float left = (getWidth() - drawWidth) * 0.5f;
+            float top = (getHeight() - drawHeight) * 0.5f;
+            dest.set(left, top, left + drawWidth, top + drawHeight);
+            canvas.drawBitmap(bitmap, null, dest, paint);
+        }
+    }
+
+    private static final class RetroComputerView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint screen = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private final Path path = new Path();
+
+        RetroComputerView(Activity activity) {
+            super(activity);
+            setWillNotDraw(false);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
+            stroke.setStrokeWidth(dpF(1.7f));
+            stroke.setColor(0xFF8FA1AB);
+            fill.setStyle(Paint.Style.FILL);
+            screen.setStyle(Paint.Style.STROKE);
+            screen.setStrokeWidth(dpF(1.2f));
+            screen.setColor(0xFF4AE283);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float cx = w * 0.5f;
+            float top = h * 0.08f;
+
+            fill.setColor(0x55262D35);
+            rect.set(w * 0.20f, top, w * 0.80f, h * 0.62f);
+            canvas.drawRoundRect(rect, dpF(7), dpF(7), fill);
+            canvas.drawRoundRect(rect, dpF(7), dpF(7), stroke);
+
+            rect.set(w * 0.265f, h * 0.18f, w * 0.735f, h * 0.49f);
+            fill.setColor(0xFF101B16);
+            canvas.drawRoundRect(rect, dpF(3), dpF(3), fill);
+            canvas.drawRoundRect(rect, dpF(3), dpF(3), screen);
+
+            float sx = rect.left + rect.width() * 0.16f;
+            float sy = rect.top + rect.height() * 0.32f;
+            screen.setStrokeWidth(dpF(1.1f));
+            canvas.drawLine(sx, sy, sx + rect.width() * 0.18f, sy, screen);
+            canvas.drawLine(sx, sy + dpF(9), sx + rect.width() * 0.46f, sy + dpF(9), screen);
+            canvas.drawLine(sx, sy + dpF(18), sx + rect.width() * 0.34f, sy + dpF(18), screen);
+            canvas.drawCircle(rect.right - rect.width() * 0.16f, rect.bottom - dpF(12),
+                    dpF(2.2f), screen);
+
+            stroke.setStrokeWidth(dpF(1.7f));
+            canvas.drawLine(cx - w * 0.07f, h * 0.62f, cx - w * 0.10f, h * 0.70f, stroke);
+            canvas.drawLine(cx + w * 0.07f, h * 0.62f, cx + w * 0.10f, h * 0.70f, stroke);
+            canvas.drawLine(cx - w * 0.16f, h * 0.70f, cx + w * 0.16f, h * 0.70f, stroke);
+
+            path.reset();
+            path.moveTo(w * 0.16f, h * 0.75f);
+            path.lineTo(w * 0.84f, h * 0.75f);
+            path.lineTo(w * 0.78f, h * 0.94f);
+            path.lineTo(w * 0.22f, h * 0.94f);
+            path.close();
+            fill.setColor(0x44343D45);
+            canvas.drawPath(path, fill);
+            canvas.drawPath(path, stroke);
+
+            stroke.setStrokeWidth(dpF(1.0f));
+            for (int row = 0; row < 3; row++) {
+                float y = h * (0.80f + row * 0.045f);
+                float x0 = w * (0.25f + row * 0.018f);
+                float x1 = w * (0.75f - row * 0.018f);
+                canvas.drawLine(x0, y, x1, y, stroke);
+                int keys = row == 2 ? 8 : 10;
+                for (int i = 1; i < keys; i++) {
+                    float x = x0 + (x1 - x0) * i / keys;
+                    canvas.drawLine(x, y - dpF(5), x, y + dpF(5), stroke);
+                }
+            }
+
+            stroke.setStrokeWidth(dpF(1.3f));
+            canvas.drawLine(w * 0.13f, h * 0.31f, w * 0.20f, h * 0.31f, stroke);
+            canvas.drawLine(w * 0.80f, h * 0.31f, w * 0.87f, h * 0.31f, stroke);
+            canvas.drawCircle(w * 0.11f, h * 0.31f, dpF(2), stroke);
+            canvas.drawCircle(w * 0.89f, h * 0.31f, dpF(2), stroke);
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
+    private static final class InputModeButton extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int mode = MODE_KEYBOARD;
+
+        InputModeButton(Activity activity) {
+            super(activity);
+            setClickable(true);
+            setFocusable(true);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(dpF(1.4f));
+            stroke.setColor(0xFF94A2B4);
+        }
+
+        void setMode(int mode) {
+            this.mode = mode;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            RectF bg = new RectF(w * 0.08f, h * 0.08f, w * 0.92f, h * 0.92f);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(isPressed() ? 0xFFDBE5F0 : 0xFF1E2935);
+            canvas.drawRoundRect(bg, dpF(6), dpF(6), fill);
+            canvas.drawRoundRect(bg, dpF(6), dpF(6), stroke);
+
+            fill.setColor(isPressed() ? 0xFF263544 : 0xFFDCE6F1);
+            stroke.setColor(isPressed() ? 0xFF263544 : 0xFFDCE6F1);
+            if (mode == MODE_KEYBOARD) {
+                drawKeyboard(canvas, w, h);
+            } else if (mode == MODE_MOUSE) {
+                drawMouse(canvas, w, h);
+            } else {
+                drawGamepad(canvas, w, h);
+            }
+            stroke.setColor(0xFF94A2B4);
+        }
+
+        private void drawKeyboard(Canvas canvas, float w, float h) {
+            RectF body = new RectF(w * 0.24f, h * 0.30f, w * 0.76f, h * 0.70f);
+            canvas.drawRoundRect(body, dpF(2), dpF(2), stroke);
+            float keyW = w * 0.08f;
+            float keyH = h * 0.07f;
+            for (int row = 0; row < 3; row++) {
+                for (int col = 0; col < 4; col++) {
+                    float x = w * 0.30f + col * w * 0.105f;
+                    float y = h * 0.38f + row * h * 0.10f;
+                    canvas.drawRoundRect(new RectF(x, y, x + keyW, y + keyH),
+                            dpF(1), dpF(1), fill);
+                }
+            }
+        }
+
+        private void drawMouse(Canvas canvas, float w, float h) {
+            RectF body = new RectF(w * 0.34f, h * 0.20f, w * 0.66f, h * 0.78f);
+            canvas.drawRoundRect(body, w * 0.16f, w * 0.16f, stroke);
+            canvas.drawLine(w * 0.50f, h * 0.20f, w * 0.50f, h * 0.42f, stroke);
+            canvas.drawLine(w * 0.34f, h * 0.42f, w * 0.66f, h * 0.42f, stroke);
+            canvas.drawCircle(w * 0.50f, h * 0.35f, dpF(1.9f), fill);
+        }
+
+        private void drawGamepad(Canvas canvas, float w, float h) {
+            RectF body = new RectF(w * 0.20f, h * 0.34f, w * 0.80f, h * 0.68f);
+            canvas.drawRoundRect(body, h * 0.17f, h * 0.17f, stroke);
+            canvas.drawRect(w * 0.31f, h * 0.45f, w * 0.45f, h * 0.50f, fill);
+            canvas.drawRect(w * 0.355f, h * 0.40f, w * 0.405f, h * 0.55f, fill);
+            canvas.drawCircle(w * 0.62f, h * 0.47f, dpF(2.6f), fill);
+            canvas.drawCircle(w * 0.70f, h * 0.54f, dpF(2.6f), fill);
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
+    private static final class DiskSaveButton extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean dirty;
+
+        DiskSaveButton(Activity activity) {
+            super(activity);
+            setClickable(true);
+            setFocusable(true);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(dpF(1.3f));
+            stroke.setColor(0xFF92A4B8);
+        }
+
+        void setDirty(boolean dirty) {
+            if (this.dirty == dirty && getVisibility() == (dirty ? View.VISIBLE : View.GONE)) {
+                return;
+            }
+            this.dirty = dirty;
+            setVisibility(dirty ? View.VISIBLE : View.GONE);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float left = w * 0.21f;
+            float top = h * 0.18f;
+            float right = w * 0.79f;
+            float bottom = h * 0.82f;
+            RectF body = new RectF(left, top, right, bottom);
+
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(isPressed() ? 0xFFDEE7F2 : 0xFF22303D);
+            canvas.drawRoundRect(body, dpF(3), dpF(3), fill);
+            canvas.drawRoundRect(body, dpF(3), dpF(3), stroke);
+
+            fill.setColor(isPressed() ? 0xFF7F93AA : 0xFF9FB2C5);
+            canvas.drawRect(left + w * 0.09f, top + h * 0.06f,
+                    right - w * 0.11f, top + h * 0.22f, fill);
+
+            fill.setColor(isPressed() ? 0xFFFFFFFF : 0xFFDCE7F0);
+            RectF label = new RectF(left + w * 0.12f, top + h * 0.38f,
+                    right - w * 0.12f, bottom - h * 0.11f);
+            canvas.drawRoundRect(label, dpF(1.5f), dpF(1.5f), fill);
+
+            fill.setColor(0xFF2EFF75);
+            canvas.drawCircle(right - w * 0.12f, top + h * 0.12f, dpF(1.9f), fill);
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
+    private static final class DiskLedView extends View {
+        private static final long HOLD_MS = 100;
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private long activeUntil;
+
+        DiskLedView(Activity activity) {
+            super(activity);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(dpF(1.4f));
+            stroke.setColor(0xFF94A2B4);
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeWidth(dpF(1.4f));
+            line.setStrokeCap(Paint.Cap.ROUND);
+            line.setColor(0xFFDCE6F1);
+        }
+
+        void setActive(boolean active) {
+            long now = SystemClock.uptimeMillis();
+            if (active) {
+                activeUntil = now + HOLD_MS;
+            }
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            long now = SystemClock.uptimeMillis();
+            boolean active = now < activeUntil;
+            float w = getWidth();
+            float h = getHeight();
+            RectF body = new RectF(w * 0.13f, h * 0.18f, w * 0.87f, h * 0.82f);
+
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(isPressed() ? 0xFFDBE5F0 : 0xFF1E2935);
+            canvas.drawRoundRect(body, dpF(4), dpF(4), fill);
+            canvas.drawRoundRect(body, dpF(4), dpF(4), stroke);
+
+            canvas.drawLine(w * 0.25f, h * 0.40f, w * 0.75f, h * 0.40f, line);
+            canvas.drawLine(w * 0.31f, h * 0.61f, w * 0.61f, h * 0.61f, line);
+            canvas.drawLine(w * 0.31f, h * 0.70f, w * 0.52f, h * 0.70f, line);
+
+            float radius = Math.min(w, h) * 0.075f;
+            float cx = w * 0.72f;
+            float cy = h * 0.29f;
+            fill.setColor(active ? 0xFF2EFF75 : 0xFF173C23);
+            canvas.drawCircle(cx, cy, radius, fill);
+            canvas.drawCircle(cx, cy, radius, stroke);
+            if (active) {
+                fill.setColor(0x553BFF88);
+                canvas.drawCircle(cx, cy, radius * 1.75f, fill);
+            }
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
+    private static final class KeySpec {
+        final String label;
+        final int usage;
+        final float weight;
+
+        KeySpec(String label, int usage) {
+            this(label, usage, 1f);
+        }
+
+        KeySpec(String label, int usage, float weight) {
+            this.label = label;
+            this.usage = usage;
+            this.weight = weight;
+        }
+    }
+
+    private static final class KeyboardRow {
+        final int count;
+        final float leftInset;
+        final float rightInset;
+
+        KeyboardRow(int count) {
+            this(count, 0f, 0f);
+        }
+
+        KeyboardRow(int count, float leftInset, float rightInset) {
+            this.count = count;
+            this.leftInset = leftInset;
+            this.rightInset = rightInset;
+        }
+    }
+
+    private static final KeySpec[] BBK_KEYS = {
+            new KeySpec("Esc", 0x29, 1.25f),
+            new KeySpec("F1", 0x3A), new KeySpec("F2", 0x3B),
+            new KeySpec("F3", 0x3C), new KeySpec("F4", 0x3D),
+            new KeySpec("F5", 0x3E), new KeySpec("F6", 0x3F),
+            new KeySpec("F7", 0x40), new KeySpec("F8", 0x41),
+            new KeySpec("F9", 0x42), new KeySpec("F10", 0x43),
+            new KeySpec("F11", 0x44), new KeySpec("F12", 0x45),
+            new KeySpec("Brk", 0x48, 1.15f),
+
+            new KeySpec("`", 0x35), new KeySpec("1", 0x1E),
+            new KeySpec("2", 0x1F), new KeySpec("3", 0x20),
+            new KeySpec("4", 0x21), new KeySpec("5", 0x22),
+            new KeySpec("6", 0x23), new KeySpec("7", 0x24),
+            new KeySpec("8", 0x25), new KeySpec("9", 0x26),
+            new KeySpec("0", 0x27), new KeySpec("-", 0x2D),
+            new KeySpec("=", 0x2E), new KeySpec("Bksp", 0x2A, 1.55f),
+
+            new KeySpec("Tab", 0x2B, 1.35f), new KeySpec("Q", 0x14),
+            new KeySpec("W", 0x1A), new KeySpec("E", 0x08),
+            new KeySpec("R", 0x15), new KeySpec("T", 0x17),
+            new KeySpec("Y", 0x1C), new KeySpec("U", 0x18),
+            new KeySpec("I", 0x0C), new KeySpec("O", 0x12),
+            new KeySpec("P", 0x13), new KeySpec("[", 0x2F),
+            new KeySpec("]", 0x30), new KeySpec("\\", 0x31, 1.15f),
+
+            new KeySpec("Caps", 0x39, 1.45f), new KeySpec("A", 0x04),
+            new KeySpec("S", 0x16), new KeySpec("D", 0x07),
+            new KeySpec("F", 0x09), new KeySpec("G", 0x0A),
+            new KeySpec("H", 0x0B), new KeySpec("J", 0x0D),
+            new KeySpec("K", 0x0E), new KeySpec("L", 0x0F),
+            new KeySpec(";", 0x33), new KeySpec("'", 0x34),
+            new KeySpec("Enter", 0x28, 1.75f),
+
+            new KeySpec("Shift", 0xE1, 1.75f), new KeySpec("Z", 0x1D),
+            new KeySpec("X", 0x1B), new KeySpec("C", 0x06),
+            new KeySpec("V", 0x19), new KeySpec("B", 0x05),
+            new KeySpec("N", 0x11), new KeySpec("M", 0x10),
+            new KeySpec(",", 0x36), new KeySpec(".", 0x37),
+            new KeySpec("/", 0x38), new KeySpec("Shift", 0xE5, 1.75f),
+
+            new KeySpec("Ctrl", 0xE0, 1.25f), new KeySpec("Alt", 0xE2, 1.15f),
+            new KeySpec("Space", 0x2C, 3.0f), new KeySpec("Ins", 0x49),
+            new KeySpec("Home", 0x4A), new KeySpec("PgUp", 0x4B),
+            new KeySpec("Del", 0x4C), new KeySpec("End", 0x4D),
+            new KeySpec("PgDn", 0x4E), new KeySpec("←", 0x50),
+            new KeySpec("↓", 0x51), new KeySpec("↑", 0x52),
+            new KeySpec("→", 0x4F),
+
+            new KeySpec("Num", 0x53, 1.25f), new KeySpec("N/", 0x54),
+            new KeySpec("N*", 0x55), new KeySpec("N-", 0x56),
+            new KeySpec("N7", 0x5F), new KeySpec("N8", 0x60),
+            new KeySpec("N9", 0x61), new KeySpec("N+", 0x57),
+
+            new KeySpec("N4", 0x5C), new KeySpec("N5", 0x5D),
+            new KeySpec("N6", 0x5E), new KeySpec("N1", 0x59),
+            new KeySpec("N2", 0x5A), new KeySpec("N3", 0x5B),
+            new KeySpec("N0", 0x62), new KeySpec("N.", 0x63),
+            new KeySpec("NEnt", 0x58, 1.35f)
+    };
+
+    private static final KeySpec[] SB2K_KEYS = {
+            new KeySpec("Esc", 0x29, 1.25f),
+            new KeySpec("F1", 0x3A), new KeySpec("F2", 0x3B),
+            new KeySpec("F3", 0x3C), new KeySpec("F4", 0x3D),
+            new KeySpec("F5", 0x3E), new KeySpec("F6", 0x3F),
+            new KeySpec("F7", 0x40), new KeySpec("F8", 0x41),
+            new KeySpec("F9", 0x42), new KeySpec("F10", 0x43),
+            new KeySpec("F11", 0x44), new KeySpec("F12", 0x45),
+
+            new KeySpec("`", 0x35), new KeySpec("1", 0x1E),
+            new KeySpec("2", 0x1F), new KeySpec("3", 0x20),
+            new KeySpec("4", 0x21), new KeySpec("5", 0x22),
+            new KeySpec("6", 0x23), new KeySpec("7", 0x24),
+            new KeySpec("8", 0x25), new KeySpec("9", 0x26),
+            new KeySpec("0", 0x27), new KeySpec("-", 0x2D),
+            new KeySpec("=", 0x2E), new KeySpec("Bksp", 0x2A, 1.55f),
+
+            new KeySpec("Tab", 0x2B, 1.35f), new KeySpec("Q", 0x14),
+            new KeySpec("W", 0x1A), new KeySpec("E", 0x08),
+            new KeySpec("R", 0x15), new KeySpec("T", 0x17),
+            new KeySpec("Y", 0x1C), new KeySpec("U", 0x18),
+            new KeySpec("I", 0x0C), new KeySpec("O", 0x12),
+            new KeySpec("P", 0x13), new KeySpec("[", 0x2F),
+            new KeySpec("]", 0x30), new KeySpec("\\", 0x31, 1.15f),
+
+            new KeySpec("Caps", 0x39, 1.45f), new KeySpec("A", 0x04),
+            new KeySpec("S", 0x16), new KeySpec("D", 0x07),
+            new KeySpec("F", 0x09), new KeySpec("G", 0x0A),
+            new KeySpec("H", 0x0B), new KeySpec("J", 0x0D),
+            new KeySpec("K", 0x0E), new KeySpec("L", 0x0F),
+            new KeySpec(";", 0x33), new KeySpec("'", 0x34),
+            new KeySpec("Enter", 0x28, 1.75f),
+
+            new KeySpec("Shift", 0xE1, 1.75f), new KeySpec("Z", 0x1D),
+            new KeySpec("X", 0x1B), new KeySpec("C", 0x06),
+            new KeySpec("V", 0x19), new KeySpec("B", 0x05),
+            new KeySpec("N", 0x11), new KeySpec("M", 0x10),
+            new KeySpec(",", 0x36), new KeySpec(".", 0x37),
+            new KeySpec("/", 0x38), new KeySpec("Shift", 0xE5, 1.75f),
+
+            new KeySpec("Ctrl", 0xE0, 1.25f), new KeySpec("Alt", 0xE2, 1.15f),
+            new KeySpec("Space", 0x2C, 3.0f), new KeySpec("Ins", 0x49),
+            new KeySpec("Home", 0x4A), new KeySpec("PgUp", 0x4B),
+            new KeySpec("Del", 0x4C), new KeySpec("End", 0x4D),
+            new KeySpec("PgDn", 0x4E), new KeySpec("←", 0x50),
+            new KeySpec("↓", 0x51), new KeySpec("↑", 0x52),
+            new KeySpec("→", 0x4F)
+    };
+
+    private static final KeyboardRow[] BBK_KEY_ROWS = {
+            new KeyboardRow(14),
+            new KeyboardRow(14),
+            new KeyboardRow(14),
+            new KeyboardRow(13),
+            new KeyboardRow(12, 0.025f, 0.025f),
+            new KeyboardRow(13),
+            new KeyboardRow(8, 0.12f, 0.12f),
+            new KeyboardRow(9, 0.08f, 0.08f)
+    };
+
+    private static final KeyboardRow[] SB2K_KEY_ROWS = {
+            new KeyboardRow(13),
+            new KeyboardRow(14),
+            new KeyboardRow(14),
+            new KeyboardRow(13),
+            new KeyboardRow(12, 0.025f, 0.025f),
+            new KeyboardRow(13)
+    };
+
+    private static final int MAX_KEY_COUNT = Math.max(BBK_KEYS.length, SB2K_KEYS.length);
+
+    private final class GamepadView extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF rect = new RectF();
+        private final RectF[] keyRects;
+        private final boolean[] activeKeys = new boolean[256];
+        private final boolean[] hardwareKeys = new boolean[256];
+        private int activeMask;
+        private int mode = MODE_KEYBOARD;
+        private int safeBottom;
+        private boolean leftMouseDown;
+        private boolean middleMouseDown;
+        private boolean rightMouseDown;
+
+        GamepadView(Activity activity) {
+            super(activity);
+            keyRects = new RectF[MAX_KEY_COUNT];
+            for (int i = 0; i < keyRects.length; i++) {
+                keyRects[i] = new RectF();
+            }
+            setBackgroundColor(0xF00B0F12);
+            setHapticFeedbackEnabled(true);
+            stroke.setColor(0xFF777F8C);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(dp(2));
+            text.setColor(Color.WHITE);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setFakeBoldText(true);
+        }
+
+        void setMode(int mode) {
+            this.mode = mode;
+            releaseKeys();
+            invalidate();
+        }
+
+        void setSafeBottom(int safeBottom) {
+            this.safeBottom = Math.max(0, safeBottom);
+            invalidate();
+        }
+
+        void setMask(int mask) {
+            activeMask = mask;
+            invalidate();
+        }
+
+        void setHardwareKey(int usage, boolean pressed) {
+            if (usage >= 0 && usage < hardwareKeys.length) {
+                hardwareKeys[usage] = pressed;
+                invalidate();
+            }
+        }
+
+        void releaseKeys() {
+            for (int i = 0; i < activeKeys.length; i++) {
+                if (activeKeys[i]) nativeSetKey(i, false);
+                activeKeys[i] = false;
+            }
+            leftMouseDown = false;
+            middleMouseDown = false;
+            rightMouseDown = false;
+            setMouseButton(MOUSE_LEFT, false);
+            setMouseButton(MOUSE_MIDDLE, false);
+            setMouseButton(MOUSE_RIGHT, false);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (mode == MODE_KEYBOARD) {
+                drawKeyboard(canvas);
+                return;
+            }
+            if (mode == MODE_MOUSE) {
+                drawMousePad(canvas);
+                return;
+            }
+
+            float w = getWidth();
+            float h = usableHeight();
+            float size = controlSize(w, h);
+            float dpadCx = w * 0.20f;
+            float dpadCy = h * 0.56f;
+            float menuY = h * 0.32f;
+            float actionRadius = size * 0.66f;
+
+            drawDpad(canvas, dpadCx, dpadCy, size);
+
+            drawPill(canvas, w * 0.43f, menuY, size * 1.12f, size * 0.52f,
+                    JOY_SELECT, "Select");
+            drawPill(canvas, w * 0.57f, menuY, size * 1.12f, size * 0.52f,
+                    JOY_START, "Start");
+
+            drawRoundButton(canvas, w * 0.72f, h * 0.58f, actionRadius, JOY_B, "B");
+            drawRoundButton(canvas, w * 0.87f, h * 0.42f, actionRadius, JOY_A, "A");
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (mode == MODE_KEYBOARD) {
+                return handleKeyboardTouch(event);
+            }
+            if (mode == MODE_MOUSE) {
+                return handlePanelMouseTouch(event);
+            }
+
+            int action = event.getActionMasked();
+            int skipIndex = action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
+            int mask = 0;
+            if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    if (i != skipIndex) {
+                        mask |= hitTest(event.getX(i), event.getY(i));
+                    }
+                }
+            }
+            joypadMask = mask;
+            nativeSetJoypad(0, joypadMask);
+            setMask(mask);
+            return true;
+        }
+
+        private boolean handleKeyboardTouch(MotionEvent event) {
+            int action = event.getActionMasked();
+            int skipIndex = action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
+            boolean[] next = new boolean[256];
+            if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    if (i == skipIndex) continue;
+                    int usage = keyAt(event.getX(i), event.getY(i));
+                    if (usage >= 0 && usage < next.length) next[usage] = true;
+                }
+            }
+            boolean pressedNewKey = false;
+            for (int i = 0; i < activeKeys.length; i++) {
+                if (activeKeys[i] != next[i]) {
+                    if (!activeKeys[i] && next[i]) pressedNewKey = true;
+                    nativeSetKey(i, next[i]);
+                    activeKeys[i] = next[i];
+                }
+            }
+            if (pressedNewKey) {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            }
+            invalidate();
+            return true;
+        }
+
+        private boolean handlePanelMouseTouch(MotionEvent event) {
+            float h = usableHeight();
+            int action = event.getActionMasked();
+            float x = event.getX(0);
+            float y = event.getY(0);
+            boolean inButtonRow = y > h * 0.76f;
+            if (action == MotionEvent.ACTION_DOWN && inButtonRow) {
+                if (x < getWidth() * 0.34f) {
+                    leftMouseDown = true;
+                    setMouseButton(MOUSE_LEFT, true);
+                } else if (x < getWidth() * 0.66f) {
+                    middleMouseDown = true;
+                    setMouseButton(MOUSE_MIDDLE, true);
+                } else {
+                    rightMouseDown = true;
+                    setMouseButton(MOUSE_RIGHT, true);
+                }
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                invalidate();
+                return true;
+            }
+            if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+                    && (leftMouseDown || middleMouseDown || rightMouseDown)) {
+                leftMouseDown = false;
+                middleMouseDown = false;
+                rightMouseDown = false;
+                setMouseButton(MOUSE_LEFT, false);
+                setMouseButton(MOUSE_MIDDLE, false);
+                setMouseButton(MOUSE_RIGHT, false);
+                invalidate();
+                return true;
+            }
+            return handleMouseTouch(event, 1.35f);
+        }
+
+        private void drawKeyboard(Canvas canvas) {
+            KeySpec[] keys = keyboardSpecs();
+            KeyboardRow[] rows = keyboardRows();
+            float w = getWidth();
+            float h = usableHeight();
+            float gap = Math.max(dp(3), w * 0.006f);
+            float keyH = (h - gap * (rows.length + 1f)) / (rows.length + 0.5f);
+
+            layoutKeyboardRows(keys, rows, w, keyH, gap);
+
+            for (int i = 0; i < keys.length; i++) {
+                KeySpec key = keys[i];
+                RectF r = keyRects[i];
+                boolean active = activeKeys[key.usage] || hardwareKeys[key.usage];
+                fill.setColor(active ? 0xFFE8EDF2 : 0xFF303741);
+                canvas.drawRoundRect(r, dp(5), dp(5), fill);
+                canvas.drawRoundRect(r, dp(5), dp(5), stroke);
+                text.setColor(active ? 0xFF15191F : Color.WHITE);
+                drawKeyLabel(canvas, r, key.label);
+            }
+            text.setColor(Color.WHITE);
+        }
+
+        private KeyboardRow[] keyboardRows() {
+            return currentDevice.machine == MACHINE_SB2K ? SB2K_KEY_ROWS : BBK_KEY_ROWS;
+        }
+
+        private void layoutKeyboardRows(KeySpec[] keys, KeyboardRow[] rows,
+                                        float w, float keyH, float gap) {
+            float y = gap;
+            int index = 0;
+            for (KeyboardRow row : rows) {
+                float x = gap + w * row.leftInset;
+                float width = w - gap * 2f - w * (row.leftInset + row.rightInset);
+                index = layoutRow(keys, index, x, y, width, keyH, gap, row.count);
+                y += keyH + gap;
+            }
+            while (index < keys.length) {
+                keyRects[index].setEmpty();
+                index++;
+            }
+        }
+
+        private int layoutRow(KeySpec[] keys, int start, float x, float y, float width, float height,
+                              float gap, int count) {
+            int end = Math.min(keys.length, start + count);
+            int actualCount = end - start;
+            if (actualCount <= 0) return end;
+
+            float units = 0f;
+            for (int i = start; i < end; i++) units += keys[i].weight;
+            float unitW = (width - gap * (actualCount - 1)) / units;
+            float cx = x;
+            for (int i = start; i < end; i++) {
+                KeySpec key = keys[i];
+                float kw = unitW * key.weight;
+                keyRects[i].set(cx, y, cx + kw, y + height);
+                cx += kw + gap;
+            }
+            return end;
+        }
+
+        private void drawKeyLabel(Canvas canvas, RectF keyRect, String label) {
+            float size = Math.min(18f, keyRect.height() * 0.36f);
+            float available = Math.max(1f, keyRect.width() - dp(4));
+            text.setTextSize(size);
+            float measured = text.measureText(label);
+            if (measured > available) {
+                size = Math.max(7f, size * available / measured);
+            }
+            drawLabel(canvas, keyRect.centerX(), keyRect.centerY(), size, label);
+        }
+
+        private int keyAt(float x, float y) {
+            KeySpec[] keys = keyboardSpecs();
+            for (int i = 0; i < keys.length; i++) {
+                if (keyRects[i].contains(x, y)) return keys[i].usage;
+            }
+            return -1;
+        }
+
+        private void drawMousePad(Canvas canvas) {
+            float w = getWidth();
+            float h = usableHeight();
+            rect.set(dp(14), dp(12), w - dp(14), h * 0.70f);
+            fill.setColor(0xFF202831);
+            canvas.drawRoundRect(rect, dp(8), dp(8), fill);
+            canvas.drawRoundRect(rect, dp(8), dp(8), stroke);
+            drawLabel(canvas, rect.centerX(), rect.centerY(), Math.min(22f, rect.height() * 0.18f), "Touch");
+
+            float buttonTop = h * 0.76f;
+            float buttonBottom = h - dp(14);
+            float gap = dp(8);
+            float left = dp(18);
+            float right = w - dp(18);
+            float buttonW = (right - left - gap * 2f) / 3f;
+
+            rect.set(left, buttonTop, left + buttonW, buttonBottom);
+            fill.setColor(leftMouseDown || (mouseButtons & MOUSE_LEFT) != 0 ? 0xFF55A7FF : 0xFF363C45);
+            canvas.drawRoundRect(rect, dp(6), dp(6), fill);
+            canvas.drawRoundRect(rect, dp(6), dp(6), stroke);
+            drawLabel(canvas, rect.centerX(), rect.centerY(), Math.min(18f, rect.height() * 0.40f), "L");
+
+            rect.set(left + buttonW + gap, buttonTop, left + buttonW * 2f + gap, buttonBottom);
+            fill.setColor(middleMouseDown ? 0xFF55A7FF : 0xFF363C45);
+            canvas.drawRoundRect(rect, dp(6), dp(6), fill);
+            canvas.drawRoundRect(rect, dp(6), dp(6), stroke);
+            drawLabel(canvas, rect.centerX(), rect.centerY(), Math.min(18f, rect.height() * 0.40f), "M");
+
+            rect.set(left + buttonW * 2f + gap * 2f, buttonTop, right, buttonBottom);
+            fill.setColor(rightMouseDown ? 0xFF55A7FF : 0xFF363C45);
+            canvas.drawRoundRect(rect, dp(6), dp(6), fill);
+            canvas.drawRoundRect(rect, dp(6), dp(6), stroke);
+            drawLabel(canvas, rect.centerX(), rect.centerY(), Math.min(18f, rect.height() * 0.40f), "R");
+        }
+
+        private int hitTest(float x, float y) {
+            float w = getWidth();
+            float h = usableHeight();
+            float size = controlSize(w, h);
+            float dpadCx = w * 0.20f;
+            float dpadCy = h * 0.56f;
+            float menuY = h * 0.32f;
+            float actionRadius = size * 0.66f;
+
+            if (rectHit(x, y, dpadCx, dpadCy - size, size * 0.92f, size * 0.70f)) return JOY_UP;
+            if (rectHit(x, y, dpadCx, dpadCy + size, size * 0.92f, size * 0.70f)) return JOY_DOWN;
+            if (rectHit(x, y, dpadCx - size, dpadCy, size * 0.92f, size * 0.70f)) return JOY_LEFT;
+            if (rectHit(x, y, dpadCx + size, dpadCy, size * 0.92f, size * 0.70f)) return JOY_RIGHT;
+            if (rectHit(x, y, w * 0.43f, menuY, size * 1.12f, size * 0.52f)) {
+                return JOY_SELECT;
+            }
+            if (rectHit(x, y, w * 0.57f, menuY, size * 1.12f, size * 0.52f)) {
+                return JOY_START;
+            }
+            if (circleHit(x, y, w * 0.72f, h * 0.58f, actionRadius)) {
+                return JOY_B;
+            }
+            if (circleHit(x, y, w * 0.87f, h * 0.42f, actionRadius)) {
+                return JOY_A;
+            }
+            return 0;
+        }
+
+        private float usableHeight() {
+            return Math.max(dp(96), getHeight() - safeBottom);
+        }
+
+        private float controlSize(float w, float h) {
+            return Math.min(h * 0.28f, w * 0.105f);
+        }
+
+        private boolean circleHit(float x, float y, float cx, float cy, float r) {
+            float dx = x - cx;
+            float dy = y - cy;
+            return dx * dx + dy * dy <= r * r;
+        }
+
+        private boolean rectHit(float x, float y, float cx, float cy, float width, float height) {
+            return x >= cx - width * 0.5f && x <= cx + width * 0.5f
+                    && y >= cy - height * 0.5f && y <= cy + height * 0.5f;
+        }
+
+        private void drawPill(Canvas canvas, float cx, float cy, float width, float height,
+                              int bit, String label) {
+            fill.setColor((activeMask & bit) != 0 ? 0xFF55A7FF : 0xFF363C45);
+            rect.set(cx - width * 0.5f, cy - height * 0.5f,
+                    cx + width * 0.5f, cy + height * 0.5f);
+            canvas.drawRoundRect(rect, height * 0.28f, height * 0.28f, fill);
+            canvas.drawRoundRect(rect, height * 0.28f, height * 0.28f, stroke);
+            drawLabel(canvas, cx, cy, Math.min(22f, height * 0.42f), label);
+        }
+
+        private void drawRoundButton(Canvas canvas, float cx, float cy, float radius,
+                                     int bit, String label) {
+            fill.setColor((activeMask & bit) != 0 ? 0xFFFF7A59 : 0xFF555D68);
+            canvas.drawCircle(cx, cy, radius, fill);
+            canvas.drawCircle(cx, cy, radius, stroke);
+            drawLabel(canvas, cx, cy, radius * 0.58f, label);
+        }
+
+        private void drawDpad(Canvas canvas, float cx, float cy, float size) {
+            float armWidth = size * 0.78f;
+            float armHeight = size * 0.68f;
+            drawDpadArm(canvas, cx, cy - size, armWidth, armHeight, JOY_UP, 0);
+            drawDpadArm(canvas, cx, cy + size, armWidth, armHeight, JOY_DOWN, 1);
+            drawDpadArm(canvas, cx - size, cy, armWidth, armHeight, JOY_LEFT, 2);
+            drawDpadArm(canvas, cx + size, cy, armWidth, armHeight, JOY_RIGHT, 3);
+            fill.setColor(0xFF2B3037);
+            rect.set(cx - armHeight * 0.52f, cy - armHeight * 0.52f,
+                    cx + armHeight * 0.52f, cy + armHeight * 0.52f);
+            canvas.drawRoundRect(rect, armHeight * 0.20f, armHeight * 0.20f, fill);
+            canvas.drawRoundRect(rect, armHeight * 0.20f, armHeight * 0.20f, stroke);
+        }
+
+        private void drawDpadArm(Canvas canvas, float cx, float cy, float width, float height,
+                                 int bit, int direction) {
+            fill.setColor((activeMask & bit) != 0 ? 0xFF55A7FF : 0xFF414852);
+            rect.set(cx - width * 0.5f, cy - height * 0.5f,
+                    cx + width * 0.5f, cy + height * 0.5f);
+            canvas.drawRoundRect(rect, height * 0.24f, height * 0.24f, fill);
+            canvas.drawRoundRect(rect, height * 0.24f, height * 0.24f, stroke);
+            drawArrow(canvas, cx, cy, height * 0.24f, direction);
+        }
+
+        private void drawArrow(Canvas canvas, float cx, float cy, float size, int direction) {
+            fill.setColor(Color.WHITE);
+            path.reset();
+            if (direction == 0) {
+                path.moveTo(cx, cy - size);
+                path.lineTo(cx - size, cy + size * 0.72f);
+                path.lineTo(cx + size, cy + size * 0.72f);
+            } else if (direction == 1) {
+                path.moveTo(cx, cy + size);
+                path.lineTo(cx - size, cy - size * 0.72f);
+                path.lineTo(cx + size, cy - size * 0.72f);
+            } else if (direction == 2) {
+                path.moveTo(cx - size, cy);
+                path.lineTo(cx + size * 0.72f, cy - size);
+                path.lineTo(cx + size * 0.72f, cy + size);
+            } else {
+                path.moveTo(cx + size, cy);
+                path.lineTo(cx - size * 0.72f, cy - size);
+                path.lineTo(cx - size * 0.72f, cy + size);
+            }
+            path.close();
+            canvas.drawPath(path, fill);
+        }
+
+        private void drawLabel(Canvas canvas, float cx, float cy, float textSize, String label) {
+            text.setTextSize(textSize);
+            Paint.FontMetrics fm = text.getFontMetrics();
+            canvas.drawText(label, cx, cy - (fm.ascent + fm.descent) * 0.5f, text);
+        }
+    }
+}

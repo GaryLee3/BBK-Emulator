@@ -1,0 +1,41 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(bbk_android_native LANGUAGES C CXX)
+
+add_library(bbk_native SHARED
+    native_bridge.cpp
+    ergo/ergo_core_stub.cpp
+    ergo_core/android_nes_runtime.cpp
+    ergo_core/LPC_D6_SYNTH.C
+    ergo_core/nes_apu.c
+    ergo_core/nes_cpu.c
+    ergo_core/nes_crc32.c
+    ergo_core/nes_fdc.c
+    ergo_core/nes_joy.c
+    ergo_core/nes_mapper.c
+    ergo_core/vnes/cpu_vnes.c
+    ergo_core/vnes/ppu_dispatch.c
+    ergo_core/vnes/ppu_vnes.c
+)
+
+target_include_directories(bbk_native PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/ergo
+    ${CMAKE_CURRENT_SOURCE_DIR}/ergo_core
+    ${CMAKE_CURRENT_SOURCE_DIR}/ergo_core/vnes
+)
+
+target_compile_definitions(bbk_native PRIVATE
+    BBK_ANDROID=1
+)
+
+set_source_files_properties(ergo_core/LPC_D6_SYNTH.C PROPERTIES LANGUAGE C)
+
+target_compile_options(bbk_native PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:-std=gnu11 -Wno-c23-extensions -Wno-dangling-else -Wno-parentheses -Wno-unused-variable -Wno-unused-function>
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+)
+
+target_link_libraries(bbk_native
+    android
+    log
+)

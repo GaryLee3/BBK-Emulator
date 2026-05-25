@@ -1,0 +1,1034 @@
+#include <string.h>
+#include "nes_main.h"
+#include "nes_mapper.h"
+#ifndef WIN32
+#include "sys_uart.h"
+#include "sys_cfg.h"
+#endif
+
+#include "../vnes/ppu_vnes.h"
+#include "../vnes/cpu_vnes.h"
+
+#include "nes_fdc.h"
+#include "LPC_D6_SYNTH.H"
+
+#define LPC_ENABLE
+//int dbg_dump_cpu_memory = 0;
+
+#define INNO_CS_NONE		0
+#define INNO_CS_ROM			1
+#define INNO_CS_DRAM		2
+#define INNO_CS_HOLTEK		3
+
+//#define BANKTYPE_CRAM		0
+#define BANKTYPE_ROM		0
+#define BANKTYPE_RAM		0
+
+#define EVRAM thiz->VRAM
+#define EDRAM thiz->DRAM
+
+typedef struct {
+	unsigned char VRAM[ 32 * 1024];
+	unsigned char DRAM[512 * 1024]; // 8K / Page
+} MapperBBK;
+
+#ifndef WIN32
+// in main.c
+extern ergo_sys_cfg_t g_ergo_sys_cfg;
+#endif
+
+extern unsigned char* romfile;
+extern void* MapperContext;
+extern int MapperVariant;
+
+// inno asic
+static int           bMapRam;  // FF01 D3
+static int           bFF01_D4;
+static unsigned char bRomSel_89AB;
+static unsigned char nRegFF14; // 7 bit
+static unsigned char nRegFF1C; // 6 bit
+static unsigned char nRegFF24; // 6 bit
+static unsigned char nRegFF2C; // 6 bit
+static unsigned char nRegSPInt; // 1bit
+
+//------------------------------------------------------------------------------
+
+// holtek asic
+static int bSplitMode;
+static int bEnableIRQ;
+static int nLineCount;
+
+static int			 nNrOfSR;
+static int			 nNrOfVR;
+static unsigned char QueueSR[32];
+static unsigned char QueueVR[32];
+static int			 nQIndex;
+
+//------------------------------------------------------------------------------
+
+static int		nCurScanLine;
+static int		bDiskAccess;
+static int		nKbdLED;
+
+//------------------------------------------------------------------------------
+
+// for ROM and RAM
+//	LPBYTE	DISK;
+
+//------------------------------------------------------------------------------
+
+static int thLPC;
+
+#define SP_BUF_SIZE 16
+static unsigned char nSPData[SP_BUF_SIZE];
+static int           nSPReadPos;
+static int           nSpWritePos;
+
+static int nResetLPC;
+static int bRunLPC;
+static int reqLPC;
+static int ackLPC;
+static int thdLPC;
+
+static int lpc_eos;
+
+static unsigned char* BIOS;
+
+FDC theFDC;
+
+#undef EVRAM
+#undef EDRAM
+#include "171_sb2k.inc"
+#define EVRAM thiz->VRAM
+#define EDRAM thiz->DRAM
+
+//==============================================================================
+
+int FeedLPC(void* host, unsigned char* food)
+{
+	int ret;
+
+	ret = LPC_CMD_NONE;
+
+	while (nSPReadPos == nSpWritePos) {
+		if (!bRunLPC) {
+			ret = LPC_CMD_STOP;
+			break;
+		} else if (nResetLPC) {
+			ret = LPC_CMD_RESET;
+			nResetLPC = 0;
+			break;
+		}
+
+		sys_sleep(lpc_eos ? 50 : 10);
+	}
+
+	if (LPC_CMD_NONE == ret) {
+		*food = nSPData[nSPReadPos];
+		nSPReadPos = (nSPReadPos + 1) & (SP_BUF_SIZE - 1);
+		ret = LPC_CMD_PAYLOAD;
+	} else {
+		sys_event_set(ackLPC);
+	}
+
+	return ret;
+}
+
+static short pcmBuf[4096]; // should be enough
+
+int LPCThreadProc(void* lpParam)
+{
+	void* synLPC;
+
+	sys_aux_audio_open();
+
+	synLPC = lpc_d6_synth_new(FeedLPC, 0, MapperVariant == 1 ? LPC_STD_VARIANT_SB2K : LPC_STD_VARIANT_BBK);
+
+	while (bRunLPC) {
+		int pcm_size;
+
+		short* pcm;
+
+		lpc_eos = lpc_d6_synth_do(synLPC, pcmBuf, &pcm_size, 0);
+
+		pcm = pcmBuf;
+		//pcm_size *= sizeof(short);
+
+		while (pcm_size > 0) {
+			int consumed;
+
+			consumed = sys_aux_audio_write(pcm, pcm_size);
+			pcm += consumed;// / 2;
+			pcm_size -= consumed;
+
+			// command response
+			if (!bRunLPC) {
+				sys_event_set(ackLPC);
+				break;
+			}
+
+			if (nResetLPC) {
+				nResetLPC = 0;
+				lpc_d6_synth_reset(synLPC);
+				sys_event_set(ackLPC);
+			}
+
+			if (0 == consumed) {
+				//sysprintf("+");
+				sys_sleep(10);
+			}
+		}
+
+		if (lpc_eos) sys_aux_audio_drain();
+	}
+
+	lpc_d6_synth_delete(synLPC);
+
+	sys_aux_audio_drain();
+	sys_aux_audio_close();
+
+	return 0;
+}
+ 
+//==============================================================================
+
+static void SetPROM_Bank(int index, void* p, int dummy)
+{
+	// 8K
+	switch (index) {
+		case 0:
+		case 1:
+			break;
+		case 2: // 45
+			set_CPU_bank2_mem(p);
+			break;
+		case 3: // 67
+			set_CPU_bank3_mem(p);
+			break;
+		case 4: // 89
+			set_CPU_bank4_mem(p);
+			break;
+		case 5: // AB
+			set_CPU_bank5_mem(p);
+			break;
+		case 6: // CD
+			set_CPU_bank6_mem(p);
+			break;
+		case 7: // EF
+			set_CPU_bank7_mem(p);
+			break;
+		default:
+			break;
+	}
+}
+
+static void SetVROM_Bank(int index, void* p, int dummy)
+{
+	VPPU_SetVRamMem(index & 7, p);
+}
+
+//------------------------------------------------------------------------------
+
+extern unsigned char VRAM[];
+
+void MAP171_Reset()
+{
+	MapperBBK* thiz = MapperContext;
+
+	cpu6502_hook_read();
+
+	BIOS = romfile + 16;
+
+	// 6000-7FFF
+	set_CPU_bank3_mem(EDRAM + 0x7A000);
+
+	// 4xxx - 7xxx: Fixed Map
+	SetPROM_Bank(2, EDRAM + 0x78000, 0); // 8K
+	SetPROM_Bank(3, EDRAM + 0x7A000, 0); // 8K
+
+	// 8xxx - Bxxx
+	SetPROM_Bank(4, EDRAM + 0x0000, 0); // 8K
+	SetPROM_Bank(5, EDRAM + 0x2000, 0); // 8K
+
+	// Cxxx - Fxxx
+	SetPROM_Bank(6, BIOS + 0x1C000, 0); // 8K
+	SetPROM_Bank(7, BIOS + 0x1E000, 0); // 8K
+
+	VPPU_SetMirroring(0, 1, 0, 1); // VRAM_VMIRROR
+
+	// inno asic
+	bMapRam   = 0;
+	nRegFF14  = 0;
+	nRegFF1C  = 0;
+	nRegFF24  = 0;
+	nRegFF2C  = 0;
+	nRegSPInt = 0;
+
+	bRomSel_89AB = 0;
+
+//------------------------------------------------------------------------------
+
+	// holtek asic
+	bSplitMode = 0;
+
+	bEnableIRQ = 0;
+
+	nLineCount = 0;
+
+	nNrOfSR = nNrOfVR = 0;
+
+	nQIndex = 0;
+
+	memset(QueueSR, 0, sizeof(QueueSR));
+	memset(QueueVR, 0, sizeof(QueueVR));
+
+	nCurScanLine = 0;
+	bDiskAccess  = 0;
+
+//------------------------------------------------------------------------------
+
+	nResetLPC = 0;
+	nSPReadPos = nSpWritePos = 0;
+}
+
+//------------------------------------------------------------------------------
+
+static int CheckIRQ()
+{
+	if (254 == nLineCount && bSplitMode) {
+		if (nQIndex == nNrOfSR) {
+			if (bEnableIRQ) {
+//				nes->cpu->SetIRQ(IRQ_MAPPER);
+				cpu6502_set_irq(IRQ_MAPPER);
+				return 1;
+			}
+		}
+	}
+
+	if (254 == nLineCount && !bSplitMode) {
+		if (bEnableIRQ) {
+//			nes->cpu->SetIRQ(IRQ_MAPPER);
+			cpu6502_set_irq(IRQ_MAPPER);
+			return 1;
+		}
+	}
+
+//	nes->cpu->ClrIRQ(IRQ_MAPPER);
+	cpu6502_clr_irq(IRQ_MAPPER);
+
+	return 0;
+}
+
+void MAP171_HSync(int nScanline)
+{
+	MapperBBK* thiz = MapperContext;
+
+	nCurScanLine = nScanline;
+
+	// auto start while IRQ pending
+	if (0 == nScanline && bSplitMode) {
+		unsigned char page;
+
+		// continue use settings of last frame
+		nQIndex = 0;
+
+		nLineCount = QueueSR[nQIndex];
+
+		page = QueueVR[nQIndex] & 15;	// 2K
+		SetVROM_Bank(0, EVRAM + page * 0x0800 + 0x0000, BANKTYPE_CRAM);
+		SetVROM_Bank(1, EVRAM + page * 0x0800 + 0x0400, BANKTYPE_CRAM);
+		
+		page = (QueueVR[nQIndex] >> 4) & 15;	// 2K
+		SetVROM_Bank(2, EVRAM + page * 0x0800 + 0x0000, BANKTYPE_CRAM);
+		SetVROM_Bank(3, EVRAM + page * 0x0800 + 0x0400, BANKTYPE_CRAM);
+		
+		nQIndex++;
+	}
+
+	if (nScanline >= 240)
+		return;
+
+	CheckIRQ();
+
+	if (255 == nLineCount) {
+		if (nQIndex != nNrOfSR) {
+			unsigned char page;
+
+			nLineCount = QueueSR[nQIndex];
+
+			page = QueueVR[nQIndex] & 15;	// 2K
+			SetVROM_Bank(0, EVRAM + page * 0x0800 + 0x0000, BANKTYPE_CRAM);
+			SetVROM_Bank(1, EVRAM + page * 0x0800 + 0x0400, BANKTYPE_CRAM);
+			
+			page = (QueueVR[nQIndex] >> 4) & 15;	// 2K
+			SetVROM_Bank(2, EVRAM + page * 0x0800 + 0x0000, BANKTYPE_CRAM);
+			SetVROM_Bank(3, EVRAM + page * 0x0800 + 0x0400, BANKTYPE_CRAM);
+
+			nQIndex++;
+		}
+	} else if (bSplitMode || bEnableIRQ) {
+		nLineCount++;
+	}
+}
+
+void MAP171_VSync(void)
+{
+}
+
+//------------------------------------------------------------------------------
+
+static int MapAddr(int addr, int* cs_type, int is_write)
+{
+	int phy_addr;
+
+	int type;
+
+	phy_addr = 0;
+	type = INNO_CS_NONE;
+
+	switch (addr >> 13) {
+//		case 0: // 01
+		case 1: // 23
+			if (!(addr & 2) && bMapRam && !bFF01_D4 && is_write) {
+				type = INNO_CS_DRAM;
+				phy_addr = 0x7A000 + (addr & 0x1FFF);
+			}
+			break;
+		case 2: // 45
+		case 3: // 67
+			type = INNO_CS_DRAM;
+			phy_addr = 0x78000 + (addr & 0x3FFF);
+			break;
+		case 4: // 89
+			if (nRegFF14 & 0x40) {
+				type = INNO_CS_DRAM;
+				phy_addr = (nRegFF14 & 0x3F) * 0x2000 + (addr & 0x1FFF);
+			} else if (!is_write) {
+				type = INNO_CS_ROM;
+				phy_addr = (nRegFF14 & 0xF) * 0x2000 + (addr & 0x1FFF);
+			}
+			break;
+		case 5: // AB
+			if (nRegFF14 & 0x40) {
+				type = INNO_CS_DRAM;
+				phy_addr = (nRegFF1C & 0x3F) * 0x2000 + (addr & 0x1FFF);
+			} else if (!is_write) {
+				type = INNO_CS_ROM;
+				phy_addr = (nRegFF1C & 0xF) * 0x2000 + (addr & 0x1FFF);
+			}
+			break;
+		case 6: // CD
+			if (bMapRam) {
+				type = INNO_CS_DRAM;
+				phy_addr = (nRegFF24 & 0x3F) * 0x2000 + (addr & 0x1FFF);
+			} else if (!is_write) {
+				type = INNO_CS_ROM;
+				phy_addr = 0x1C000 + (addr & 0x1FFF);
+			}
+			break;
+		case 7: // EF
+			if (addr < 0xFF00) {
+				if (bMapRam) {
+					type = INNO_CS_DRAM;
+					phy_addr = (nRegFF2C & 0x3F) * 0x2000 + (addr & 0x1FFF);
+				} else if (!is_write) {
+					type = INNO_CS_ROM;
+					phy_addr = 0x1E000 + (addr & 0x1FFF);
+				}
+			} else if (is_write) { // FF00-FFFF
+				// IO
+				type = INNO_CS_HOLTEK;
+				phy_addr = addr & 0xFF;
+			} else if (bMapRam) {
+				// Read
+				type = INNO_CS_DRAM;
+				phy_addr = (nRegFF2C & 0x3F) * 0x2000 + (addr & 0x1FFF);
+			} else if (0 == (addr & 7)) { // Map to ROM
+				// Read IO
+				type = INNO_CS_HOLTEK;
+				phy_addr = addr & 0xFF;
+			} else {
+				type = INNO_CS_ROM;
+				phy_addr = 0x1E000 + (addr & 0x1FFF);
+			}
+			break;
+		default:
+			type = INNO_CS_NONE;
+			break;
+	}
+
+	if (cs_type) *cs_type = type;
+
+	return phy_addr;
+}
+
+//------------------------------------------------------------------------------
+
+// 4018-5FFF
+uint8 MAP171_ReadLow(uint16 addr)
+{
+	MapperBBK* thiz = MapperContext;
+
+//	return EDRAM[0x78000 + (addr & 0x1FFF)];
+	int cs_type;
+	int phy_addr;
+
+	phy_addr = MapAddr(addr, &cs_type, 0);
+
+	if (INNO_CS_ROM == cs_type)
+		return BIOS[phy_addr];
+
+	if (INNO_CS_DRAM == cs_type) {
+		unsigned char data;
+
+		data = EDRAM[phy_addr];
+
+		return data;
+	}
+
+	return 0;
+}
+
+// 8000-FFFF
+uint8 MAP171_Read(uint16 addr)
+{
+	uint8 data;
+	int cs_type;
+	int phy_addr;
+	MapperBBK* thiz = MapperContext;
+
+	phy_addr = MapAddr(addr, &cs_type, 0);
+
+//	sysprintf("R %04X:%08X %d\r\n", addr, phy_addr, cs_type);
+
+	if (INNO_CS_ROM == cs_type)
+		return BIOS[phy_addr];
+
+	if (INNO_CS_DRAM == cs_type) {
+		unsigned char data;
+
+		data = EDRAM[phy_addr];
+
+//		if ((addr & 0xFF00) == 0x9A00) {
+//			sysprintf("r %04X:%08X -> %02X\r\n", addr, phy_addr, data);
+//		}
+
+		return data;
+	}
+
+	// FDC
+	if (addr >= 0xFF80 && addr <= 0xFFB8) {
+		unsigned char nPort;
+
+		nPort = (addr >> 3) & 7;
+
+		data = FdcRead(&theFDC, nPort);
+
+		bDiskAccess = 1;
+
+		return data;
+	}
+
+	bDiskAccess = 0;
+
+	switch (addr) {
+		case 0xFF40:
+			return 0;
+		case 0xFF48: {
+			unsigned status = 0;
+#if 0
+			if (!nes->lpt->Error())   status |= 0x08;
+			if (nes->lpt->Select())   status |= 0x10;
+			if (nes->lpt->PaperOut()) status |= 0x20;
+			if (!nes->lpt->Ack())     status |= 0x40;
+			if (nes->lpt->BusyN())    status |= 0x80;
+#endif
+			data = status;
+		}
+			return data;
+		case 0xFF50:
+			// PC Card
+			return 0;
+
+//------------------------------------------------------------------------------
+
+		case 0xFF18:
+#ifdef LPC_ENABLE
+			if (((nSpWritePos + 1) & (SP_BUF_SIZE - 1)) == nSPReadPos)
+				data = 0x00; // buffer full, busy
+			else
+#endif
+				data = 0x8F; // idle
+			return data;
+
+//------------------------------------------------------------------------------
+
+		default:
+		//	DEBUGOUT("Read %02X\n", addr);
+			break;
+	}
+
+	return 0;
+}
+
+//------------------------------------------------------------------------------
+
+// 4018-5FFF
+void MAP171_WriteLow(uint16 addr, uint8 data)
+{
+	MapperBBK* thiz = MapperContext;
+
+//	EDRAM[0x78000 + (addr & 0x1FFF)] = data;
+
+	int cs_type;
+	int phy_addr;
+
+	phy_addr = MapAddr(addr, &cs_type, 1);
+
+	if (INNO_CS_DRAM == cs_type) {
+		EDRAM[phy_addr] = data;
+		return;
+	}
+}
+
+// 8000-FFFF
+void MAP171_Write(uint16 addr, uint8 data)
+{
+	int bPrevSplitMode;
+	int bPrevbEnableIRQ;
+
+	int cs_type;
+	int phy_addr;
+
+	MapperBBK* thiz = MapperContext;
+
+	phy_addr = MapAddr(addr, &cs_type, 1);
+
+	if (INNO_CS_DRAM == cs_type) {
+		// fix IRQ handler for mine.cmd
+		if (phy_addr == 0x7FFFE && data == 0x9B)
+			data = 0x96;
+
+//		if ((addr & 0xFFF0) == 0x9A00) {
+//			sysprintf("w %04X:%08X -> %02X\r\n", addr, phy_addr, data);
+//		}
+
+		EDRAM[phy_addr] = data;
+		return;
+	}
+
+	// FDC
+	if (addr >= 0xFF80 && addr <= 0xFFB8) {
+		unsigned char nPort;
+
+		nPort = (addr >> 3) & 7;
+
+		bDiskAccess = 1;
+
+		FdcWrite(&theFDC, nPort, data);
+		return;
+	}
+
+	bDiskAccess = 0;
+
+	switch (addr) {
+		case 0xFF00:	// KeyBoardLEDPort
+			// D2: !CapsLock
+			// D1: !NumLock
+			nKbdLED = ((data >> 1) & 3) ^ 3;
+			break;
+
+		case 0xFF01:	// VideoCtrlPort
+			// D6 : [holtek] bSplitMode : Mode
+			// D4 : [ inno ] PPU Reg Shadow
+			// D3 : [ inno ] C000-FFFF map to EDRAM/-ROM
+			// D2 : [holtek] INT count/-load : Work
+			// D[1:0] : [holtek] 6116's AV10 connection
+			//          00: AV10
+			//          01: AV11
+			//          10: 0
+			//          11: 1
+//			DEBUGOUT("Write VideoCtrlPort %02X -> [%04X]\n", data, addr);
+//			DEBUGOUT("Write %02X -> [%04X]\n", data, addr);
+			switch (data & 3) {
+				case 0: VPPU_SetMirroring(0, 1, 0, 1); break; // VRAM_VMIRROR
+				case 1: VPPU_SetMirroring(0, 0, 1, 1); break; // VRAM_HMIRROR
+				case 2: VPPU_SetMirroring(0, 0, 0, 0); break; // VRAM_MIRROR4L
+				case 3: VPPU_SetMirroring(1, 1, 1, 1); break; // VRAM_MIRROR4H
+			}
+
+			bPrevSplitMode = bSplitMode;
+			bSplitMode = (data & 0x40) ? 1 : 0;
+
+			bPrevbEnableIRQ = bEnableIRQ;
+			bEnableIRQ = (data & 4) ? 1 : 0;
+
+			if (bEnableIRQ ^ bPrevbEnableIRQ) {
+				if (bEnableIRQ)
+					bEnableIRQ = 1;
+			}
+
+			CheckIRQ();
+
+			bFF01_D4 = !!(data & 0x10);
+
+			if (data & 8) {
+				// map C000-FFF to EDRAM, page truncated to 512K
+				SetPROM_Bank(6, EDRAM + nRegFF24 * 0x2000, BANKTYPE_RAM);
+				SetPROM_Bank(7, EDRAM + nRegFF2C * 0x2000, BANKTYPE_RAM);
+
+				bMapRam = 1;
+			} else {
+				// map C000-FFF to ROM
+				SetPROM_Bank(6, BIOS + 0x1C000, BANKTYPE_ROM);
+				SetPROM_Bank(7, BIOS + 0x1E000, BANKTYPE_ROM);
+
+				bMapRam = 0;
+			}
+			break;
+
+		case 0xFF02:	// IntCountPortL
+			// D[3:0] : counter
+//			nLineCount &= 0xF0;
+//			nLineCount |= data & 0x0F;
+			nLineCount = data;
+			break;
+
+		case 0xFF06:	// IntCountPortH
+			// D[3:0] : counter
+			nLineCount &= 0x0F;
+			nLineCount |= (data & 0x0F) << 4;
+			break;
+
+//------------------------------------------------------------------------------
+
+		case 0xFF04:	// DRAMPagePort
+//			DEBUGOUT("Write %02X -> [%04X]\n", data, addr);
+
+			nRegFF14 = (data << 1) & 0x7F;
+			nRegFF1C = ((data << 1) & 0x3F) | 1;
+
+			bRomSel_89AB = !(data & 0x20);
+
+			if (bRomSel_89AB) {
+				// ROM
+				data &= 0x07;	//  128K
+				SetPROM_Bank(4, BIOS + data * 0x4000 + 0x0000, BANKTYPE_ROM); // 8000 - 9FFF : 8K
+				SetPROM_Bank(5, BIOS + data * 0x4000 + 0x2000, BANKTYPE_ROM); // A000 - BFFF : 8K
+			} else {
+				// DRAM
+				data &= 0x1F;	//  512K
+				SetPROM_Bank(4, EDRAM + data * 0x4000 + 0x0000, BANKTYPE_RAM); // 8000 - 9FFF : 8K
+				SetPROM_Bank(5, EDRAM + data * 0x4000 + 0x2000, BANKTYPE_RAM); // A000 - BFFF : 8K
+			}
+			break;
+
+		case 0xFF14:
+//			DEBUGOUT("Write %02X -> [%04X]\n", data, addr);
+			data &= 0x3F;	//  512K
+			nRegFF14 = data | 0x40;
+			bRomSel_89AB = 0;
+
+			SetPROM_Bank(4, EDRAM + data * 0x2000, BANKTYPE_RAM);
+			break;
+		case 0xFF1C:
+//			DEBUGOUT("Write %02X -> [%04X]\n", data, addr);
+			nRegFF1C = data & 0x3F;
+			bRomSel_89AB = 0;
+
+			SetPROM_Bank(5, EDRAM + nRegFF1C * 0x2000, BANKTYPE_RAM);
+			break;
+		case 0xFF24:	// DRAMPagePortCD : 6
+//			DEBUGOUT("Write %02X -> [%04X]\n", data, addr);
+			nRegFF24 = data & 0x3F; 
+
+			if (bMapRam)
+				SetPROM_Bank(6, EDRAM + nRegFF24 * 0x2000, BANKTYPE_RAM);
+			break;
+		case 0xFF2C:	// DRAMPagePortEF : 7
+//			DEBUGOUT("Write %02X -> [%04X]\n", data, addr);
+			nRegFF2C = data & 0x3F; 
+			if (bMapRam)
+				SetPROM_Bank(7, EDRAM + nRegFF2C * 0x2000, BANKTYPE_RAM);
+			break;
+
+//------------------------------------------------------------------------------
+
+		case 0xFF12: // Init
+			if (!bEnableIRQ) {
+				nNrOfSR = 0;
+				nNrOfVR = 0;
+
+				if (bSplitMode)
+					nQIndex = 0;
+			}
+			CheckIRQ();
+			break;
+		case 0xFF0A: // Scanline
+			QueueSR[nNrOfSR] = data;
+			if (bEnableIRQ)
+				nNrOfSR = 0;
+			else
+				nNrOfSR++;
+			CheckIRQ();
+			break;
+		case 0xFF1A: // VideoBank
+			QueueVR[nNrOfVR] = data;
+			if (bEnableIRQ)
+				nNrOfVR = 0;
+			else
+				nNrOfVR++;
+			CheckIRQ();
+			break;
+		case 0xFF22: // Start
+			if (bSplitMode) {
+				unsigned char page;
+
+				if (!bEnableIRQ) {
+					nQIndex = 0;//nNrOfSR;
+					nLineCount = 0;
+				}
+
+				nLineCount = QueueSR[nQIndex];
+
+				page = QueueVR[nQIndex] & 15;	// 2K
+				SetVROM_Bank(0, EVRAM + page * 0x0800 + 0x0000, BANKTYPE_CRAM);
+				SetVROM_Bank(1, EVRAM + page * 0x0800 + 0x0400, BANKTYPE_CRAM);
+
+				page = (QueueVR[nQIndex] >> 4) & 15;	// 2K
+				SetVROM_Bank(2, EVRAM + page * 0x0800 + 0x0000, BANKTYPE_CRAM);
+				SetVROM_Bank(3, EVRAM + page * 0x0800 + 0x0400, BANKTYPE_CRAM);
+
+				nQIndex++;
+			}
+
+			CheckIRQ();
+			break;
+
+		case 0xFF03:	// VideoDataPort0
+			data &= 0x0F;	// 2K
+			SetVROM_Bank(0, EVRAM + data * 0x0800 + 0x0000, BANKTYPE_CRAM);
+			SetVROM_Bank(1, EVRAM + data * 0x0800 + 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF0B:	// VideoDataPort1
+			data &= 0x0F;	// 2K
+			SetVROM_Bank(2, EVRAM + data * 0x0800 + 0x0000, BANKTYPE_CRAM);
+			SetVROM_Bank(3, EVRAM + data * 0x0800 + 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF13:	// VideoDataPort2
+			data &= 0x0F;	// 2K
+			SetVROM_Bank(4, EVRAM + data * 0x0800 + 0x0000, BANKTYPE_CRAM);
+			SetVROM_Bank(5, EVRAM + data * 0x0800 + 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF1B:	// VideoDataPort3
+			data &= 0x0F;	// 2K
+			SetVROM_Bank(6, EVRAM + data * 0x0800 + 0x0000, BANKTYPE_CRAM);
+			SetVROM_Bank(7, EVRAM + data * 0x0800 + 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF23:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(0, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF2B:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(1, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF33:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(2, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF3B:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(3, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF43:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(4, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF4B:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(5, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF53:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(6, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+		case 0xFF5B:
+			data &= 0x1F;	// 1K
+			SetVROM_Bank(7, EVRAM + data * 0x0400, BANKTYPE_CRAM);
+			break;
+
+//------------------------------------------------------------------------------
+
+		case 0xFF10:	// SoundPort0/SpeakInitPort
+			if (0 == nRegSPInt && (data & 1)) {
+				nResetLPC = 1;
+				//if (dbg_dump_cpu_memory)
+				//	cpu_dump_memory();
+#ifdef LPC_ENABLE
+//				::WaitForSingleObject(ackLPC, INFINITE);
+				//sysprintf("Reset LPC...");
+				sys_event_wait(ackLPC);
+				//sysprintf("done\r\n");
+#endif
+			}
+
+			nRegSPInt = data & 1;
+			break;
+		case 0xFF18:	// SoundPort1/SpeakDataPort
+			//sys_sleep(1);
+#ifdef LPC_ENABLE
+			while (((nSpWritePos + 1) & (SP_BUF_SIZE - 1)) == nSPReadPos) {
+				//sysprintf("#");
+				sys_sleep(10); // should not be here
+			}
+
+			nSPData[nSpWritePos] = data;
+			nSpWritePos = (nSpWritePos + 1) & (SP_BUF_SIZE - 1);
+#endif
+			break;
+
+//------------------------------------------------------------------------------
+
+		case 0xFF40:	// PCDaCtPortO/PCCDataPort
+			// D4 : Signal to PC's ERROR
+			// D[3:0] : Output PC data
+			//nes->lpt->Write(data);
+			break;
+		case 0xFF48:	// PCCtrlPortI/PCCStatsPortI/PCDataPortIH
+			// D[7:4] : PC input data
+			// D3 : Signal of PC's pin STB
+			data = data;
+			break;
+		case 0xFF50:	// PCDataPortIL/PCCCtrlPoutO
+			// D[3:0] : PC input data
+			//nes->lpt->StrobeN(!(data & 1));
+			//nes->lpt->LineFeedN(!(data & 2));
+			//nes->lpt->Reset(!(data & 4));
+			//nes->lpt->SelectPrinterN(!(data & 8));
+			break;
+
+//------------------------------------------------------------------------------
+
+//		case 0xFF09:
+//		case 0xFF17:
+//			data = data;
+//			break;
+
+		default:
+//			DEBUGOUT("Write %02X -> [%04X]\n", data, addr);
+			break;
+	}
+}
+
+//==============================================================================
+
+void* MAP171_New()
+{
+	if (MapperVariant == 1) return MAP171_SB2K_New();
+
+	MapperBBK* thiz;
+
+	thiz = (MapperBBK*)mymalloc(0, sizeof(MapperBBK));
+
+	memset(thiz, 0, sizeof(MapperBBK));
+
+	FdcInit(&theFDC);
+
+#ifdef WIN32
+//	FdcLoadDiskImage(&theFDC, "C:\\Emulator\\ROM\\001.IMG");
+//	FdcLoadDiskImage(&theFDC, "C:\\Emulator\\ROM\\GUNNAC.IMG");
+//	FdcLoadDiskImage(&theFDC, "C:\\Emulator\\ROM\\BBGWIN.IMG");
+	FdcLoadDiskImage(&theFDC, "C:\\Emulator\\vnes_bbk_fd1\\003.img");
+//	FdcLoadDiskImage(&theFDC, "C:\\Emulator\\ROM\\000_CMD.img");
+//	FdcLoadDiskImage(&theFDC, "C:\\Emulator\\vnes_bbk_fd1\\006.img");
+#else
+//	FdcLoadDiskImage(&theFDC, "0:000.img");
+//	FdcLoadDiskImage(&theFDC, "0:003.img");
+//	FdcLoadDiskImage(&theFDC, "0:004.img"); // ÇáÇáËÉËÉÑ§DOS V2.0
+//	FdcLoadDiskImage(&theFDC, "0:021.img"); // ÉñÆæ»­±Ê(V2.0)
+//	FdcLoadDiskImage(&theFDC, "0:043.img"); // ³ÇÊÐÓ¢Óï
+//	FdcLoadDiskImage(&theFDC, "0:BBGWIN.img");
+	FdcLoadDiskImage(&theFDC, g_ergo_sys_cfg.str);
+#endif
+
+	return thiz;
+}
+
+void MAP171_Delete()
+{
+//	MapperBBK* thiz = ctx;
+	bRunLPC = 0;
+
+	sys_event_wait(ackLPC);
+
+	sys_thread_end(thLPC);
+
+	sys_event_delete(reqLPC);
+	sys_event_delete(ackLPC);
+
+	// destruct
+	FdcDone(&theFDC);
+}
+
+int MAP171_Get(int index)
+{
+	if (MGI_DISK_ACCESS == index)
+		return bDiskAccess;
+
+	if (MGI_KBD_LED == index)
+		return nKbdLED;
+
+	return 0;
+}
+
+void MAP171_Set(int index, int value)
+{
+}
+
+void MAP171_Init(void)
+{
+	if (MapperVariant == 1) {
+		MAP171_SB2K_Init();
+	} else {
+	NES_Mapper->Reset    = MAP171_Reset;
+	NES_Mapper->ReadLow  = MAP171_ReadLow;
+	NES_Mapper->WriteLow = MAP171_WriteLow;
+	NES_Mapper->Read     = MAP171_Read;
+	NES_Mapper->Write    = MAP171_Write;
+	NES_Mapper->HSync    = MAP171_HSync;
+	NES_Mapper->VSync    = MAP171_VSync;
+	NES_Mapper->Delete   = MAP171_Delete;
+	NES_Mapper->Get      = MAP171_Get;
+	NES_Mapper->Set      = MAP171_Set;
+	}
+
+	NES_Mapper->Delete   = MAP171_Delete;
+
+	reqLPC = sys_event_create();
+	ackLPC = sys_event_create();
+
+	sys_event_reset(reqLPC);
+	sys_event_reset(ackLPC);
+
+	nKbdLED = 0;
+
+	bRunLPC = 1;
+	lpc_eos = 1;
+#ifdef LPC_ENABLE
+	thLPC = sys_thread_start(LPCThreadProc);
+#endif
+}
+
+//==============================================================================

@@ -1,0 +1,32 @@
+# Gradle / Android build output
+.gradle/
+build/
+**/build/
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+
+# Local SDK paths and machine-specific config
+local.properties
+
+# Native build intermediates
+.cxx/
+**/.cxx/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+
+# Local source copy of legacy TF-card files. The APK-packaged BBK copy lives in
+# app/src/main/assets/bbk-img-pack/ and is intentionally tracked.
+/tfcard/
+
+# Local source copy of the SB2K emulator project. The APK-packaged SB2K images
+# live in app/src/main/assets/sb2k-img-pack/ and are intentionally tracked.
+/sb2k/

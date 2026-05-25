@@ -1,0 +1,164 @@
+#include <jni.h>
+#include <cstdint>
+
+#include "ergo/ergo_core_stub.h"
+
+extern "C" int bbk_android_load_rom_path(const char* rom_path, const char* disk_path);
+extern "C" int bbk_android_load_machine_path(int machine, const char* rom_path, const char* disk_path);
+extern "C" void bbk_android_unload();
+extern "C" int bbk_android_step_frame();
+extern "C" int bbk_android_copy_frame(uint32_t* target, int pixel_count);
+extern "C" int bbk_android_frame_width();
+extern "C" int bbk_android_frame_height();
+extern "C" int bbk_android_is_loaded();
+extern "C" void bbk_android_set_joypad(int player, int mask);
+extern "C" void bbk_android_set_key(int usage, int pressed);
+extern "C" void bbk_android_set_mouse(int buttons, int dx, int dy);
+extern "C" int bbk_android_audio_sample_rate();
+extern "C" int bbk_android_read_audio(int source, short* out, int max_samples);
+extern "C" const char* bbk_android_debug_stats();
+extern "C" long long bbk_android_frame_serial();
+extern "C" int bbk_android_disk_access();
+extern "C" int bbk_android_disk_dirty();
+extern "C" int bbk_android_save_disk_image();
+extern "C" const char* bbk_android_last_error();
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeStatus(JNIEnv* env, jclass) {
+    return env->NewStringUTF(bbk_core_status());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeLoadRomPath(
+        JNIEnv* env, jclass, jstring romPath, jstring diskPath) {
+    const char* rom = romPath ? env->GetStringUTFChars(romPath, nullptr) : nullptr;
+    const char* disk = diskPath ? env->GetStringUTFChars(diskPath, nullptr) : nullptr;
+
+    const int result = bbk_android_load_rom_path(rom, disk);
+
+    if (romPath && rom) env->ReleaseStringUTFChars(romPath, rom);
+    if (diskPath && disk) env->ReleaseStringUTFChars(diskPath, disk);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeLoadMachinePath(
+        JNIEnv* env, jclass, jint machine, jstring romPath, jstring diskPath) {
+    const char* rom = romPath ? env->GetStringUTFChars(romPath, nullptr) : nullptr;
+    const char* disk = diskPath ? env->GetStringUTFChars(diskPath, nullptr) : nullptr;
+
+    const int result = bbk_android_load_machine_path(machine, rom, disk);
+
+    if (romPath && rom) env->ReleaseStringUTFChars(romPath, rom);
+    if (diskPath && disk) env->ReleaseStringUTFChars(diskPath, disk);
+    return result;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeUnload(JNIEnv*, jclass) {
+    bbk_android_unload();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeStepFrame(JNIEnv*, jclass) {
+    return bbk_android_step_frame() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeFrameWidth(JNIEnv*, jclass) {
+    return bbk_android_frame_width();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeFrameHeight(JNIEnv*, jclass) {
+    return bbk_android_frame_height();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeIsLoaded(JNIEnv*, jclass) {
+    return bbk_android_is_loaded() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeSetJoypad(JNIEnv*, jclass, jint player, jint mask) {
+    bbk_android_set_joypad(player, mask);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeSetKey(JNIEnv*, jclass, jint usage, jboolean pressed) {
+    bbk_android_set_key(usage, pressed == JNI_TRUE ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeSetMouse(
+        JNIEnv*, jclass, jint buttons, jint dx, jint dy) {
+    bbk_android_set_mouse(buttons, dx, dy);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeAudioSampleRate(JNIEnv*, jclass) {
+    return bbk_android_audio_sample_rate();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeReadAudio(
+        JNIEnv* env, jclass, jint source, jshortArray target, jint maxSamples) {
+    if (!target || maxSamples <= 0) return 0;
+
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    if (maxSamples > capacity) maxSamples = capacity;
+
+    jshort* data = env->GetShortArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_android_read_audio(
+            source, reinterpret_cast<short*>(data), maxSamples);
+    env->ReleaseShortArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeDebugStats(JNIEnv* env, jclass) {
+    return env->NewStringUTF(bbk_android_debug_stats());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeFrameSerial(JNIEnv*, jclass) {
+    return static_cast<jlong>(bbk_android_frame_serial());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeLastError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(bbk_android_last_error());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeDiskAccess(JNIEnv*, jclass) {
+    return bbk_android_disk_access() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeDiskDirty(JNIEnv*, jclass) {
+    return bbk_android_disk_dirty() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeSaveDiskImage(JNIEnv*, jclass) {
+    return bbk_android_save_disk_image() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeReadFrame(
+        JNIEnv* env, jclass, jintArray target) {
+    if (!target) return JNI_FALSE;
+
+    const int pixelCount = bbk_android_frame_width() * bbk_android_frame_height();
+    if (env->GetArrayLength(target) < pixelCount) return JNI_FALSE;
+
+    jint* frame = env->GetIntArrayElements(target, nullptr);
+    if (!frame) return JNI_FALSE;
+    const int copied = bbk_android_copy_frame(
+            reinterpret_cast<uint32_t*>(frame), pixelCount);
+    env->ReleaseIntArrayElements(target, frame, 0);
+    return copied ? JNI_TRUE : JNI_FALSE;
+}

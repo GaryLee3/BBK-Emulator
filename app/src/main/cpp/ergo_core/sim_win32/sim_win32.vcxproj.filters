@@ -1,0 +1,70 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
+      <Extensions>cpp;c;cc;cxx;c++;cppm;ixx;def;odl;idl;hpj;bat;asm;asmx</Extensions>
+    </Filter>
+    <Filter Include="Header Files">
+      <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
+      <Extensions>h;hh;hpp;hxx;h++;hm;inl;inc;ipp;xsd</Extensions>
+    </Filter>
+    <Filter Include="Resource Files">
+      <UniqueIdentifier>{67DA6AB6-F800-4c08-8B7A-83BB121AAD01}</UniqueIdentifier>
+      <Extensions>rc;ico;cur;bmp;dlg;rc2;rct;bin;rgs;gif;jpg;jpeg;jpe;resx;tiff;tif;png;wav;mfcribbon-ms</Extensions>
+    </Filter>
+    <Filter Include="Source Files\nes">
+      <UniqueIdentifier>{fe915771-bb0f-4e5d-909d-f965c0e2bb05}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\redcode">
+      <UniqueIdentifier>{651ddb46-1ac9-43d9-89e6-539d6c3843d1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source Files\vnes">
+      <UniqueIdentifier>{54bf8132-ac3c-4d16-ae23-a20d00b49903}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="main.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="term_win32.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="..\MCS6502\MCS6502.c">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\nes_apu.c">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\nes_cpu.c">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\nes_crc32.c">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\nes_mapper.c">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\nes_fdc.c">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\redcode\6502.c">
+      <Filter>Source Files\redcode</Filter>
+    </ClCompile>
+    <ClCompile Include="..\nes_joy.c">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\LPC_D6_SYNTH.C">
+      <Filter>Source Files\nes</Filter>
+    </ClCompile>
+    <ClCompile Include="CWaveOut.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="..\vnes\cpu_vnes.c">
+      <Filter>Source Files\vnes</Filter>
+    </ClCompile>
+    <ClCompile Include="..\vnes\ppu_vnes.c">
+      <Filter>Source Files\vnes</Filter>
+    </ClCompile>
+  </ItemGroup>
+</Project>
