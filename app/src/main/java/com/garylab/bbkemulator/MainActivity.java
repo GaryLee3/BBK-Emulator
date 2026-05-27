@@ -10,6 +10,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Typeface;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
@@ -20,6 +21,10 @@ import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
@@ -34,7 +39,6 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -51,7 +55,6 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 public final class MainActivity extends Activity {
-    private static final int REQUEST_OPEN_ROM = 1001;
     private static final int REQUEST_OPEN_DISK = 1002;
     private static final long RENDER_DELAY_MS = 20;
     private static final long EMULATION_FRAME_NS = 20_000_000L;
@@ -64,6 +67,9 @@ public final class MainActivity extends Activity {
     private static final long SB2K_AUDIO_PREROLL_MS = 180;
     private static final long SB2K_AUDIO_PREROLL_POLL_MS = 5;
     private static final String TAG_AUDIO = "BBKAudio";
+    private static final String USER_DISK_ROOT = "user-disks";
+    private static final String IMPORT_ENTRY = "导入手机镜像...";
+    private static final String MANAGE_ENTRY = "管理已导入镜像...";
 
     private static final DeviceProfile BBK_PROFILE = new DeviceProfile(
             MACHINE_BBK,
@@ -135,11 +141,13 @@ public final class MainActivity extends Activity {
     private InputModeButton modeButton;
     private DiskLedView diskLedView;
     private DiskSaveButton diskSaveButton;
+    private TextView currentImageLabel;
     private LinearLayout topBar;
     private AudioOutput audioOutput;
     private DeviceProfile currentDevice = BBK_PROFILE;
     private String currentRomPath;
     private String currentDiskPath;
+    private String currentImageName;
     private int joypadMask;
     private int panelJoypadMask;
     private int hardwareJoypadMask;
@@ -176,6 +184,23 @@ public final class MainActivity extends Activity {
             this.iconResId = iconResId;
             this.launcherTitle = launcherTitle;
             this.launcherAbout = launcherAbout;
+        }
+    }
+
+    private static final class DiskChoice {
+        static final int BUNDLED = 0;
+        static final int USER = 1;
+        static final int IMPORT = 2;
+        static final int MANAGE = 3;
+
+        final int type;
+        final String name;
+        final File file;
+
+        DiskChoice(int type, String name, File file) {
+            this.type = type;
+            this.name = name;
+            this.file = file;
         }
     }
 
@@ -246,6 +271,7 @@ public final class MainActivity extends Activity {
         nativeUnload();
         currentRomPath = null;
         currentDiskPath = null;
+        currentImageName = null;
         setPreferredRefreshRate(0f);
         emulatorUiActive = false;
         emulatorView = null;
@@ -253,6 +279,7 @@ public final class MainActivity extends Activity {
         modeButton = null;
         diskLedView = null;
         diskSaveButton = null;
+        currentImageLabel = null;
         topBar = null;
 
         LinearLayout root = new LinearLayout(this);
@@ -352,16 +379,21 @@ public final class MainActivity extends Activity {
         });
         gamepadView = new GamepadView(this);
 
-        Button openButton = makeToolbarButton("ROM");
-        openButton.setOnClickListener(v -> confirmDiskSafe(this::openRomPicker));
-
-        Button diskButton = makeToolbarButton("DISK");
+        DiskLibraryButton diskButton = new DiskLibraryButton(this);
         diskButton.setOnClickListener(v -> openDiskPicker());
 
         diskLedView = new DiskLedView(this);
         diskSaveButton = new DiskSaveButton(this);
-        diskSaveButton.setVisibility(View.GONE);
-        diskSaveButton.setOnClickListener(v -> saveDiskImage());
+        diskSaveButton.setDirty(false);
+        diskSaveButton.setOnClickListener(v -> confirmSaveDiskImage());
+
+        currentImageLabel = new TextView(this);
+        currentImageLabel.setTextColor(0xFFDCE6F1);
+        currentImageLabel.setTextSize(12);
+        currentImageLabel.setSingleLine(true);
+        currentImageLabel.setGravity(Gravity.CENTER);
+        currentImageLabel.setIncludeFontPadding(false);
+        updateCurrentImageLabel();
 
         modeButton = new InputModeButton(this);
         modeButton.setMode(inputMode);
@@ -374,15 +406,12 @@ public final class MainActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(10), dp(6), dp(10), dp(6));
         bar.setBackgroundColor(0xF00B0F12);
-        bar.addView(diskButton, new LinearLayout.LayoutParams(dp(72), dp(42)));
-        LinearLayout.LayoutParams romParams = new LinearLayout.LayoutParams(dp(72), dp(42));
-        romParams.leftMargin = dp(8);
-        bar.addView(openButton, romParams);
+        bar.addView(diskButton, new LinearLayout.LayoutParams(dp(48), dp(34)));
         LinearLayout.LayoutParams ledParams = new LinearLayout.LayoutParams(dp(42), dp(32));
-        ledParams.leftMargin = dp(8);
+        ledParams.leftMargin = dp(4);
         bar.addView(diskLedView, ledParams);
         LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(dp(34), dp(32));
-        saveParams.leftMargin = dp(2);
+        saveParams.leftMargin = dp(4);
         bar.addView(diskSaveButton, saveParams);
         View spacer = new View(this);
         bar.addView(spacer, new LinearLayout.LayoutParams(
@@ -397,6 +426,8 @@ public final class MainActivity extends Activity {
         root.addView(bar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(74)));
+        root.addView(currentImageLabel, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(22)));
         root.addView(emulatorView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(gamepadView, new LinearLayout.LayoutParams(
@@ -427,6 +458,7 @@ public final class MainActivity extends Activity {
             if (showLauncherIfNeeded) {
                 currentRomPath = null;
                 currentDiskPath = null;
+                currentImageName = null;
             }
             if (profile.machine == MACHINE_SB2K) {
                 inputMode = MODE_KEYBOARD;
@@ -560,8 +592,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if ((requestCode != REQUEST_OPEN_ROM && requestCode != REQUEST_OPEN_DISK)
-                || resultCode != RESULT_OK || data == null) {
+        if (requestCode != REQUEST_OPEN_DISK || resultCode != RESULT_OK || data == null) {
             return;
         }
 
@@ -569,19 +600,9 @@ public final class MainActivity extends Activity {
         if (uri == null) return;
 
         try {
-            if (requestCode == REQUEST_OPEN_ROM) {
-                handleSmartRomSelection(uri);
-            } else {
-                File diskFile = prepareImportedDiskFile(copyUriToPrivateFile(uri, "selected.img"));
-                currentDiskPath = diskFile.getAbsolutePath();
-                if (currentRomPath != null) {
-                    loadCurrentSelection();
-                } else {
-                    showMessage("Disk selected. Open a ROM to boot with it.");
-                }
-            }
+            importUserImage(uri);
         } catch (Exception e) {
-            showMessage(e.getMessage());
+            showDialogMessage("导入失败", e.getMessage());
         }
     }
 
@@ -633,16 +654,6 @@ public final class MainActivity extends Activity {
             return true;
         }
         return super.onGenericMotionEvent(event);
-    }
-
-    private Button makeToolbarButton(String label) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setAllCaps(false);
-        button.setMinWidth(0);
-        button.setMinimumWidth(0);
-        button.setPadding(0, 0, 0, 0);
-        return button;
     }
 
     private void applySafeAreaInsets(LinearLayout root, LinearLayout bar) {
@@ -734,80 +745,40 @@ public final class MainActivity extends Activity {
         dialog.show();
     }
 
-    private Button makeLauncherButton(String label) {
-        Button button = new Button(this);
-        button.setText(label);
-        button.setAllCaps(false);
-        button.setTextSize(12);
-        button.setMinWidth(0);
-        button.setMinimumWidth(0);
-        button.setPadding(dp(2), 0, dp(2), 0);
-        return button;
-    }
-
-    private void loadBundledBiosOnly() {
-        try {
-            currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
-            currentDiskPath = null;
-            loadCurrentSelection();
-        } catch (Exception e) {
-            showMessage(e.getMessage());
-        }
-    }
-
-    private void openRomPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        startActivityForResult(intent, REQUEST_OPEN_ROM);
-    }
-
-    private void handleSmartRomSelection(Uri uri) throws Exception {
-        File imported = copyUriToPrivateFile(uri, "selected.nes");
-        if (isLikelyRomFile(imported)) {
-            currentRomPath = imported.getAbsolutePath();
-            loadCurrentSelection();
-            return;
-        }
-
-        File diskFile = prepareImportedDiskFile(imported);
-        if (currentRomPath == null) {
-            currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
-        }
-        currentDiskPath = diskFile.getAbsolutePath();
-        loadCurrentSelection();
-    }
-
     private void openDiskPicker() {
         confirmDiskSafe(this::showDiskPicker);
     }
 
     private void showDiskPicker() {
         try {
-            String[] names = getAssets().list(currentDevice.assetDir);
-            ArrayList<String> images = new ArrayList<>();
-            if (names != null) {
-                for (String name : names) {
-                    String lower = name.toLowerCase(Locale.US);
-                    if (lower.endsWith(".img")
-                            || lower.endsWith(".ima")
-                            || lower.endsWith(".imz")) {
-                        images.add(name);
-                    }
-                }
+            ArrayList<DiskChoice> choices = new ArrayList<>();
+            ArrayList<CharSequence> labels = new ArrayList<>();
+            choices.add(new DiskChoice(DiskChoice.IMPORT, IMPORT_ENTRY, null));
+            labels.add(highlightMenuItem("＋ " + IMPORT_ENTRY, 0xFF4AE283));
+            choices.add(new DiskChoice(DiskChoice.MANAGE, MANAGE_ENTRY, null));
+            labels.add(highlightMenuItem("◆ " + MANAGE_ENTRY, 0xFF55A7FF));
+
+            ArrayList<String> bundled = bundledImageNames();
+            for (String name : bundled) {
+                choices.add(new DiskChoice(DiskChoice.BUNDLED, name, null));
+                labels.add("内置  " + name);
             }
-            Collections.sort(images);
-            images.add("Open external file...");
-            String[] choices = images.toArray(new String[0]);
+
+            ArrayList<File> userImages = userImageFiles();
+            for (File file : userImages) {
+                choices.add(new DiskChoice(DiskChoice.USER, file.getName(), file));
+                labels.add("我的  " + file.getName());
+            }
+
+            CharSequence[] items = labels.toArray(new CharSequence[0]);
             new AlertDialog.Builder(this)
-                    .setTitle(currentDevice.name + " disk image")
-                    .setItems(choices, (dialog, which) -> {
-                        String choice = choices[which];
-                        if ("Open external file...".equals(choice)) {
-                            openExternalDiskPickerUnchecked();
-                        } else {
-                            loadBundledDisk(choice);
-                        }
+                    .setTitle(currentDevice.name + " 镜像库")
+                    .setItems(items, (dialog, which) -> {
+                        DiskChoice choice = choices.get(which);
+                        if (choice.type == DiskChoice.BUNDLED) loadBundledDisk(choice.name);
+                        if (choice.type == DiskChoice.USER) loadUserImage(choice.file);
+                        if (choice.type == DiskChoice.IMPORT) openExternalDiskPickerUnchecked();
+                        if (choice.type == DiskChoice.MANAGE) showUserImageManager();
                     })
                     .show();
         } catch (Exception e) {
@@ -816,18 +787,14 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void openExternalDiskPicker() {
-        confirmDiskSafe(this::openExternalDiskPickerUnchecked);
+    private CharSequence highlightMenuItem(String text, int color) {
+        SpannableString item = new SpannableString(text);
+        item.setSpan(new ForegroundColorSpan(color), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        item.setSpan(new StyleSpan(Typeface.BOLD), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return item;
     }
 
     private void openExternalDiskPickerUnchecked() {
-        if (currentRomPath == null) {
-            try {
-                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
-            } catch (Exception e) {
-                showMessage(e.getMessage());
-            }
-        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -846,6 +813,7 @@ public final class MainActivity extends Activity {
                 nativeStepFrame();
                 emulatorView.refreshFromNative();
                 diskSaveButton.setDirty(nativeDiskDirty());
+                updateCurrentImageLabel();
             } else {
                 showMessage(nativeLastError());
             }
@@ -858,14 +826,131 @@ public final class MainActivity extends Activity {
 
     private void loadBundledDisk(String diskName) {
         try {
-            if (currentRomPath == null) {
-                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
-            }
+            currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
             currentDiskPath = copyAssetToPrivateFile(diskName).getAbsolutePath();
+            currentImageName = diskName;
             loadCurrentSelection();
         } catch (Exception e) {
             showMessage(e.getMessage());
         }
+    }
+
+    private void loadUserImage(File file) {
+        try {
+            if (isLikelyRomFile(file)) {
+                currentRomPath = file.getAbsolutePath();
+                currentDiskPath = null;
+            } else {
+                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+                currentDiskPath = file.getAbsolutePath();
+            }
+            currentImageName = file.getName();
+            loadCurrentSelection();
+        } catch (Exception e) {
+            showMessage(e.getMessage());
+        }
+    }
+
+    private void importUserImage(Uri uri) throws Exception {
+        String sourceName = importedFileName(uri, "selected.img");
+        if (!isSupportedImageName(sourceName)) {
+            throw new IllegalStateException("请选择 .nes / .img / .ima / .imz 镜像文件。");
+        }
+
+        String targetName = userTargetName(sourceName);
+        if (conflictsWithBuiltInName(sourceName) || conflictsWithBuiltInName(targetName)
+                || new File(userImageDir(), sourceName).exists()
+                || new File(userImageDir(), targetName).exists()) {
+            throw new IllegalStateException("镜像文件名已存在，请修改文件名后再导入。");
+        }
+
+        File target = new File(userImageDir(), targetName);
+        if (!target.getParentFile().exists() && !target.getParentFile().mkdirs()) {
+            throw new IllegalStateException("无法创建用户镜像目录。");
+        }
+
+        boolean imported = false;
+        try {
+            if (sourceName.toLowerCase(Locale.US).endsWith(".imz")) {
+                extractZipUriToFile(uri, target);
+            } else {
+                copyUriToFile(uri, target);
+            }
+            imported = true;
+            if (isLikelyRomFile(target) && matchesKnownBios(target)) {
+                target.delete();
+                imported = false;
+                throw new IllegalStateException("系统 BIOS 不允许导入。");
+            }
+        } finally {
+            if (!imported) target.delete();
+        }
+
+        loadUserImage(target);
+    }
+
+    private ArrayList<String> bundledImageNames() throws Exception {
+        String[] names = getAssets().list(currentDevice.assetDir);
+        ArrayList<String> images = new ArrayList<>();
+        if (names != null) {
+            for (String name : names) {
+                if (name.equalsIgnoreCase(currentDevice.biosAsset)) continue;
+                if (isSupportedImageName(name)) images.add(name);
+            }
+        }
+        Collections.sort(images);
+        return images;
+    }
+
+    private ArrayList<File> userImageFiles() {
+        ArrayList<File> files = new ArrayList<>();
+        File[] entries = userImageDir().listFiles();
+        if (entries != null) {
+            for (File file : entries) {
+                if (file.isFile() && isSupportedImageName(file.getName())) {
+                    files.add(file);
+                }
+            }
+        }
+        Collections.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        return files;
+    }
+
+    private void showUserImageManager() {
+        ArrayList<File> files = userImageFiles();
+        if (files.isEmpty()) {
+            showDialogMessage("管理已导入镜像", "当前机型还没有导入镜像。");
+            return;
+        }
+
+        String[] labels = new String[files.size()];
+        for (int i = 0; i < files.size(); i++) {
+            labels[i] = files.get(i).getName();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("删除已导入镜像")
+                .setItems(labels, (dialog, which) -> confirmDeleteUserImage(files.get(which)))
+                .show();
+    }
+
+    private void confirmDeleteUserImage(File file) {
+        String path = file.getAbsolutePath();
+        if (path.equals(currentRomPath) || path.equals(currentDiskPath)) {
+            showDialogMessage("无法删除", "当前镜像正在运行，请先切换到其他镜像后再删除。");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("删除镜像")
+                .setMessage("确定删除“" + file.getName() + "”吗？")
+                .setPositiveButton("删除", (dialog, which) -> {
+                    if (file.delete()) {
+                        showMessage("已删除 " + file.getName());
+                    } else {
+                        showMessage("删除失败");
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void confirmDiskSafe(Runnable action) {
@@ -899,9 +984,40 @@ public final class MainActivity extends Activity {
         showMessage(nativeLastError());
     }
 
+    private void confirmSaveDiskImage() {
+        if (!nativeIsLoaded() || !nativeDiskDirty()) {
+            showMessage("当前镜像没有待保存修改。");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("写入软盘镜像")
+                .setMessage("是否将当前修改写入镜像文件？")
+                .setPositiveButton("写入", (dialog, which) -> saveDiskImage())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void showMessage(String message) {
         if (message == null || message.isEmpty()) return;
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    private void showDialogMessage(String title, String message) {
+        if (message == null || message.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
+    private void updateCurrentImageLabel() {
+        if (currentImageLabel == null) return;
+        String name = currentImageName;
+        if (name == null || name.isEmpty()) {
+            name = "请选择镜像";
+        }
+        currentImageLabel.setText(name);
     }
 
     private void handleLaunchIntent(Intent intent) {
@@ -912,28 +1028,35 @@ public final class MainActivity extends Activity {
 
         currentRomPath = romPath;
         currentDiskPath = diskPath;
+        currentImageName = diskPath != null ? new File(diskPath).getName() : new File(romPath).getName();
         int machine = intent.getIntExtra("machine", MACHINE_BBK);
         showDeviceEmulator(machine == MACHINE_SB2K ? SB2K_PROFILE : BBK_PROFILE, false);
         loadCurrentSelection();
     }
 
-    private File copyUriToPrivateFile(Uri uri, String fileName) throws Exception {
-        File dir = new File(getFilesDir(), "imports");
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw new IllegalStateException("Unable to create import directory.");
-        }
-
-        File outFile = new File(dir, importedFileName(uri, fileName));
+    private void copyUriToFile(Uri uri, File outFile) throws Exception {
         try (InputStream in = getContentResolver().openInputStream(uri);
              FileOutputStream out = new FileOutputStream(outFile)) {
             if (in == null) throw new IllegalStateException("Unable to open selected file.");
-            byte[] buffer = new byte[64 * 1024];
-            int read;
-            while ((read = in.read(buffer)) != -1) {
-                out.write(buffer, 0, read);
+            copyStream(in, out);
+        }
+    }
+
+    private void extractZipUriToFile(Uri uri, File outFile) throws Exception {
+        InputStream source = getContentResolver().openInputStream(uri);
+        if (source == null) throw new IllegalStateException("Unable to open selected file.");
+        try (InputStream in = source;
+             ZipInputStream zip = new ZipInputStream(in)) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                try (FileOutputStream out = new FileOutputStream(outFile)) {
+                    copyStream(zip, out);
+                }
+                return;
             }
         }
-        return outFile;
+        throw new IllegalStateException("压缩包内没有可用镜像。");
     }
 
     private String importedFileName(Uri uri, String fallback) {
@@ -953,6 +1076,35 @@ public final class MainActivity extends Activity {
         return name.isEmpty() ? fallback : name;
     }
 
+    private File userImageDir() {
+        return new File(new File(getFilesDir(), USER_DISK_ROOT), currentDevice.assetDir);
+    }
+
+    private String userTargetName(String sourceName) {
+        String lower = sourceName.toLowerCase(Locale.US);
+        if (!lower.endsWith(".imz")) return sourceName;
+        int dot = sourceName.lastIndexOf('.');
+        String baseName = dot > 0 ? sourceName.substring(0, dot) : sourceName;
+        return baseName + ".img";
+    }
+
+    private boolean isSupportedImageName(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".nes")
+                || lower.endsWith(".img")
+                || lower.endsWith(".ima")
+                || lower.endsWith(".imz");
+    }
+
+    private boolean conflictsWithBuiltInName(String name) throws Exception {
+        String[] names = getAssets().list(currentDevice.assetDir);
+        if (names == null) return false;
+        for (String assetName : names) {
+            if (assetName.equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
     private boolean isLikelyRomFile(File file) throws Exception {
         String lower = file.getName().toLowerCase(Locale.US);
         if (lower.endsWith(".img") || lower.endsWith(".ima") || lower.endsWith(".imz")) {
@@ -966,34 +1118,30 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private File prepareImportedDiskFile(File file) throws Exception {
-        String lower = file.getName().toLowerCase(Locale.US);
-        if (lower.endsWith(".imz")) {
-            return extractZipFileToPrivateFile(file);
-        }
-        return file;
+    private boolean matchesKnownBios(File file) throws Exception {
+        return matchesAsset(file, BBK_PROFILE) || matchesAsset(file, SB2K_PROFILE);
     }
 
-    private File extractZipFileToPrivateFile(File source) throws Exception {
-        File dir = source.getParentFile();
-        if (dir == null) {
-            dir = new File(getFilesDir(), "imports");
+    private boolean matchesAsset(File file, DeviceProfile profile) throws Exception {
+        String assetPath = profile.assetDir + "/" + profile.biosAsset;
+        try (InputStream fileIn = new java.io.FileInputStream(file);
+             InputStream assetIn = getAssets().open(assetPath)) {
+            return streamsEqual(fileIn, assetIn);
         }
-        String name = source.getName();
-        int dot = name.lastIndexOf('.');
-        String baseName = dot > 0 ? name.substring(0, dot) : name;
-        File outFile = new File(dir, baseName + ".img");
-        try (ZipInputStream zip = new ZipInputStream(new java.io.FileInputStream(source))) {
-            ZipEntry entry;
-            while ((entry = zip.getNextEntry()) != null) {
-                if (entry.isDirectory()) continue;
-                try (FileOutputStream out = new FileOutputStream(outFile)) {
-                    copyStream(zip, out);
-                }
-                return outFile;
+    }
+
+    private boolean streamsEqual(InputStream a, InputStream b) throws Exception {
+        byte[] ab = new byte[64 * 1024];
+        byte[] bb = new byte[64 * 1024];
+        while (true) {
+            int ar = a.read(ab);
+            int br = b.read(bb);
+            if (ar != br) return false;
+            if (ar == -1) return true;
+            for (int i = 0; i < ar; i++) {
+                if (ab[i] != bb[i]) return false;
             }
         }
-        throw new IllegalStateException("No disk image found in " + source.getName() + ".");
     }
 
     private File copyAssetToPrivateFile(String assetName) throws Exception {
@@ -1803,6 +1951,62 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final class DiskLibraryButton extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        DiskLibraryButton(Activity activity) {
+            super(activity);
+            setClickable(true);
+            setFocusable(true);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(dpF(1.4f));
+            stroke.setColor(0xFF94A2B4);
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeWidth(dpF(1.3f));
+            line.setStrokeCap(Paint.Cap.ROUND);
+            line.setColor(0xFFDCE6F1);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            RectF body = new RectF(w * 0.08f, h * 0.16f, w * 0.92f, h * 0.84f);
+            fill.setColor(isPressed() ? 0xFFDBE5F0 : 0xFF1E2935);
+            canvas.drawRoundRect(body, dpF(4), dpF(4), fill);
+            canvas.drawRoundRect(body, dpF(4), dpF(4), stroke);
+
+            float cx = w * 0.50f;
+            float cy = h * 0.50f;
+            float radius = Math.min(w, h) * 0.26f;
+            fill.setColor(isPressed() ? 0xFFF3F7FA : 0xFFC8D4DE);
+            canvas.drawCircle(cx, cy, radius, fill);
+            canvas.drawCircle(cx, cy, radius, stroke);
+
+            fill.setColor(isPressed() ? 0xFF34404C : 0xFF111820);
+            canvas.drawCircle(cx, cy, radius * 0.28f, fill);
+            canvas.drawCircle(cx, cy, radius * 0.28f, line);
+
+            line.setStrokeWidth(dpF(1.0f));
+            canvas.drawCircle(cx, cy, radius * 0.62f, line);
+            line.setColor(isPressed() ? 0xFF6C7B8A : 0xFFFFFFFF);
+            canvas.drawArc(new RectF(cx - radius * 0.70f, cy - radius * 0.70f,
+                    cx + radius * 0.70f, cy + radius * 0.70f),
+                    214f, 42f, false, line);
+            canvas.drawLine(cx + radius * 0.24f, cy - radius * 0.45f,
+                    cx + radius * 0.58f, cy - radius * 0.14f, line);
+            line.setStrokeWidth(dpF(1.3f));
+            line.setColor(0xFFDCE6F1);
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
     private static final class DiskSaveButton extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1818,11 +2022,10 @@ public final class MainActivity extends Activity {
         }
 
         void setDirty(boolean dirty) {
-            if (this.dirty == dirty && getVisibility() == (dirty ? View.VISIBLE : View.GONE)) {
+            if (this.dirty == dirty) {
                 return;
             }
             this.dirty = dirty;
-            setVisibility(dirty ? View.VISIBLE : View.GONE);
             invalidate();
         }
 
@@ -1831,28 +2034,32 @@ public final class MainActivity extends Activity {
             super.onDraw(canvas);
             float w = getWidth();
             float h = getHeight();
-            float left = w * 0.21f;
-            float top = h * 0.18f;
-            float right = w * 0.79f;
-            float bottom = h * 0.82f;
+            float left = w * 0.18f;
+            float top = h * 0.15f;
+            float right = w * 0.82f;
+            float bottom = h * 0.85f;
             RectF body = new RectF(left, top, right, bottom);
 
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(isPressed() ? 0xFFDEE7F2 : 0xFF22303D);
+            fill.setColor(dirty ? 0xFF8E2630 : (isPressed() ? 0xFFDEE7F2 : 0xFF22303D));
             canvas.drawRoundRect(body, dpF(3), dpF(3), fill);
             canvas.drawRoundRect(body, dpF(3), dpF(3), stroke);
 
-            fill.setColor(isPressed() ? 0xFF7F93AA : 0xFF9FB2C5);
-            canvas.drawRect(left + w * 0.09f, top + h * 0.06f,
-                    right - w * 0.11f, top + h * 0.22f, fill);
+            fill.setColor(dirty ? 0xFFFFC4C4 : (isPressed() ? 0xFF7F93AA : 0xFF9FB2C5));
+            RectF shutter = new RectF(left + w * 0.10f, top + h * 0.07f,
+                    right - w * 0.10f, top + h * 0.25f);
+            canvas.drawRoundRect(shutter, dpF(1), dpF(1), fill);
 
-            fill.setColor(isPressed() ? 0xFFFFFFFF : 0xFFDCE7F0);
+            fill.setColor(dirty ? 0xFFFFF1F1 : (isPressed() ? 0xFFFFFFFF : 0xFFDCE7F0));
             RectF label = new RectF(left + w * 0.12f, top + h * 0.38f,
                     right - w * 0.12f, bottom - h * 0.11f);
             canvas.drawRoundRect(label, dpF(1.5f), dpF(1.5f), fill);
 
-            fill.setColor(0xFF2EFF75);
-            canvas.drawCircle(right - w * 0.12f, top + h * 0.12f, dpF(1.9f), fill);
+            fill.setColor(dirty ? 0xFFB02A34 : 0xFF506070);
+            canvas.drawRect(label.left + label.width() * 0.18f, label.top + label.height() * 0.32f,
+                    label.right - label.width() * 0.18f, label.top + label.height() * 0.46f, fill);
+            canvas.drawRect(label.left + label.width() * 0.18f, label.top + label.height() * 0.58f,
+                    label.right - label.width() * 0.28f, label.top + label.height() * 0.70f, fill);
         }
 
         private float dpF(float value) {

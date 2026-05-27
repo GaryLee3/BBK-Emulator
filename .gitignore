@@ -23,6 +23,12 @@ Thumbs.db
 *.tmp
 *.swp
 
+# Local release signing material
+private/
+*.jks
+*.keystore
+keystore.properties
+
 # Local source copy of legacy TF-card files. The APK-packaged BBK copy lives in
 # app/src/main/assets/bbk-img-pack/ and is intentionally tracked.
 /tfcard/

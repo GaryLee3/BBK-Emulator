@@ -2,6 +2,17 @@ plugins {
     id "com.android.application"
 }
 
+def releaseSigningPropertiesFile = rootProject.file("private/release-signing/keystore.properties")
+def releaseSigningProperties = new Properties()
+if (releaseSigningPropertiesFile.exists()) {
+    releaseSigningPropertiesFile.withInputStream { releaseSigningProperties.load(it) }
+}
+def hasReleaseSigningConfig = releaseSigningPropertiesFile.exists()
+        && releaseSigningProperties["storeFile"]
+        && releaseSigningProperties["storePassword"]
+        && releaseSigningProperties["keyAlias"]
+        && releaseSigningProperties["keyPassword"]
+
 android {
     namespace "com.garylab.bbkemulator"
     compileSdk 36
@@ -29,6 +40,23 @@ android {
         cmake {
             path "src/main/cpp/CMakeLists.txt"
             version "3.22.1"
+        }
+    }
+
+    if (hasReleaseSigningConfig) {
+        signingConfigs {
+            release {
+                storeFile rootProject.file(releaseSigningProperties["storeFile"])
+                storePassword releaseSigningProperties["storePassword"]
+                keyAlias releaseSigningProperties["keyAlias"]
+                keyPassword releaseSigningProperties["keyPassword"]
+            }
+        }
+
+        buildTypes {
+            release {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }
