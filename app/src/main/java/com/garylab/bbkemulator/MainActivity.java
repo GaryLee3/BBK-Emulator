@@ -3,6 +3,7 @@ package com.garylab.bbkemulator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -18,10 +19,12 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -90,6 +93,8 @@ public final class MainActivity extends Activity {
     private static final int JOY_DOWN = 1 << 5;
     private static final int JOY_LEFT = 1 << 6;
     private static final int JOY_RIGHT = 1 << 7;
+    private static final int JOY_DPAD_MASK = JOY_UP | JOY_DOWN | JOY_LEFT | JOY_RIGHT;
+    private static final float GAMEPAD_AXIS_DEADZONE = 0.35f;
 
     private static final int MODE_GAMEPAD = 0;
     private static final int MODE_KEYBOARD = 1;
@@ -136,6 +141,8 @@ public final class MainActivity extends Activity {
     private String currentRomPath;
     private String currentDiskPath;
     private int joypadMask;
+    private int panelJoypadMask;
+    private int hardwareJoypadMask;
     private int inputMode = MODE_KEYBOARD;
     private int mouseButtons;
     private float lastMouseX;
@@ -434,6 +441,8 @@ public final class MainActivity extends Activity {
     private void clearInputState() {
         handler.removeCallbacks(mouseTapRelease);
         joypadMask = 0;
+        panelJoypadMask = 0;
+        hardwareJoypadMask = 0;
         mouseButtons = 0;
         mouseTracking = false;
         mouseTapCandidate = false;
@@ -561,11 +570,9 @@ public final class MainActivity extends Activity {
 
         try {
             if (requestCode == REQUEST_OPEN_ROM) {
-                File romFile = copyUriToPrivateFile(uri, "selected.nes");
-                currentRomPath = romFile.getAbsolutePath();
-                loadCurrentSelection();
+                handleSmartRomSelection(uri);
             } else {
-                File diskFile = copyUriToPrivateFile(uri, "selected.img");
+                File diskFile = prepareImportedDiskFile(copyUriToPrivateFile(uri, "selected.img"));
                 currentDiskPath = diskFile.getAbsolutePath();
                 if (currentRomPath != null) {
                     loadCurrentSelection();
@@ -614,6 +621,18 @@ public final class MainActivity extends Activity {
             return true;
         }
         return super.onKeyUp(keyCode, event);
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (emulatorUiActive && inputMode == MODE_GAMEPAD && isGameControllerEvent(event)
+                && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
+            int axisMask = joyAxisMask(event);
+            hardwareJoypadMask = (hardwareJoypadMask & ~JOY_DPAD_MASK) | axisMask;
+            applyJoypadMask();
+            return true;
+        }
+        return super.onGenericMotionEvent(event);
     }
 
     private Button makeToolbarButton(String label) {
@@ -695,26 +714,6 @@ public final class MainActivity extends Activity {
         credits.setPadding(0, dp(12), 0, dp(2));
         content.addView(credits);
 
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.CENTER);
-        actions.setPadding(0, dp(12), 0, 0);
-        Button bundledButton = makeLauncherButton("选择内置磁盘");
-        Button externalButton = makeLauncherButton("外部磁盘");
-        Button biosButton = makeLauncherButton("仅启动 BIOS");
-        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(
-                0, dp(42), 1f);
-        actions.addView(bundledButton, actionParams);
-        LinearLayout.LayoutParams externalParams = new LinearLayout.LayoutParams(
-                0, dp(42), 1f);
-        externalParams.leftMargin = dp(6);
-        actions.addView(externalButton, externalParams);
-        LinearLayout.LayoutParams biosParams = new LinearLayout.LayoutParams(
-                0, dp(42), 1f);
-        biosParams.leftMargin = dp(6);
-        actions.addView(biosButton, biosParams);
-        content.addView(actions);
-
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
 
@@ -732,18 +731,6 @@ public final class MainActivity extends Activity {
                 .create();
         dialogHolder[0] = dialog;
         dialog.setCanceledOnTouchOutside(true);
-        bundledButton.setOnClickListener(v -> {
-            dialog.dismiss();
-            openDiskPicker();
-        });
-        externalButton.setOnClickListener(v -> {
-            dialog.dismiss();
-            openExternalDiskPicker();
-        });
-        biosButton.setOnClickListener(v -> {
-            dialog.dismiss();
-            loadBundledBiosOnly();
-        });
         dialog.show();
     }
 
@@ -773,6 +760,22 @@ public final class MainActivity extends Activity {
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         startActivityForResult(intent, REQUEST_OPEN_ROM);
+    }
+
+    private void handleSmartRomSelection(Uri uri) throws Exception {
+        File imported = copyUriToPrivateFile(uri, "selected.nes");
+        if (isLikelyRomFile(imported)) {
+            currentRomPath = imported.getAbsolutePath();
+            loadCurrentSelection();
+            return;
+        }
+
+        File diskFile = prepareImportedDiskFile(imported);
+        if (currentRomPath == null) {
+            currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+        }
+        currentDiskPath = diskFile.getAbsolutePath();
+        loadCurrentSelection();
     }
 
     private void openDiskPicker() {
@@ -832,13 +835,24 @@ public final class MainActivity extends Activity {
     }
 
     private void loadCurrentSelection() {
-        int result = nativeLoadMachinePath(currentDevice.machine, currentRomPath, currentDiskPath);
-        if (result == 0) {
-            nativeStepFrame();
-            emulatorView.refreshFromNative();
-            diskSaveButton.setDirty(nativeDiskDirty());
-        } else {
-            showMessage(nativeLastError());
+        boolean restartRuntime = running;
+        if (restartRuntime) {
+            stopEmulatorRuntime();
+        }
+        clearInputState();
+        try {
+            int result = nativeLoadMachinePath(currentDevice.machine, currentRomPath, currentDiskPath);
+            if (result == 0) {
+                nativeStepFrame();
+                emulatorView.refreshFromNative();
+                diskSaveButton.setDirty(nativeDiskDirty());
+            } else {
+                showMessage(nativeLastError());
+            }
+        } finally {
+            if (restartRuntime) {
+                startEmulatorRuntime();
+            }
         }
     }
 
@@ -909,7 +923,7 @@ public final class MainActivity extends Activity {
             throw new IllegalStateException("Unable to create import directory.");
         }
 
-        File outFile = new File(dir, fileName);
+        File outFile = new File(dir, importedFileName(uri, fileName));
         try (InputStream in = getContentResolver().openInputStream(uri);
              FileOutputStream out = new FileOutputStream(outFile)) {
             if (in == null) throw new IllegalStateException("Unable to open selected file.");
@@ -920,6 +934,66 @@ public final class MainActivity extends Activity {
             }
         }
         return outFile;
+    }
+
+    private String importedFileName(Uri uri, String fallback) {
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (index >= 0) name = cursor.getString(index);
+            }
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.trim().isEmpty()) {
+            name = fallback;
+        }
+        name = name.replace('\\', '_').replace('/', '_').trim();
+        return name.isEmpty() ? fallback : name;
+    }
+
+    private boolean isLikelyRomFile(File file) throws Exception {
+        String lower = file.getName().toLowerCase(Locale.US);
+        if (lower.endsWith(".img") || lower.endsWith(".ima") || lower.endsWith(".imz")) {
+            return false;
+        }
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            byte[] header = new byte[4];
+            int read = in.read(header);
+            return read == 4 && header[0] == 'N' && header[1] == 'E'
+                    && header[2] == 'S' && header[3] == 0x1A;
+        }
+    }
+
+    private File prepareImportedDiskFile(File file) throws Exception {
+        String lower = file.getName().toLowerCase(Locale.US);
+        if (lower.endsWith(".imz")) {
+            return extractZipFileToPrivateFile(file);
+        }
+        return file;
+    }
+
+    private File extractZipFileToPrivateFile(File source) throws Exception {
+        File dir = source.getParentFile();
+        if (dir == null) {
+            dir = new File(getFilesDir(), "imports");
+        }
+        String name = source.getName();
+        int dot = name.lastIndexOf('.');
+        String baseName = dot > 0 ? name.substring(0, dot) : name;
+        File outFile = new File(dir, baseName + ".img");
+        try (ZipInputStream zip = new ZipInputStream(new java.io.FileInputStream(source))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                try (FileOutputStream out = new FileOutputStream(outFile)) {
+                    copyStream(zip, out);
+                }
+                return outFile;
+            }
+        }
+        throw new IllegalStateException("No disk image found in " + source.getName() + ".");
     }
 
     private File copyAssetToPrivateFile(String assetName) throws Exception {
@@ -990,10 +1064,12 @@ public final class MainActivity extends Activity {
                 return JOY_RIGHT;
             case KeyEvent.KEYCODE_SPACE:
             case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_BUTTON_Y:
                 return JOY_A;
             case KeyEvent.KEYCODE_SHIFT_LEFT:
             case KeyEvent.KEYCODE_SHIFT_RIGHT:
             case KeyEvent.KEYCODE_BUTTON_B:
+            case KeyEvent.KEYCODE_BUTTON_X:
                 return JOY_B;
             case KeyEvent.KEYCODE_TAB:
             case KeyEvent.KEYCODE_BUTTON_SELECT:
@@ -1008,14 +1084,56 @@ public final class MainActivity extends Activity {
 
     private void setJoyBit(int bit, boolean pressed) {
         if (pressed) {
-            joypadMask |= bit;
+            hardwareJoypadMask |= bit;
         } else {
-            joypadMask &= ~bit;
+            hardwareJoypadMask &= ~bit;
         }
+        applyJoypadMask();
+    }
+
+    private void setPanelJoypadMask(int mask) {
+        panelJoypadMask = mask & 0xFF;
+        applyJoypadMask();
+    }
+
+    private void applyJoypadMask() {
+        joypadMask = (panelJoypadMask | hardwareJoypadMask) & 0xFF;
         nativeSetJoypad(0, joypadMask);
         if (gamepadView != null) {
             gamepadView.setMask(joypadMask);
         }
+    }
+
+    private boolean isGameControllerEvent(MotionEvent event) {
+        int source = event.getSource();
+        return (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                || (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+    }
+
+    private int joyAxisMask(MotionEvent event) {
+        float x = centeredAxis(event, MotionEvent.AXIS_X);
+        float y = centeredAxis(event, MotionEvent.AXIS_Y);
+        float hatX = centeredAxis(event, MotionEvent.AXIS_HAT_X);
+        float hatY = centeredAxis(event, MotionEvent.AXIS_HAT_Y);
+        if (Math.abs(hatX) > Math.abs(x)) x = hatX;
+        if (Math.abs(hatY) > Math.abs(y)) y = hatY;
+
+        int mask = 0;
+        if (x <= -GAMEPAD_AXIS_DEADZONE) mask |= JOY_LEFT;
+        if (x >= GAMEPAD_AXIS_DEADZONE) mask |= JOY_RIGHT;
+        if (y <= -GAMEPAD_AXIS_DEADZONE) mask |= JOY_UP;
+        if (y >= GAMEPAD_AXIS_DEADZONE) mask |= JOY_DOWN;
+        return mask;
+    }
+
+    private float centeredAxis(MotionEvent event, int axis) {
+        InputDevice device = event.getDevice();
+        if (device == null) return 0f;
+        InputDevice.MotionRange range = device.getMotionRange(axis, event.getSource());
+        if (range == null) return 0f;
+        float value = event.getAxisValue(axis);
+        float flat = Math.max(range.getFlat(), 0.05f);
+        return Math.abs(value) > flat ? value : 0f;
     }
 
     private void cycleInputMode() {
@@ -1029,6 +1147,8 @@ public final class MainActivity extends Activity {
         releasePanelKeys();
         if (inputMode != MODE_GAMEPAD && joypadMask != 0) {
             joypadMask = 0;
+            panelJoypadMask = 0;
+            hardwareJoypadMask = 0;
             nativeSetJoypad(0, 0);
         }
         if (inputMode != MODE_MOUSE) {
@@ -1780,20 +1900,36 @@ public final class MainActivity extends Activity {
             canvas.drawRoundRect(body, dpF(4), dpF(4), fill);
             canvas.drawRoundRect(body, dpF(4), dpF(4), stroke);
 
-            canvas.drawLine(w * 0.25f, h * 0.40f, w * 0.75f, h * 0.40f, line);
-            canvas.drawLine(w * 0.31f, h * 0.61f, w * 0.61f, h * 0.61f, line);
-            canvas.drawLine(w * 0.31f, h * 0.70f, w * 0.52f, h * 0.70f, line);
+            RectF slot = new RectF(w * 0.24f, h * 0.31f, w * 0.72f, h * 0.40f);
+            fill.setColor(isPressed() ? 0xFF3C4A56 : 0xFF0B1117);
+            canvas.drawRoundRect(slot, dpF(1.4f), dpF(1.4f), fill);
+            canvas.drawRoundRect(slot, dpF(1.4f), dpF(1.4f), line);
 
-            float radius = Math.min(w, h) * 0.075f;
-            float cx = w * 0.72f;
-            float cy = h * 0.29f;
-            fill.setColor(active ? 0xFF2EFF75 : 0xFF173C23);
-            canvas.drawCircle(cx, cy, radius, fill);
-            canvas.drawCircle(cx, cy, radius, stroke);
+            RectF face = new RectF(w * 0.25f, h * 0.50f, w * 0.63f, h * 0.67f);
+            fill.setColor(isPressed() ? 0xFFB7C5D3 : 0xFF9EADBA);
+            canvas.drawRoundRect(face, dpF(1.5f), dpF(1.5f), fill);
+            fill.setColor(isPressed() ? 0xFF2E3A45 : 0xFF18232D);
+            canvas.drawRect(face.left + face.width() * 0.18f, face.top + face.height() * 0.35f,
+                    face.right - face.width() * 0.18f, face.top + face.height() * 0.58f, fill);
+
+            line.setStrokeWidth(dpF(1.1f));
+            canvas.drawLine(w * 0.28f, h * 0.74f, w * 0.62f, h * 0.74f, line);
+            line.setStrokeWidth(dpF(1.4f));
+
+            float lampSize = Math.min(w, h) * 0.15f;
+            float cx = w * 0.74f;
+            float cy = h * 0.62f;
+            RectF lamp = new RectF(cx - lampSize * 0.5f, cy - lampSize * 0.5f,
+                    cx + lampSize * 0.5f, cy + lampSize * 0.5f);
             if (active) {
+                RectF glow = new RectF(lamp);
+                glow.inset(-lampSize * 0.45f, -lampSize * 0.45f);
                 fill.setColor(0x553BFF88);
-                canvas.drawCircle(cx, cy, radius * 1.75f, fill);
+                canvas.drawRoundRect(glow, dpF(2), dpF(2), fill);
             }
+            fill.setColor(active ? 0xFF2EFF75 : 0xFF173C23);
+            canvas.drawRoundRect(lamp, dpF(0.8f), dpF(0.8f), fill);
+            canvas.drawRoundRect(lamp, dpF(0.8f), dpF(0.8f), stroke);
         }
 
         private float dpF(float value) {
@@ -2049,20 +2185,20 @@ public final class MainActivity extends Activity {
             float w = getWidth();
             float h = usableHeight();
             float size = controlSize(w, h);
-            float dpadCx = w * 0.20f;
-            float dpadCy = h * 0.56f;
-            float menuY = h * 0.32f;
-            float actionRadius = size * 0.66f;
+            float dpadCx = w * 0.23f;
+            float dpadCy = h * 0.52f;
+            float menuY = h * 0.78f;
+            float actionRadius = size * 0.76f;
 
             drawDpad(canvas, dpadCx, dpadCy, size);
 
-            drawPill(canvas, w * 0.43f, menuY, size * 1.12f, size * 0.52f,
+            drawPill(canvas, w * 0.43f, menuY, size * 1.22f, size * 0.50f,
                     JOY_SELECT, "Select");
-            drawPill(canvas, w * 0.57f, menuY, size * 1.12f, size * 0.52f,
+            drawPill(canvas, w * 0.57f, menuY, size * 1.22f, size * 0.50f,
                     JOY_START, "Start");
 
-            drawRoundButton(canvas, w * 0.72f, h * 0.58f, actionRadius, JOY_B, "B");
-            drawRoundButton(canvas, w * 0.87f, h * 0.42f, actionRadius, JOY_A, "A");
+            drawRoundButton(canvas, w * 0.74f, h * 0.58f, actionRadius, JOY_B, "B");
+            drawRoundButton(canvas, w * 0.86f, h * 0.44f, actionRadius, JOY_A, "A");
         }
 
         @Override
@@ -2084,9 +2220,7 @@ public final class MainActivity extends Activity {
                     }
                 }
             }
-            joypadMask = mask;
-            nativeSetJoypad(0, joypadMask);
-            setMask(mask);
+            setPanelJoypadMask(mask);
             return true;
         }
 
@@ -2271,25 +2405,25 @@ public final class MainActivity extends Activity {
             float w = getWidth();
             float h = usableHeight();
             float size = controlSize(w, h);
-            float dpadCx = w * 0.20f;
-            float dpadCy = h * 0.56f;
-            float menuY = h * 0.32f;
-            float actionRadius = size * 0.66f;
+            float dpadCx = w * 0.23f;
+            float dpadCy = h * 0.52f;
+            float menuY = h * 0.78f;
+            float actionRadius = size * 0.76f;
 
-            if (rectHit(x, y, dpadCx, dpadCy - size, size * 0.92f, size * 0.70f)) return JOY_UP;
-            if (rectHit(x, y, dpadCx, dpadCy + size, size * 0.92f, size * 0.70f)) return JOY_DOWN;
-            if (rectHit(x, y, dpadCx - size, dpadCy, size * 0.92f, size * 0.70f)) return JOY_LEFT;
-            if (rectHit(x, y, dpadCx + size, dpadCy, size * 0.92f, size * 0.70f)) return JOY_RIGHT;
-            if (rectHit(x, y, w * 0.43f, menuY, size * 1.12f, size * 0.52f)) {
+            if (rectHit(x, y, dpadCx, dpadCy - size, size * 1.08f, size * 0.86f)) return JOY_UP;
+            if (rectHit(x, y, dpadCx, dpadCy + size, size * 1.08f, size * 0.86f)) return JOY_DOWN;
+            if (rectHit(x, y, dpadCx - size, dpadCy, size * 1.08f, size * 0.86f)) return JOY_LEFT;
+            if (rectHit(x, y, dpadCx + size, dpadCy, size * 1.08f, size * 0.86f)) return JOY_RIGHT;
+            if (rectHit(x, y, w * 0.43f, menuY, size * 1.22f, size * 0.50f)) {
                 return JOY_SELECT;
             }
-            if (rectHit(x, y, w * 0.57f, menuY, size * 1.12f, size * 0.52f)) {
+            if (rectHit(x, y, w * 0.57f, menuY, size * 1.22f, size * 0.50f)) {
                 return JOY_START;
             }
-            if (circleHit(x, y, w * 0.72f, h * 0.58f, actionRadius)) {
+            if (circleHit(x, y, w * 0.74f, h * 0.58f, actionRadius)) {
                 return JOY_B;
             }
-            if (circleHit(x, y, w * 0.87f, h * 0.42f, actionRadius)) {
+            if (circleHit(x, y, w * 0.86f, h * 0.44f, actionRadius)) {
                 return JOY_A;
             }
             return 0;
@@ -2300,7 +2434,7 @@ public final class MainActivity extends Activity {
         }
 
         private float controlSize(float w, float h) {
-            return Math.min(h * 0.28f, w * 0.105f);
+            return Math.min(h * 0.24f, w * 0.125f);
         }
 
         private boolean circleHit(float x, float y, float cx, float cy, float r) {
