@@ -3,6 +3,7 @@ package com.garylab.bbkemulator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -46,16 +47,22 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_OPEN_DISK = 1002;
+    private static final int REQUEST_EXPORT_DEBUG_LOG = 1003;
     private static final long RENDER_DELAY_MS = 20;
     private static final long EMULATION_FRAME_NS = 20_000_000L;
     private static final float SB2K_REQUESTED_FRAME_RATE = 50f;
@@ -68,6 +75,9 @@ public final class MainActivity extends Activity {
     private static final long SB2K_AUDIO_PREROLL_POLL_MS = 5;
     private static final String TAG_AUDIO = "BBKAudio";
     private static final String USER_DISK_ROOT = "user-disks";
+    private static final String DEBUG_LOG_DIR = "debug-logs";
+    private static final String DEBUG_LOG_FILE = "bbk-debug.log";
+    private static final long DEBUG_LOG_MAX_BYTES = 4L * 1024L * 1024L;
     private static final String IMPORT_ENTRY = "导入手机镜像...";
     private static final String MANAGE_ENTRY = "管理已导入镜像...";
 
@@ -116,6 +126,7 @@ public final class MainActivity extends Activity {
     }
 
     private static native String nativeStatus();
+    private static native void nativeSetDebugLogPath(String path);
     private static native int nativeLoadMachinePath(int machine, String romPath, String diskPath);
     private static native void nativeUnload();
     private static native boolean nativeStepFrame();
@@ -260,6 +271,8 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         hideSystemBars();
+        setupDebugLogging();
+        appendDebugLog("App onCreate");
 
         showHome();
         handleLaunchIntent(getIntent());
@@ -269,6 +282,7 @@ public final class MainActivity extends Activity {
         stopEmulatorRuntime();
         clearInputState();
         nativeUnload();
+        appendDebugLog("showHome");
         currentRomPath = null;
         currentDiskPath = null;
         currentImageName = null;
@@ -306,6 +320,22 @@ public final class MainActivity extends Activity {
         sb2kParams.leftMargin = dp(16);
         grid.addView(sb2kItem, sb2kParams);
 
+        View homeSpacer = new View(this);
+        root.addView(homeSpacer, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        if (isDebugBuild()) {
+            TextView debugLogEntry = makeDebugLogEntry();
+            LinearLayout.LayoutParams debugParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(40));
+            debugParams.bottomMargin = dp(12);
+            root.addView(debugLogEntry, debugParams);
+        }
+
+        TextView versionLabel = makeVersionLabel();
+        root.addView(versionLabel, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         setContentView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -340,6 +370,40 @@ public final class MainActivity extends Activity {
         nameParams.topMargin = dp(10);
         item.addView(name, nameParams);
         return item;
+    }
+
+    private TextView makeDebugLogEntry() {
+        TextView entry = new TextView(this);
+        entry.setText("Debug 日志");
+        entry.setTextColor(0xFF55A7FF);
+        entry.setTextSize(14);
+        entry.setTypeface(Typeface.DEFAULT_BOLD);
+        entry.setGravity(Gravity.CENTER);
+        entry.setMinWidth(dp(128));
+        entry.setPadding(dp(18), 0, dp(18), 0);
+        entry.setBackgroundColor(0x223C7DDB);
+        entry.setClickable(true);
+        entry.setFocusable(true);
+        entry.setOnClickListener(v -> showDebugLogPanel());
+        return entry;
+    }
+
+    private TextView makeVersionLabel() {
+        TextView label = new TextView(this);
+        label.setText("V" + getAppVersionName());
+        label.setTextColor(0x668DA0B3);
+        label.setTextSize(11);
+        label.setGravity(Gravity.CENTER);
+        label.setIncludeFontPadding(false);
+        return label;
+    }
+
+    private String getAppVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "1.0.0";
+        }
     }
 
     private void applyHomeSafeAreaInsets(LinearLayout root) {
@@ -450,6 +514,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showDeviceEmulator(DeviceProfile profile, boolean showLauncherIfNeeded) {
+        appendDebugLog("showDeviceEmulator: " + profile.name + " launcher=" + showLauncherIfNeeded);
         if (currentDevice != profile) {
             stopEmulatorRuntime();
             clearInputState();
@@ -592,6 +657,12 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_EXPORT_DEBUG_LOG) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                exportDebugLogToUri(data.getData());
+            }
+            return;
+        }
         if (requestCode != REQUEST_OPEN_DISK || resultCode != RESULT_OK || data == null) {
             return;
         }
@@ -602,6 +673,7 @@ public final class MainActivity extends Activity {
         try {
             importUserImage(uri);
         } catch (Exception e) {
+            appendDebugLog("import failed: " + e.getMessage());
             showDialogMessage("导入失败", e.getMessage());
         }
     }
@@ -795,6 +867,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openExternalDiskPickerUnchecked() {
+        appendDebugLog("open external disk picker: " + currentDevice.name);
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -808,14 +881,21 @@ public final class MainActivity extends Activity {
         }
         clearInputState();
         try {
+            appendDebugLog("load start: machine=" + currentDevice.name
+                    + " rom=" + currentRomPath
+                    + " disk=" + currentDiskPath
+                    + " image=" + currentImageName);
             int result = nativeLoadMachinePath(currentDevice.machine, currentRomPath, currentDiskPath);
             if (result == 0) {
                 nativeStepFrame();
                 emulatorView.refreshFromNative();
                 diskSaveButton.setDirty(nativeDiskDirty());
                 updateCurrentImageLabel();
+                appendDebugLog("load success: image=" + currentImageName);
             } else {
-                showMessage(nativeLastError());
+                String error = nativeLastError();
+                appendDebugLog("load failed: result=" + result + " error=" + error);
+                showMessage(error);
             }
         } finally {
             if (restartRuntime) {
@@ -826,17 +906,20 @@ public final class MainActivity extends Activity {
 
     private void loadBundledDisk(String diskName) {
         try {
+            appendDebugLog("select bundled disk: " + currentDevice.name + "/" + diskName);
             currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
             currentDiskPath = copyAssetToPrivateFile(diskName).getAbsolutePath();
             currentImageName = diskName;
             loadCurrentSelection();
         } catch (Exception e) {
+            appendDebugLog("load bundled failed: " + e.getMessage());
             showMessage(e.getMessage());
         }
     }
 
     private void loadUserImage(File file) {
         try {
+            appendDebugLog("select user image: " + file.getAbsolutePath());
             if (isLikelyRomFile(file)) {
                 currentRomPath = file.getAbsolutePath();
                 currentDiskPath = null;
@@ -847,12 +930,14 @@ public final class MainActivity extends Activity {
             currentImageName = file.getName();
             loadCurrentSelection();
         } catch (Exception e) {
+            appendDebugLog("load user image failed: " + e.getMessage());
             showMessage(e.getMessage());
         }
     }
 
     private void importUserImage(Uri uri) throws Exception {
         String sourceName = importedFileName(uri, "selected.img");
+        appendDebugLog("import start: source=" + sourceName + " uri=" + uri);
         if (!isSupportedImageName(sourceName)) {
             throw new IllegalStateException("请选择 .nes / .img / .ima / .imz 镜像文件。");
         }
@@ -886,6 +971,7 @@ public final class MainActivity extends Activity {
             if (!imported) target.delete();
         }
 
+        appendDebugLog("import success: " + target.getAbsolutePath());
         loadUserImage(target);
     }
 
@@ -978,10 +1064,13 @@ public final class MainActivity extends Activity {
     }
 
     private void saveDiskImage() {
-        if (nativeSaveDiskImage()) {
+        boolean saved = nativeSaveDiskImage();
+        String message = nativeLastError();
+        appendDebugLog("save disk image: saved=" + saved + " message=" + message);
+        if (saved) {
             diskSaveButton.setDirty(nativeDiskDirty());
         }
-        showMessage(nativeLastError());
+        showMessage(message);
     }
 
     private void confirmSaveDiskImage() {
@@ -1011,6 +1100,142 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private void setupDebugLogging() {
+        if (!isDebugBuild()) return;
+        try {
+            File logFile = debugLogFile();
+            File parent = logFile.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                throw new IllegalStateException("Unable to create debug log directory.");
+            }
+            trimDebugLogIfNeeded(logFile);
+            nativeSetDebugLogPath(logFile.getAbsolutePath());
+        } catch (Exception e) {
+            Log.w("BBKDebugLog", "setup failed", e);
+        }
+    }
+
+    private boolean isDebugBuild() {
+        return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+    }
+
+    private File debugLogFile() {
+        return new File(new File(getFilesDir(), DEBUG_LOG_DIR), DEBUG_LOG_FILE);
+    }
+
+    private synchronized void appendDebugLog(String message) {
+        if (!isDebugBuild() || message == null || message.isEmpty()) return;
+        File logFile = debugLogFile();
+        try {
+            File parent = logFile.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                return;
+            }
+            trimDebugLogIfNeeded(logFile);
+            String line = debugTimestamp() + " APP " + message + "\n";
+            try (FileOutputStream out = new FileOutputStream(logFile, true)) {
+                out.write(line.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            Log.w("BBKDebugLog", "append failed", e);
+        }
+    }
+
+    private void trimDebugLogIfNeeded(File logFile) throws Exception {
+        if (logFile.exists() && logFile.length() <= DEBUG_LOG_MAX_BYTES) {
+            return;
+        }
+        if (!logFile.exists() && logFile.getParentFile() != null
+                && !logFile.getParentFile().exists()) {
+            logFile.getParentFile().mkdirs();
+        }
+        if (logFile.exists() && logFile.length() > DEBUG_LOG_MAX_BYTES) {
+            try (FileOutputStream out = new FileOutputStream(logFile, false)) {
+                String line = debugTimestamp() + " APP debug log truncated at "
+                        + DEBUG_LOG_MAX_BYTES + " bytes\n";
+                out.write(line.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    private String debugTimestamp() {
+        return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+    }
+
+    private void showDebugLogPanel() {
+        if (!isDebugBuild()) return;
+        appendDebugLog("open debug log panel");
+        File logFile = debugLogFile();
+        String message = "日志文件：" + logFile.getName()
+                + "\n大小：" + formatByteSize(logFile.exists() ? logFile.length() : 0)
+                + "\n路径：" + logFile.getAbsolutePath();
+        new AlertDialog.Builder(this)
+                .setTitle("Debug 日志")
+                .setMessage(message)
+                .setPositiveButton("导出日志", (dialog, which) -> exportDebugLog())
+                .setNegativeButton("清空日志", (dialog, which) -> clearDebugLog())
+                .setNeutralButton("关闭", null)
+                .show();
+    }
+
+    private String formatByteSize(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.2f MB", bytes / (1024f * 1024f));
+        }
+        if (bytes >= 1024L) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024f);
+        }
+        return bytes + " B";
+    }
+
+    private void exportDebugLog() {
+        if (!isDebugBuild()) return;
+        appendDebugLog("export debug log requested");
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, "bbk-debug-"
+                + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                + ".txt");
+        try {
+            startActivityForResult(intent, REQUEST_EXPORT_DEBUG_LOG);
+        } catch (Exception e) {
+            appendDebugLog("export picker failed: " + e.getMessage());
+            showDialogMessage("导出失败", e.getMessage());
+        }
+    }
+
+    private void exportDebugLogToUri(Uri uri) {
+        appendDebugLog("export debug log to uri: " + uri);
+        try (InputStream in = new FileInputStream(debugLogFile());
+             OutputStream out = getContentResolver().openOutputStream(uri)) {
+            if (out == null) throw new IllegalStateException("无法写入目标文件。");
+            copyStream(in, out);
+            showMessage("日志已导出");
+        } catch (Exception e) {
+            appendDebugLog("export debug log failed: " + e.getMessage());
+            showDialogMessage("导出失败", e.getMessage());
+        }
+    }
+
+    private void clearDebugLog() {
+        if (!isDebugBuild()) return;
+        File logFile = debugLogFile();
+        try {
+            File parent = logFile.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                throw new IllegalStateException("无法创建日志目录。");
+            }
+            try (FileOutputStream out = new FileOutputStream(logFile, false)) {
+                String line = debugTimestamp() + " APP debug log cleared\n";
+                out.write(line.getBytes(StandardCharsets.UTF_8));
+            }
+            showMessage("日志已清空");
+        } catch (Exception e) {
+            showDialogMessage("清空失败", e.getMessage());
+        }
+    }
+
     private void updateCurrentImageLabel() {
         if (currentImageLabel == null) return;
         String name = currentImageName;
@@ -1030,6 +1255,8 @@ public final class MainActivity extends Activity {
         currentDiskPath = diskPath;
         currentImageName = diskPath != null ? new File(diskPath).getName() : new File(romPath).getName();
         int machine = intent.getIntExtra("machine", MACHINE_BBK);
+        appendDebugLog("handle launch intent: machine=" + machine
+                + " rom=" + romPath + " disk=" + diskPath);
         showDeviceEmulator(machine == MACHINE_SB2K ? SB2K_PROFILE : BBK_PROFILE, false);
         loadCurrentSelection();
     }
@@ -1157,7 +1384,12 @@ public final class MainActivity extends Activity {
 
         File outFile = new File(dir, assetName);
         if (outFile.exists() && outFile.length() > 0) {
-            return outFile;
+            try (InputStream fileIn = new java.io.FileInputStream(outFile);
+                 InputStream assetIn = getAssets().open(currentDevice.assetDir + "/" + assetName)) {
+                if (streamsEqual(fileIn, assetIn)) {
+                    return outFile;
+                }
+            }
         }
 
         try (InputStream in = getAssets().open(currentDevice.assetDir + "/" + assetName);
@@ -1171,7 +1403,18 @@ public final class MainActivity extends Activity {
         String baseName = assetName.substring(0, assetName.length() - 4);
         File outFile = new File(dir, baseName + ".img");
         if (outFile.exists() && outFile.length() > 0) {
-            return outFile;
+            try (ZipInputStream zip = new ZipInputStream(
+                    getAssets().open(currentDevice.assetDir + "/" + assetName));
+                 InputStream fileIn = new java.io.FileInputStream(outFile)) {
+                ZipEntry entry;
+                while ((entry = zip.getNextEntry()) != null) {
+                    if (entry.isDirectory()) continue;
+                    if (streamsEqual(fileIn, zip)) {
+                        return outFile;
+                    }
+                    break;
+                }
+            }
         }
 
         try (ZipInputStream zip = new ZipInputStream(
@@ -1188,7 +1431,7 @@ public final class MainActivity extends Activity {
         throw new IllegalStateException("No disk image found in " + assetName + ".");
     }
 
-    private void copyStream(InputStream in, FileOutputStream out) throws Exception {
+    private void copyStream(InputStream in, OutputStream out) throws Exception {
         byte[] buffer = new byte[64 * 1024];
         int read;
         while ((read = in.read(buffer)) != -1) {

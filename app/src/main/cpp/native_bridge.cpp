@@ -22,10 +22,19 @@ extern "C" int bbk_android_disk_access();
 extern "C" int bbk_android_disk_dirty();
 extern "C" int bbk_android_save_disk_image();
 extern "C" const char* bbk_android_last_error();
+extern "C" void bbk_android_set_debug_log_path(const char* path);
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeStatus(JNIEnv* env, jclass) {
     return env->NewStringUTF(bbk_core_status());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeSetDebugLogPath(
+        JNIEnv* env, jclass, jstring path) {
+    const char* native_path = path ? env->GetStringUTFChars(path, nullptr) : nullptr;
+    bbk_android_set_debug_log_path(native_path);
+    if (path && native_path) env->ReleaseStringUTFChars(path, native_path);
 }
 
 extern "C" JNIEXPORT jint JNICALL

@@ -9,18 +9,22 @@
 - 首页提供两个独立入口：`BBK Emulator` 和 `SB2K`。
 - BBK 使用 `assets/bbk-img-pack/`，内置 `bbk_bios10.nes` 和多张 `.IMG` / `.img` 镜像。
 - SB2K 使用 `assets/sb2k-img-pack/`，内置 `SB2K_BIOS.NES` 和多张 `.ima` 镜像。
-- 启动弹窗支持三个动作：`选择内置磁盘`、`外部磁盘`、`仅启动 BIOS`。
-- 内置磁盘会从 APK asset 复制到 app-private storage，再把普通文件路径交给 native core。
-- 外部磁盘和外部 ROM 通过 Android Storage Access Framework 选择，再复制到 app-private storage。
+- 首次进入机型时显示说明弹窗，不再提供 `仅启动 BIOS`、`选择内置磁盘`、`外部磁盘` 三个启动按钮。
+- `DISK` 是当前唯一镜像入口：可列出内置镜像，也可导入和管理用户从手机中选择的镜像。
+- 用户导入镜像会复制到 app-private storage，源文件删除后不影响后续使用。
+- 已移除独立 `ROM` 按钮；`.nes` 镜像仍可通过 `DISK` 导入，但禁止导入已知 BBK/SB2K BIOS 文件。
+- 当前运行镜像名显示在模拟画面窗口正上方居中位置。
 - native 层支持 machine 参数，BBK 和 SB2K 可以在同一个 APK 中切换。
 - 切换机型或返回首页时会停止模拟线程、停止音频线程、清空输入状态，并 native unload 当前 core。
 - 支持 mapper 171、FDC、键盘矩阵、鼠标、LPC D6 speech synth。
 - BBK 音频混合 APU + LPC。
 - SB2K 音频混合 APU + LPC + DAC，并带有独立的音频预缓冲和调度路径。
 - 支持磁盘 dirty tracking、保存按钮、切盘/返回前保存提示。
-- 支持虚拟键盘、虚拟鼠标、虚拟手柄和物理键盘。
+- 支持虚拟键盘、虚拟鼠标、虚拟手柄、物理键盘和 USB/蓝牙手柄。
 - BBK 和 SB2K 的键盘布局在 Java 层分开定义；SB2K 的底层扩展键盘/鼠标逻辑也在 mapper 171 的 SB2K 分支里独立处理。
 - BBK 鼠标移动和鼠标点击已拆开：拖动只发送位移，左/中/右键由虚拟鼠标按钮发送。
+- SB2K 部分 NES 游戏花屏问题已定位并修复，019、021 等镜像可进入游戏画面，游戏态标准 NES 手柄端口已恢复。
+- Debug 版本保留日志导出入口和 SB2K 诊断盘，便于后续继续分析兼容性问题。
 
 ## 支持机型
 
@@ -30,6 +34,16 @@
 | SB2K | `1` | `assets/sb2k-img-pack/` | `SB2K_BIOS.NES` | `.ima` | 小霸王 SB2K 学习机相关软件 |
 
 两个入口共用 Android UI 框架、JNI bridge 和大部分 emulator core，但机型参数、BIOS、资产目录、音频策略、键盘布局、SB2K 扩展外设逻辑是分开的。维护时不要把 BBK 和 SB2K 的输入映射混为一谈。
+
+## 版本号规划
+
+后续发版建议采用语义化显示版本和递增整数版本码：
+
+- `versionName`：面向用户显示，例如 `1.0.0`、`1.0.1`、`1.1.0`。
+- `versionCode`：面向 Android 安装升级判断，建议使用 `major * 10000 + minor * 100 + patch`。
+- 示例：`1.0.0 -> 10000`，`1.0.1 -> 10001`，`1.1.0 -> 10100`，`2.0.0 -> 20000`。
+
+Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName` 主要用于用户可见展示。
 
 ## 技术栈
 
@@ -80,34 +94,45 @@
 ├── settings.gradle
 ├── app/
 │   ├── build.gradle
-│   └── src/main/
-│       ├── AndroidManifest.xml
-│       ├── assets/
-│       │   ├── bbk-img-pack/
-│       │   │   ├── bbk_bios10.nes
-│       │   │   └── *.IMG / *.img
-│       │   └── sb2k-img-pack/
-│       │       ├── SB2K_BIOS.NES
-│       │       └── *.ima
-│       ├── cpp/
-│       │   ├── CMakeLists.txt
-│       │   ├── native_bridge.cpp
-│       │   ├── ergo/
-│       │   └── ergo_core/
-│       │       ├── android_nes_runtime.cpp
-│       │       ├── nes_cpu.c
-│       │       ├── nes_ppu.c
-│       │       ├── nes_apu.c
-│       │       ├── nes_fdc.c
-│       │       ├── nes_mapper.c
-│       │       ├── nes_joy.c
-│       │       ├── mapper/171.cpp
-│       │       ├── mapper/171_sb2k.inc
-│       │       ├── LPC_D6_SYNTH.C
-│       │       └── vnes/
-│       ├── java/com/garylab/bbkemulator/MainActivity.java
-│       └── res/
+│   └── src/
+│       ├── debug/
+│       │   └── assets/
+│       │       └── sb2k-img-pack/
+│       │           └── *_DIAG.ima
+│       └── main/
+│           ├── AndroidManifest.xml
+│           ├── assets/
+│           │   ├── bbk-img-pack/
+│           │   │   ├── bbk_bios10.nes
+│           │   │   └── *.IMG / *.img
+│           │   └── sb2k-img-pack/
+│           │       ├── SB2K_BIOS.NES
+│           │       └── *.ima
+│           ├── cpp/
+│           │   ├── CMakeLists.txt
+│           │   ├── native_bridge.cpp
+│           │   ├── ergo/
+│           │   └── ergo_core/
+│           │       ├── android_nes_runtime.cpp
+│           │       ├── nes_cpu.c
+│           │       ├── nes_ppu.c
+│           │       ├── nes_apu.c
+│           │       ├── nes_fdc.c
+│           │       ├── nes_mapper.c
+│           │       ├── nes_joy.c
+│           │       ├── mapper/171.cpp
+│           │       ├── mapper/171_sb2k.inc
+│           │       ├── LPC_D6_SYNTH.C
+│           │       └── vnes/
+│           ├── java/com/garylab/bbkemulator/MainActivity.java
+│           └── res/
+├── diagnostics/
+├── tools/
 └── docs/
+    ├── porting_plan.md
+    ├── sb2k-flower-screen-postmortem.md
+    ├── sb2k-flower-screen-postmortem.docx
+    └── sb2k-flower-screen-postmortem.pdf
 ```
 
 ## 启动流程
@@ -120,8 +145,9 @@ MainActivity
   -> 选择 BBK Emulator 或 SB2K
   -> showDeviceEmulator(profile, true)
   -> showLauncher()
-  -> 选择内置磁盘 / 外部磁盘 / 仅启动 BIOS
-  -> copyAssetToPrivateFile() 或 copyUriToPrivateFile()
+  -> 点击 DISK
+  -> 选择内置镜像 / 导入手机镜像 / 管理已导入镜像
+  -> copyAssetToPrivateFile() 或 importUriToUserImage()
   -> nativeLoadMachinePath(machine, romPath, diskPath)
   -> bbk_android_load_machine_path()
   -> bbk_android_set_disk_image_path()
@@ -153,23 +179,19 @@ nativeUnload()
 
 点击入口后进入统一的 emulator UI，但底层会切换 `DeviceProfile`。
 
-### 启动弹窗
+### 说明弹窗
 
-每个机型第一次进入时会弹出启动弹窗。按钮顺序固定为：
-
-1. `选择内置磁盘`
-2. `外部磁盘`
-3. `仅启动 BIOS`
+每个机型第一次进入时会弹出说明弹窗。弹窗已不再承担启动动作，也不再提供 `选择内置磁盘`、`外部磁盘`、`仅启动 BIOS` 三个按钮。用户关闭说明后，通过顶部 `DISK` 入口选择或导入镜像。
 
 弹窗支持点击外部区域关闭，也支持点击弹窗内容区域关闭。
 
 ### 顶部工具栏
 
-- `DISK`：打开当前机型的内置磁盘列表，列表末尾也可选择外部文件。
-- `ROM`：选择外部 `.nes` ROM。
-- 绿色指示灯：显示软驱访问状态。
+- `DISK`：打开当前机型镜像库，菜单首位提供 `导入手机镜像...` 和 `管理已导入镜像...`，下方显示内置镜像和用户镜像。
+- 软驱指示灯：显示软驱访问状态，绿色方形灯表示读写活动。
 - 保存按钮：当前磁盘 dirty 时显示，可手动保存镜像。
 - 模式按钮：在 `Pad` / `Kbd` / `Ptr` 三种输入模式间切换。
+- 当前镜像名：显示在模拟画面窗口正上方居中位置。
 
 ### 画面和安全区
 
@@ -196,7 +218,7 @@ SB2K: app/src/main/assets/sb2k-img-pack/
 .imz
 ```
 
-选择内置磁盘后，Java 层会把 BIOS 和磁盘复制到 app-private storage：
+选择内置镜像后，Java 层会把 BIOS 和磁盘复制到 app-private storage：
 
 ```text
 files/bundled/<assetDir>/
@@ -204,15 +226,23 @@ files/bundled/<assetDir>/
 
 native core 只接收普通文件路径，不直接读取 APK asset。
 
-### 外部磁盘和外部 ROM
+### 用户导入镜像
 
-外部文件通过 `ACTION_OPEN_DOCUMENT` 选择。Java 层读取 `content://` URI 后复制到：
+用户镜像通过 `DISK` 菜单首位的 `导入手机镜像...` 进入 Android Storage Access Framework 选择。Java 层读取 `content://` URI 后复制到：
 
 ```text
-files/imports/
+files/user-disks/<assetDir>/
 ```
 
-复制完成后再把路径传给 native。这样可以避开 scoped storage 对 native 文件访问的限制。
+其中 `<assetDir>` 对应当前机型，例如 `bbk-img-pack` 或 `sb2k-img-pack`。复制完成后再把路径传给 native。这样可以避开 scoped storage 对 native 文件访问的限制，也能保证用户删除手机上的源文件后，已经导入的镜像仍可继续使用。
+
+导入规则：
+
+- 支持 `.nes`、`.img`、`.ima`、`.imz`。
+- `.nes` 如果是 iNES ROM，会按 ROM 路径加载；`.img` / `.ima` / `.imz` 会按磁盘镜像加载并配合当前机型 BIOS。
+- 用户导入文件名如果与内置镜像或已导入镜像冲突，会弹窗提示并拒绝导入，要求用户先改名。
+- 已知 BBK/SB2K BIOS 文件不允许作为用户镜像导入。
+- `管理已导入镜像...` 可删除用户导入的镜像，不影响 APK 内置镜像。
 
 ### `.imz`
 
@@ -393,6 +423,8 @@ LPC synth 支持 BBK 和 SB2K 两种 variant。BBK preload magic 与 SB2K preloa
 
 物理键盘也会映射到 HID usage。手柄模式下部分方向键、WASD、Space、Shift、Tab、Enter 会映射到 joypad bit。
 
+USB/蓝牙手柄通过 Android `KeyEvent` / `MotionEvent` 输入链路接入，方向键、摇杆/帽开关和常见按钮会映射到标准 NES joypad bit。SB2K BIOS/电脑态仍使用扩展键盘/鼠标协议；当 SB2K BIOS 进入 RAM boot / 游戏态后，会放行标准 NES `4016/4017` 手柄端口，确保 NES 游戏可以读取虚拟手柄和外接手柄。
+
 ### BBK 键盘
 
 BBK 虚拟键盘定义在：
@@ -429,6 +461,21 @@ SB2K Java 层仍然发 HID usage，但 native 的 SB2K mapper 分支会按 SB2K 
 - 切换输入模式或返回首页会释放鼠标状态。
 
 BBK 鼠标通过 `nes_joy.c` 的 EM84502 风格逻辑被 BIOS/软件读取。SB2K 鼠标通过 `171_sb2k.inc` 的 SB2K expad 逻辑读取。两者不要合并。
+
+## Debug 诊断
+
+Debug 版本保留低噪声诊断能力：
+
+- Home 页底部提供日志入口，可进入 Debug 日志界面。
+- Debug 日志可导出到用户手机存储，便于远程分析。
+- native `sysprintf()` 关键日志会写入 Debug 日志。
+- Debug assets 保留 SB2K 诊断盘，用于定位 PPU、CHR、IRQ、PRG bank、RAM boot 等问题。
+
+已完成的 SB2K 花屏专项复盘见：
+
+- [SB2K NES 游戏花屏问题专项技术分析复盘报告](docs/sb2k-flower-screen-postmortem.md)
+- [SB2K NES 游戏花屏问题专项技术分析复盘报告 Word](docs/sb2k-flower-screen-postmortem.docx)
+- [SB2K NES 游戏花屏问题专项技术分析复盘报告 PDF](docs/sb2k-flower-screen-postmortem.pdf)
 
 ## 构建和安装
 
@@ -487,18 +534,25 @@ adb logcat -d -t 200 --pid=$(adb shell pidof -s com.garylab.bbkemulator)
 
 - Gradle 构建通过。
 - APK 能安装并进入首页。
-- BBK 入口能打开启动弹窗。
-- SB2K 入口能打开启动弹窗。
-- 弹窗按钮顺序为 `选择内置磁盘`、`外部磁盘`、`仅启动 BIOS`。
-- 仅启动 BIOS 不崩溃。
+- BBK 入口能打开说明弹窗并进入模拟器界面。
+- SB2K 入口能打开说明弹窗并进入模拟器界面。
+- 说明弹窗不再显示 `选择内置磁盘`、`外部磁盘`、`仅启动 BIOS` 三个按钮。
 - BBK 内置磁盘列表来自 `bbk-img-pack`。
 - SB2K 内置磁盘列表来自 `sb2k-img-pack`。
+- `DISK` 菜单首位显示 `导入手机镜像...` 和 `管理已导入镜像...`。
+- 导入镜像保存到 `files/user-disks/<assetDir>/`，源文件删除后仍可加载。
+- 同名镜像冲突会拒绝导入并提示用户改名。
+- 已知 BBK/SB2K BIOS 不允许作为用户镜像导入。
 - `.imz` 能解压并加载。
 - 切换 BBK/SB2K 不残留上一台机器画面或音频。
+- 当前镜像名显示在模拟画面窗口正上方。
 - 磁盘 dirty 后保存按钮可见，保存后 dirty 清除。
 - BBK 鼠标移动不会自动左键点击。
 - 虚拟鼠标按钮能发送左/中/右键。
 - BBK 和 SB2K 虚拟键盘都能独立显示正确布局。
+- SB2K 019、021 等 NES 游戏镜像可进入游戏画面。
+- SB2K 游戏态虚拟手柄和 USB/蓝牙手柄可用。
+- Debug 版本日志入口可打开并导出日志。
 - APU 背景音乐连续。
 - LPC 语音场景有输出。
 - SB2K DAC 场景有输出。
@@ -507,6 +561,7 @@ adb logcat -d -t 200 --pid=$(adb shell pidof -s com.garylab.bbkemulator)
 ## 后续方向
 
 - 为 BBK 和 SB2K 分别建立镜像兼容性表。
+- 持续补充 SB2K NES 游戏兼容性记录，优先覆盖 019、021 之外的游戏镜像。
 - 继续完善 SB2K LPC/DAC 听感和 underrun 数据记录。
 - 评估把 Java mixer 迁移到 native mixer、AAudio 或 Oboe。
 - 扩展物理键盘 HID usage、组合键和 mouse wheel。

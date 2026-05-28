@@ -45,9 +45,10 @@ extern int joy2_status;
 extern unsigned char key_bitmap[32];
 extern int MapperVariant;
 extern int bbk_android_machine_type;
+extern int sb2k_std_joy_enabled;
 
 #define KEY_SCODE(c) (key_bitmap[(c) / 8] & 1 << ((c) % 8))
-#define JOY_IS_SB2K() (bbk_android_machine_type == 1 && MapperVariant == 1)
+#define JOY_IS_SB2K_COMPUTER() (bbk_android_machine_type == 1 && MapperVariant == 1 && !sb2k_std_joy_enabled)
 
 void Joy_Reset()
 {
@@ -73,7 +74,7 @@ void Joy_Reset()
 
 void Joy_Write4016(unsigned char data)
 {
-	if (JOY_IS_SB2K()) {
+	if (JOY_IS_SB2K_COMPUTER()) {
 		return;
 	}
 
@@ -177,7 +178,7 @@ unsigned char Joy_Read4016(void)
 {
 	unsigned char data = 0;
 
-	if (JOY_IS_SB2K()) {
+	if (JOY_IS_SB2K_COMPUTER()) {
 		return 0;
 	}
 
@@ -244,7 +245,7 @@ unsigned char Joy_Read4017(void)
 
 	nRead$4016Count = 0;
 
-	if (JOY_IS_SB2K()) {
+	if (JOY_IS_SB2K_COMPUTER()) {
 		return 0;
 	}
 

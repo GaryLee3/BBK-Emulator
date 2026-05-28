@@ -31,6 +31,7 @@ unsigned char kbd_led_ctl = 0;
 volatile unsigned char key_bitmap[32] = {};
 int joy1_status = 0;
 int joy2_status = 0;
+int sb2k_std_joy_enabled = 0;
 unsigned char mouse_key = 0;
 signed short mouse_delta_x = 0;
 signed short mouse_delta_y = 0;
@@ -126,6 +127,10 @@ const char* bbk_android_core_summary(void) {
 
 }
 
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+extern "C" void bbk_android_debug_log_write(const char* text);
+#endif
+
 namespace {
 
 struct EventState {
@@ -183,6 +188,9 @@ std::atomic<long long> g_frame_overruns{0};
 std::atomic<long long> g_frame_us_total{0};
 std::atomic<long long> g_frame_us_max{0};
 std::atomic<long long> g_frame_copy_skips{0};
+std::mutex g_debug_log_mutex;
+std::string g_debug_log_path;
+constexpr long kDebugLogMaxBytes = 4L * 1024L * 1024L;
 
 AudioRing* audio_ring_for_source(int source) {
     if (source == kAudioSourceApu) return &g_apu_audio;
@@ -317,6 +325,44 @@ void prepare_frame() {
     VPPU_SetScreenPtr(VPPU_FB, nullptr);
 }
 
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+void trace_frame_top_rows() {
+    if (bbk_android_machine_type != 1) return;
+
+    static long long trace_frame = 0;
+    trace_frame++;
+    if (trace_frame % 180 != 0) return;
+
+    int row0_changes = 0;
+    int row1_changes = 0;
+    for (int x = 1; x < kFrameWidth; ++x) {
+        if (g_frame_argb[x] != g_frame_argb[x - 1]) row0_changes++;
+        if (g_frame_argb[kFrameWidth + x] != g_frame_argb[kFrameWidth + x - 1]) row1_changes++;
+    }
+
+    const bool rows_equal = std::memcmp(
+            g_frame_argb,
+            g_frame_argb + kFrameWidth,
+            kFrameWidth * sizeof(uint32_t)) == 0;
+    char line[256];
+    std::snprintf(
+            line,
+            sizeof(line),
+            "FRAME top_rows: frame=%lld y0=%08X,%08X,%08X chg=%d y1=%08X,%08X,%08X chg=%d equal=%d\n",
+            trace_frame,
+            static_cast<unsigned int>(g_frame_argb[0]),
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth / 2]),
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth - 1]),
+            row0_changes,
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth]),
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth + kFrameWidth / 2]),
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth * 2 - 1]),
+            row1_changes,
+            rows_equal ? 1 : 0);
+    bbk_android_debug_log_write(line);
+}
+#endif
+
 void commit_frame() {
     for (int y = 0; y < kFrameHeight; ++y) {
         for (int x = 0; x < kFrameWidth; ++x) {
@@ -324,6 +370,9 @@ void commit_frame() {
             g_frame_argb[y * kFrameWidth + x] = NES_Palette_argb8888[palette_index];
         }
     }
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+    trace_frame_top_rows();
+#endif
 }
 
 void apply_default_mirroring() {
@@ -396,6 +445,7 @@ void unload_core_locked() {
     }
     joy1_status = 0;
     joy2_status = 0;
+    sb2k_std_joy_enabled = 0;
     mouse_key = 0;
     mouse_delta_x = 0;
     mouse_delta_y = 0;
@@ -523,6 +573,43 @@ void emulate_frame(bool draw) {
 }  // namespace
 
 extern "C" {
+
+void bbk_android_set_debug_log_path(const char* path) {
+    std::lock_guard<std::mutex> lock(g_debug_log_mutex);
+    g_debug_log_path = path ? path : "";
+    if (!g_debug_log_path.empty()) {
+        FILE* fp = std::fopen(g_debug_log_path.c_str(), "ab");
+        if (fp) std::fclose(fp);
+    }
+}
+
+void bbk_android_debug_log_write(const char* text) {
+    if (!text || !text[0]) return;
+    std::lock_guard<std::mutex> lock(g_debug_log_mutex);
+    if (g_debug_log_path.empty()) return;
+
+    FILE* fp = std::fopen(g_debug_log_path.c_str(), "ab+");
+    if (!fp) return;
+
+    std::fseek(fp, 0, SEEK_END);
+    long size = std::ftell(fp);
+    if (size > kDebugLogMaxBytes) {
+        std::fclose(fp);
+        fp = std::fopen(g_debug_log_path.c_str(), "wb");
+        if (!fp) return;
+        std::fprintf(fp, "NATIVE debug log truncated at %ld bytes\n", kDebugLogMaxBytes);
+    }
+
+    const auto now = std::chrono::system_clock::now();
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()).count();
+    std::fprintf(fp, "%lld NATIVE %s", static_cast<long long>(millis), text);
+    const size_t len = std::strlen(text);
+    if (len == 0 || (text[len - 1] != '\n' && text[len - 1] != '\r')) {
+        std::fputc('\n', fp);
+    }
+    std::fclose(fp);
+}
 
 u8 nes_sram_malloc(u32 romsize) {
     NES_RAM_Alloced = static_cast<u8*>(mymalloc(0, 0x2400));

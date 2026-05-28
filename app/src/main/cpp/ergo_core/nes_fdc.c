@@ -18,6 +18,15 @@
 #include <string.h>
 
 #include "nes_fdc.h"
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+#include "sys_uart.h"
+static int fdc_trace_budget;
+#define FDC_TRACE(...) do { if (fdc_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define FDC_TRACE_RESET() do { fdc_trace_budget = 2000; } while (0)
+#else
+#define FDC_TRACE(...) do {} while (0)
+#define FDC_TRACE_RESET() do {} while (0)
+#endif
 
 // http://cpctech.cpc-live.com/docs/upd765a/necfdc.htm
 // https://www.cpcwiki.eu/index.php/765_FDC
@@ -111,6 +120,8 @@ static int FdcClampLba(FDC* thiz, int* LBA)
 //FDC::FDC()
 void FdcInit(FDC* thiz)
 {
+	FDC_TRACE_RESET();
+	FDC_TRACE("FDC init");
 	thiz->bFdcIrq = 0;
 	thiz->bFdcHwReset = 0;
 	thiz->bFdcSoftReset = 0;
@@ -144,6 +155,7 @@ void FdcDone(FDC* thiz)
 {
 #if defined(WIN32) || defined(BBK_ANDROID)
 	if (thiz->pDiskImage) free(thiz->pDiskImage);
+	FDC_TRACE("FDC done image=%p size=%d", (void*)thiz->pDiskImage, thiz->nDiskSize);
 #endif
 }
 
@@ -156,11 +168,13 @@ int FdcLoadDiskImage(FDC* thiz, const char* fname)
 	FILE* fp;
 
 	if (!fname || !fname[0]) {
+		FDC_TRACE("FDC load skipped: empty path");
 		return 0;
 	}
 
 	// try to load disk image
 	if (!(fp = fopen(fname, "rb"))) {
+		FDC_TRACE("FDC load failed: open %s", fname);
 		return 0;
 	}
 
@@ -176,11 +190,13 @@ int FdcLoadDiskImage(FDC* thiz, const char* fname)
 		thiz->nDiskSize = 0x200000;
 	if (thiz->nDiskSize <= 0) {
 		fclose(fp);
+		FDC_TRACE("FDC load failed: empty %s", fname);
 		return 0;
 	}
 
 	if (!(thiz->pDiskImage = (unsigned char*)malloc(thiz->nDiskSize))) {
 		fclose(fp);
+		FDC_TRACE("FDC load failed: alloc %d %s", thiz->nDiskSize, fname);
 		return 0;
 	}
 
@@ -189,6 +205,7 @@ int FdcLoadDiskImage(FDC* thiz, const char* fname)
 		thiz->pDiskImage = 0;
 		thiz->nDiskSize = 0;
 		fclose(fp);
+		FDC_TRACE("FDC load failed: read %s", fname);
 		return 0;
 	}
 	fclose(fp);
@@ -216,6 +233,7 @@ int FdcLoadDiskImage(FDC* thiz, const char* fname)
 
 	thiz->bDirty = 0;
 	strcpy(thiz->szDiskName, fname);
+	FDC_TRACE("FDC load ok: size=%d path=%s", thiz->nDiskSize, fname);
 
 	return 1;
 }
@@ -565,6 +583,8 @@ void FdcWriteData(FDC* thiz)
 
 	LBA = C * 36 + H * 18 + (R - 1);
 	if (!FdcClampLba(thiz, &LBA)) {
+		FDC_TRACE("FDC write out of range: C=%u H=%u R=%u N=%u size=%d",
+			C, H, R, N, thiz->nDiskSize);
 		thiz->bFdcPhase = FDC_PH_RESULT;
 		thiz->nFdcMainStatus &= ~FDC_MS_DATA_IN;
 		thiz->bFdcResults[0] = FDC_S0_IC0 | FDC_S0_IC1;
@@ -579,6 +599,7 @@ void FdcWriteData(FDC* thiz)
 	}
 
 	thiz->nCurrentLBA = LBA;
+	FDC_TRACE("FDC write: LBA=%d C=%u H=%u R=%u N=%u", LBA, C, H, R, N);
 
 	thiz->pFdcDataPtr = thiz->pDiskImage + LBA * 512;
 
@@ -626,6 +647,8 @@ void FdcReadData(FDC* thiz)
 
 	LBA = C * 36 + H * 18 + (R - 1);
 	if (!FdcClampLba(thiz, &LBA)) {
+		FDC_TRACE("FDC read out of range: C=%u H=%u R=%u N=%u size=%d",
+			C, H, R, N, thiz->nDiskSize);
 		thiz->bFdcPhase = FDC_PH_RESULT;
 		thiz->nFdcMainStatus |= FDC_MS_DATA_IN;
 		thiz->bFdcResults[0] = FDC_S0_IC0 | FDC_S0_IC1;
@@ -640,6 +663,7 @@ void FdcReadData(FDC* thiz)
 	}
 
 	thiz->nCurrentLBA = LBA;
+	FDC_TRACE("FDC read: LBA=%d C=%u H=%u R=%u N=%u", LBA, C, H, R, N);
 
 	thiz->pFdcDataPtr = thiz->pDiskImage + LBA * 512;
 

@@ -73,6 +73,9 @@
 	void	VPPU_Reset();
 
 	void    VPPU_SetVariant( INT variant );
+	void    VPPU_SwitchToStdFromUMState(void);
+	void    VPPU_GetUM6576DebugState(BYTE* reg2000, BYTE* reg2001, BYTE* pos_x, BYTE* pos_y, BYTE* reg2008);
+	void    VPPU_GetStdDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x);
 
 	BYTE	VPPU_Read ( WORD addr );
 	void	VPPU_Write( WORD addr, BYTE data );

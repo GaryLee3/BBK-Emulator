@@ -39,6 +39,8 @@ void VPPU_Std_SetVSSecurity(BYTE data);
 void VPPU_Std_SetVSColorMap(INT nColorMap);
 void VPPU_Std_SetVRamMem(int bank, void* mem);
 void VPPU_Std_SetMirroring(int nt0, int nt1, int nt2, int nt3);
+void VPPU_Std_GetDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x);
+void VPPU_Std_SetVariant(INT variant);
 
 static INT s_variant = VPPU_VARIANT_STD;
 
@@ -324,6 +326,27 @@ void VPPU_Reset(void) {
 
 void VPPU_SetVariant(INT variant) {
     s_variant = variant;
+    if (variant == VPPU_VARIANT_STD) {
+        VPPU_Std_SetVariant(VPPU_VARIANT_STD);
+    }
+}
+
+void VPPU_SwitchToStdFromUMState(void) {
+    s_variant = VPPU_VARIANT_STD;
+    VPPU_Std_Reset();
+    VPPU_Std_SetVariant(VPPU_VARIANT_UM6576);
+}
+
+void VPPU_GetUM6576DebugState(BYTE* reg2000, BYTE* reg2001, BYTE* pos_x, BYTE* pos_y, BYTE* reg2008) {
+    if (reg2000) *reg2000 = um_reg2000;
+    if (reg2001) *reg2001 = um_reg2001;
+    if (pos_x) *pos_x = um_pos_x;
+    if (pos_y) *pos_y = um_pos_y;
+    if (reg2008) *reg2008 = um_reg2008;
+}
+
+void VPPU_GetStdDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x) {
+    VPPU_Std_GetDebugState(reg2000, reg2001, reg2002, reg2003, v, t, x);
 }
 
 BYTE VPPU_Read(WORD addr) {

@@ -8,12 +8,26 @@
 #define SB2K_DMA_MEM_SIZE (512 * 1024)
 #define SB2K_DMA_MEM_MASK (SB2K_DMA_MEM_SIZE - 1)
 
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+static int sb2k_trace_budget;
+#define SB2K_TRACE(...) do { if (sb2k_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define SB2K_TRACE_RESET() do { sb2k_trace_budget = 4000; } while (0)
+#else
+#define SB2K_TRACE(...) do {} while (0)
+#define SB2K_TRACE_RESET() do {} while (0)
+#endif
+
 extern u8* NES_RAM;
 extern u8* NES_SRAM;
 extern volatile unsigned char key_bitmap[32];
 extern unsigned char mouse_key;
 extern signed short mouse_delta_x;
 extern signed short mouse_delta_y;
+extern int sb2k_std_joy_enabled;
+extern R6502 R;
+void VPPU_GetUM6576DebugState(BYTE* reg2000, BYTE* reg2001, BYTE* pos_x, BYTE* pos_y, BYTE* reg2008);
+void VPPU_GetStdDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x);
+void VPPU_SwitchToStdFromUMState(void);
 
 typedef struct {
 	unsigned char kbd_tx_data;
@@ -99,6 +113,8 @@ typedef struct {
 	int disk_access;
 	int speech_end;
 	int speech_padding;
+	int ram_boot_trace_frames;
+	unsigned char ram_boot_old_vbank;
 	SB2KExpad expad;
 } MapperSB2K;
 
@@ -512,41 +528,159 @@ static unsigned char* sb2k_bank_ptr(MapperSB2K* thiz, unsigned char bank)
 	return thiz->EPRAM + (bank & 0x7F) * 0x1000;
 }
 
+static unsigned int sb2k_prg_bank_index(MapperSB2K* thiz, unsigned char bank)
+{
+	return (((unsigned int)thiz->ebank << 4) | (bank & 0x0Fu)) & 0x3Fu;
+}
+
+static unsigned int sb2k_prg_fixed_index(MapperSB2K* thiz, int second_last)
+{
+	return (((unsigned int)thiz->ebank << 4) | (second_last ? 0x0Eu : 0x0Fu)) & 0x3Fu;
+}
+
+static unsigned char* sb2k_prg_bank_ptr_8k(MapperSB2K* thiz, unsigned int bank_index)
+{
+	return thiz->EPRAM + (bank_index & 0x3Fu) * 0x2000u;
+}
+
+static void sb2k_prg_map_indices(MapperSB2K* thiz, unsigned int prg[4])
+{
+	if (thiz->c3_sel & 0x40) {
+		prg[0] = sb2k_prg_fixed_index(thiz, 1);
+		prg[1] = sb2k_prg_bank_index(thiz, thiz->c3_reg[7]);
+		prg[2] = sb2k_prg_bank_index(thiz, thiz->c3_reg[6]);
+	} else {
+		prg[0] = sb2k_prg_bank_index(thiz, thiz->c3_reg[6]);
+		prg[1] = sb2k_prg_bank_index(thiz, thiz->c3_reg[7]);
+		prg[2] = sb2k_prg_fixed_index(thiz, 1);
+	}
+	prg[3] = sb2k_prg_fixed_index(thiz, 0);
+}
+
+static unsigned int sb2k_chr_bank_default_index(MapperSB2K* thiz, unsigned char bank)
+{
+	return ((unsigned int)thiz->ebank * 0x80u + (bank & 0x7Fu)) & 0x1FFu;
+}
+
+static unsigned int sb2k_chr_bank_index(MapperSB2K* thiz, unsigned char bank)
+{
+	return sb2k_chr_bank_default_index(thiz, bank);
+}
+
+static unsigned char* sb2k_chr_bank_ptr(MapperSB2K* thiz, unsigned char bank)
+{
+	return thiz->EVRAM + sb2k_chr_bank_index(thiz, bank) * 0x400;
+}
+
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+static unsigned int sb2k_chr_bank_vbank_index(MapperSB2K* thiz, unsigned char bank)
+{
+	return ((unsigned int)thiz->ram_boot_old_vbank * 0x20u + (bank & 0x1Fu)) & 0x1FFu;
+}
+
+static unsigned int sb2k_chr_bank_signature(MapperSB2K* thiz, unsigned int bank_index)
+{
+	unsigned char* p = thiz->EVRAM + (bank_index & 0x1FFu) * 0x400u;
+	unsigned int sig = 0x811Cu;
+	for (int i = 0; i < 0x400; i += 17) {
+		sig ^= p[i];
+		sig = (sig * 257u + (unsigned int)i) & 0xFFFFu;
+	}
+	return sig;
+}
+
+static unsigned int sb2k_cram_signature(MapperSB2K* thiz, unsigned int offset)
+{
+	unsigned char* p = thiz->CRAM + (offset & 0x7C00u);
+	unsigned int sig = 0x4B1Du;
+	for (int i = 0; i < 0x400; i += 17) {
+		sig ^= p[i];
+		sig = (sig * 263u + (unsigned int)i) & 0xFFFFu;
+	}
+	return sig;
+}
+
+static unsigned char sb2k_debug_peek_cpu(MapperSB2K* thiz, unsigned int addr)
+{
+	addr &= 0xFFFFu;
+	if (addr < 0x2000u) return NES_RAM[addr & 0x07FFu];
+	if (addr >= 0x6000u && addr < 0x8000u) return NES_SRAM[addr & 0x1FFFu];
+	if (addr >= 0x8000u) {
+		unsigned char* bank = thiz->cpu_bank_8k[(addr >> 13) & 3u];
+		return bank ? bank[addr & 0x1FFFu] : 0;
+	}
+	return 0xFF;
+}
+
+static void sb2k_debug_chr_state(
+	MapperSB2K* thiz,
+	unsigned int chr[8],
+	unsigned int sig[8],
+	unsigned int vchr[8],
+	unsigned int vsig[8],
+	unsigned int rawchr[8],
+	unsigned int rawsig[8])
+{
+	unsigned char banks[8];
+	if (thiz->c3_sel & 0x80) {
+		banks[0] = thiz->c3_reg[2];
+		banks[1] = thiz->c3_reg[3];
+		banks[2] = thiz->c3_reg[4];
+		banks[3] = thiz->c3_reg[5];
+		banks[4] = thiz->c3_reg[0] & 0xFE;
+		banks[5] = (unsigned char)((thiz->c3_reg[0] & 0xFE) + 1);
+		banks[6] = thiz->c3_reg[1] & 0xFE;
+		banks[7] = (unsigned char)((thiz->c3_reg[1] & 0xFE) + 1);
+	} else {
+		banks[0] = thiz->c3_reg[0] & 0xFE;
+		banks[1] = (unsigned char)((thiz->c3_reg[0] & 0xFE) + 1);
+		banks[2] = thiz->c3_reg[1] & 0xFE;
+		banks[3] = (unsigned char)((thiz->c3_reg[1] & 0xFE) + 1);
+		banks[4] = thiz->c3_reg[2];
+		banks[5] = thiz->c3_reg[3];
+		banks[6] = thiz->c3_reg[4];
+		banks[7] = thiz->c3_reg[5];
+	}
+	for (int i = 0; i < 8; ++i) {
+		chr[i] = sb2k_chr_bank_index(thiz, banks[i]);
+		sig[i] = sb2k_chr_bank_signature(thiz, chr[i]);
+		vchr[i] = sb2k_chr_bank_vbank_index(thiz, banks[i]);
+		vsig[i] = sb2k_chr_bank_signature(thiz, vchr[i]);
+		rawchr[i] = sb2k_chr_bank_default_index(thiz, banks[i]);
+		rawsig[i] = sb2k_chr_bank_signature(thiz, rawchr[i]);
+	}
+}
+#endif
+
 static void sb2k_mmc3_remap(MapperSB2K* thiz)
 {
-	unsigned char* vbase = thiz->EVRAM + thiz->ebank * 0x20000;
-	unsigned char* pbase = thiz->EPRAM + thiz->ebank * 0x20000;
+	unsigned int prg[4];
 
 	if (thiz->c3_sel & 0x80) {
-		VPPU_SetVRamMem(0, vbase + (thiz->c3_reg[2] & 0x7F) * 0x400);
-		VPPU_SetVRamMem(1, vbase + (thiz->c3_reg[3] & 0x7F) * 0x400);
-		VPPU_SetVRamMem(2, vbase + (thiz->c3_reg[4] & 0x7F) * 0x400);
-		VPPU_SetVRamMem(3, vbase + (thiz->c3_reg[5] & 0x7F) * 0x400);
-		VPPU_SetVRamMem(4, vbase + (thiz->c3_reg[0] & 0x7E) * 0x400);
-		VPPU_SetVRamMem(5, vbase + (thiz->c3_reg[0] & 0x7E) * 0x400 + 0x400);
-		VPPU_SetVRamMem(6, vbase + (thiz->c3_reg[1] & 0x7E) * 0x400);
-		VPPU_SetVRamMem(7, vbase + (thiz->c3_reg[1] & 0x7E) * 0x400 + 0x400);
+		VPPU_SetVRamMem(0, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[2]));
+		VPPU_SetVRamMem(1, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[3]));
+		VPPU_SetVRamMem(2, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[4]));
+		VPPU_SetVRamMem(3, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[5]));
+		VPPU_SetVRamMem(4, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[0] & 0xFE));
+		VPPU_SetVRamMem(5, sb2k_chr_bank_ptr(thiz, (thiz->c3_reg[0] & 0xFE) + 1));
+		VPPU_SetVRamMem(6, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[1] & 0xFE));
+		VPPU_SetVRamMem(7, sb2k_chr_bank_ptr(thiz, (thiz->c3_reg[1] & 0xFE) + 1));
 	} else {
-		VPPU_SetVRamMem(0, vbase + (thiz->c3_reg[0] & 0x7E) * 0x400);
-		VPPU_SetVRamMem(1, vbase + (thiz->c3_reg[0] & 0x7E) * 0x400 + 0x400);
-		VPPU_SetVRamMem(2, vbase + (thiz->c3_reg[1] & 0x7E) * 0x400);
-		VPPU_SetVRamMem(3, vbase + (thiz->c3_reg[1] & 0x7E) * 0x400 + 0x400);
-		VPPU_SetVRamMem(4, vbase + (thiz->c3_reg[2] & 0x7F) * 0x400);
-		VPPU_SetVRamMem(5, vbase + (thiz->c3_reg[3] & 0x7F) * 0x400);
-		VPPU_SetVRamMem(6, vbase + (thiz->c3_reg[4] & 0x7F) * 0x400);
-		VPPU_SetVRamMem(7, vbase + (thiz->c3_reg[5] & 0x7F) * 0x400);
+		VPPU_SetVRamMem(0, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[0] & 0xFE));
+		VPPU_SetVRamMem(1, sb2k_chr_bank_ptr(thiz, (thiz->c3_reg[0] & 0xFE) + 1));
+		VPPU_SetVRamMem(2, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[1] & 0xFE));
+		VPPU_SetVRamMem(3, sb2k_chr_bank_ptr(thiz, (thiz->c3_reg[1] & 0xFE) + 1));
+		VPPU_SetVRamMem(4, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[2]));
+		VPPU_SetVRamMem(5, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[3]));
+		VPPU_SetVRamMem(6, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[4]));
+		VPPU_SetVRamMem(7, sb2k_chr_bank_ptr(thiz, thiz->c3_reg[5]));
 	}
 
-	if (thiz->c3_sel & 0x40) {
-		sb2k_set_cpu_8k(thiz, 4, pbase + 0x20000 - 0x4000);
-		sb2k_set_cpu_8k(thiz, 5, pbase + (thiz->c3_reg[7] & 0x0F) * 0x2000);
-		sb2k_set_cpu_8k(thiz, 6, pbase + (thiz->c3_reg[6] & 0x0F) * 0x2000);
-	} else {
-		sb2k_set_cpu_8k(thiz, 4, pbase + (thiz->c3_reg[6] & 0x0F) * 0x2000);
-		sb2k_set_cpu_8k(thiz, 5, pbase + (thiz->c3_reg[7] & 0x0F) * 0x2000);
-		sb2k_set_cpu_8k(thiz, 6, pbase + 0x20000 - 0x4000);
-	}
-	sb2k_set_cpu_8k(thiz, 7, pbase + 0x20000 - 0x2000);
+	sb2k_prg_map_indices(thiz, prg);
+	sb2k_set_cpu_8k(thiz, 4, sb2k_prg_bank_ptr_8k(thiz, prg[0]));
+	sb2k_set_cpu_8k(thiz, 5, sb2k_prg_bank_ptr_8k(thiz, prg[1]));
+	sb2k_set_cpu_8k(thiz, 6, sb2k_prg_bank_ptr_8k(thiz, prg[2]));
+	sb2k_set_cpu_8k(thiz, 7, sb2k_prg_bank_ptr_8k(thiz, prg[3]));
 }
 
 static void sb2k_timer_tick(MapperSB2K* thiz, int tick)
@@ -579,6 +713,8 @@ static void sb2k_timer_tick(MapperSB2K* thiz, int tick)
 void MAP171_SB2K_Reset(void)
 {
 	MapperSB2K* thiz = sb2k_ctx();
+	SB2K_TRACE_RESET();
+	SB2K_TRACE("SB2K reset");
 	thiz->BIOS = romfile + 16;
 
 	memset(thiz->EPRAM, 0, sizeof(thiz->EPRAM));
@@ -590,6 +726,7 @@ void MAP171_SB2K_Reset(void)
 	}
 	thiz->vbank = 0;
 	thiz->ram_boot = 0;
+	sb2k_std_joy_enabled = 0;
 	thiz->mode6576 = 0;
 	thiz->ebank = 0;
 	thiz->c3_sel = 0;
@@ -635,6 +772,8 @@ void MAP171_SB2K_Reset(void)
 	thiz->disk_access = 0;
 	thiz->speech_end = 0;
 	thiz->speech_padding = 0;
+	thiz->ram_boot_trace_frames = 0;
+	thiz->ram_boot_old_vbank = 0;
 	nResetLPC = 0;
 	nSPReadPos = nSpWritePos = 0;
 
@@ -940,6 +1079,10 @@ static void MAP171_SB2K_ExWrite(uint16 addr, uint8 data)
 					int dst_addr = (thiz->dma_reg[5] << 8) | thiz->dma_reg[4];
 					int len = ((thiz->dma_reg[7] << 8) | thiz->dma_reg[6]);
 					if (len & 1) len++;
+					SB2K_TRACE(
+						"SB2K dma: ctrl=%02X src=%05X ram=%d dst=%04X len=%d vbank=%u ebank=%u",
+						thiz->dma_reg[0], src_addr, src_from_ram, dst_addr, len,
+						thiz->vbank, thiz->ebank);
 					if (thiz->dma_reg[0] & 0x20) {
 						while (len > 0) {
 							VCPU_WR6502((WORD)dst_addr++, sb2k_dma_read_byte(thiz, src_from_ram, src_addr++));
@@ -993,16 +1136,60 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 			return;
 		}
 		if (addr == 0x4300) {
+			unsigned char old_vbank = thiz->vbank;
 			thiz->vbank = data & 15;
+			if (old_vbank != thiz->vbank) {
+				SB2K_TRACE("SB2K vbank: %u -> %u pc=%04X", old_vbank, thiz->vbank, R.PC);
+			}
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+		} else if (addr == 0x4303) {
+			BYTE ppu2000 = 0;
+			BYTE ppu2001 = 0;
+			BYTE ppu_pos_x = 0;
+			BYTE ppu_pos_y = 0;
+			BYTE ppu2008 = 0;
+			VPPU_GetUM6576DebugState(&ppu2000, &ppu2001, &ppu_pos_x, &ppu_pos_y, &ppu2008);
+			sysprintf(
+				"SB2K DIAG marker: data=%02X pc=%04X a=%02X x=%02X y=%02X s=%02X p=%02X mode=%d ram=%d vbank=%u ebank=%u ppu=%02X,%02X,%02X scroll=%u,%u disp=%u nmi=%u c3sel=%02X irq=%u/%u/%u/%u regs=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X",
+				data, R.PC, R.A, R.X, R.Y, R.S, R.P,
+				thiz->mode6576, thiz->ram_boot, thiz->vbank, thiz->ebank,
+				ppu2000, ppu2001, ppu2008, ppu_pos_x, ppu_pos_y,
+				VPPU_IsDispON() ? 1 : 0, VPPU_IsNMIEnabled() ? 1 : 0,
+				thiz->c3_sel, thiz->c3_irq_enable, thiz->c3_irq_request,
+				thiz->c3_irq_latch, thiz->c3_irq_counter,
+				thiz->c3_reg[0], thiz->c3_reg[1], thiz->c3_reg[2], thiz->c3_reg[3],
+				thiz->c3_reg[4], thiz->c3_reg[5], thiz->c3_reg[6], thiz->c3_reg[7]);
+#endif
 		} else if (addr == 0x4301 && data == 0x55) {
+			unsigned char old_vbank = thiz->vbank;
+			BYTE ppu2000 = 0;
+			BYTE ppu2001 = 0;
+			BYTE ppu_pos_x = 0;
+			BYTE ppu_pos_y = 0;
+			BYTE ppu2008 = 0;
+			VPPU_GetUM6576DebugState(&ppu2000, &ppu2001, &ppu_pos_x, &ppu_pos_y, &ppu2008);
+			SB2K_TRACE(
+				"SB2K ram_boot pre: pc=%04X a=%02X x=%02X y=%02X s=%02X p=%02X mode=%d ebank=%u vbank=%u ppu=%02X,%02X,%02X scroll=%u,%u nmi=%u disp=%u p=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X c3sel=%02X c3=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X",
+				R.PC, R.A, R.X, R.Y, R.S, R.P,
+				thiz->mode6576, thiz->ebank, thiz->vbank,
+				ppu2000, ppu2001, ppu2008, ppu_pos_x, ppu_pos_y,
+				VPPU_IsNMIEnabled() ? 1 : 0, VPPU_IsDispON() ? 1 : 0,
+				thiz->pbank[0], thiz->pbank[1], thiz->pbank[2], thiz->pbank[3],
+				thiz->pbank[4], thiz->pbank[5], thiz->pbank[6], thiz->pbank[7],
+				thiz->c3_sel,
+				thiz->c3_reg[0], thiz->c3_reg[1], thiz->c3_reg[2], thiz->c3_reg[3],
+				thiz->c3_reg[4], thiz->c3_reg[5], thiz->c3_reg[6], thiz->c3_reg[7]);
 			thiz->mode6576 = 0;
 			thiz->ram_boot = 1;
+			sb2k_std_joy_enabled = 1;
+			thiz->ram_boot_old_vbank = old_vbank;
 			thiz->c3_irq_enable = 0;
 			thiz->c3_irq_request = 0;
 			thiz->c3_irq_latch = 0;
 			thiz->c3_irq_counter = 0;
 			thiz->c3_irq_preset = 0;
 			thiz->c3_irq_preset_vbl = 0;
+			cpu6502_clr_irq(IRQ_MAPPER);
 			thiz->reg_kbd_in = 0xFF;
 			thiz->reg_kbd_out = 0;
 			thiz->reg4022 = 0;
@@ -1019,7 +1206,44 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 			thiz->dac_rate = 48000;
 			thiz->dac_resample_accum = 0;
 			sb2k_expad_reset(&thiz->expad);
-			VPPU_SetVariant(VPPU_VARIANT_UM6576);
+			thiz->ram_boot_trace_frames = 90;
+			VPPU_SwitchToStdFromUMState();
+			cpu6502_reset();
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+			{
+				unsigned int chr[8];
+				unsigned int sig[8];
+				unsigned int vchr[8];
+				unsigned int vsig[8];
+				unsigned int rawchr[8];
+				unsigned int rawsig[8];
+				BYTE post2000 = 0;
+				BYTE post2001 = 0;
+				BYTE post2002 = 0;
+				BYTE post2003 = 0;
+				WORD post_v = 0;
+				WORD post_t = 0;
+				WORD post_x = 0;
+				sb2k_debug_chr_state(thiz, chr, sig, vchr, vsig, rawchr, rawsig);
+				VPPU_GetStdDebugState(&post2000, &post2001, &post2002, &post2003, &post_v, &post_t, &post_x);
+				SB2K_TRACE(
+					"SB2K ram_boot normalize: old_vbank=%u new_vbank=%u ppu=std_um disp=%u nmi=%u pc=%04X stdppu=%02X,%02X,%02X,%02X v=%04X t=%04X x=%04X c3sel=%02X c3=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X chr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X sig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X rawchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X rawsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X vchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X vsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X cram=%04X,%04X,%04X,%04X,%04X,%04X",
+					old_vbank, thiz->vbank, VPPU_IsDispON() ? 1 : 0, VPPU_IsNMIEnabled() ? 1 : 0,
+					R.PC, post2000, post2001, post2002, post2003, post_v, post_t, post_x,
+					thiz->c3_sel,
+					thiz->c3_reg[0], thiz->c3_reg[1], thiz->c3_reg[2], thiz->c3_reg[3],
+					thiz->c3_reg[4], thiz->c3_reg[5], thiz->c3_reg[6], thiz->c3_reg[7],
+					chr[0], chr[1], chr[2], chr[3], chr[4], chr[5], chr[6], chr[7],
+					sig[0], sig[1], sig[2], sig[3], sig[4], sig[5], sig[6], sig[7],
+					rawchr[0], rawchr[1], rawchr[2], rawchr[3], rawchr[4], rawchr[5], rawchr[6], rawchr[7],
+					rawsig[0], rawsig[1], rawsig[2], rawsig[3], rawsig[4], rawsig[5], rawsig[6], rawsig[7],
+					vchr[0], vchr[1], vchr[2], vchr[3], vchr[4], vchr[5], vchr[6], vchr[7],
+					vsig[0], vsig[1], vsig[2], vsig[3], vsig[4], vsig[5], vsig[6], vsig[7],
+					sb2k_cram_signature(thiz, 0x0000), sb2k_cram_signature(thiz, 0x0800),
+					sb2k_cram_signature(thiz, 0x1000), sb2k_cram_signature(thiz, 0x1800),
+					sb2k_cram_signature(thiz, 0x2000), sb2k_cram_signature(thiz, 0x2400));
+			}
+#endif
 		} else if (addr == 0x4302) {
 			while (((nSpWritePos + 1) & (SP_BUF_SIZE - 1)) == nSPReadPos) {
 				sys_sleep(10);
@@ -1041,7 +1265,11 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 	}
 	if (addr < 0x6000) {
 		if (addr == 0x5006) {
+			unsigned char old_ebank = thiz->ebank;
 			thiz->ebank = ((data >> 2) & 2) | ((data >> 1) & 1);
+			if (old_ebank != thiz->ebank || data == 0x55) {
+				SB2K_TRACE("SB2K ebank: data=%02X %u -> %u", data, old_ebank, thiz->ebank);
+			}
 			thiz->c3_irq_enable = 0;
 			cpu6502_clr_irq(IRQ_MAPPER);
 			sb2k_mmc3_remap(thiz);
@@ -1060,20 +1288,41 @@ void MAP171_SB2K_Write(uint16 addr, uint8 data)
 			case 0:
 				if (addr & 1) {
 					thiz->c3_reg[thiz->c3_sel & 7] = data;
+					if (thiz->ram_boot) {
+						SB2K_TRACE("SB2K c3 reg: pc=%04X sel=%02X reg[%u]=%02X",
+							R.PC, thiz->c3_sel, thiz->c3_sel & 7, data);
+					}
 					sb2k_mmc3_remap(thiz);
 				} else {
 					thiz->c3_sel = data;
+					if (thiz->ram_boot) {
+						SB2K_TRACE("SB2K c3 sel: pc=%04X sel=%02X", R.PC, data);
+					}
 				}
 				break;
 			case 1:
 				if (!(addr & 1)) {
 					if (data & 1) VPPU_SetMirroring(0, 0, 1, 1);
 					else VPPU_SetMirroring(0, 1, 0, 1);
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+					if (thiz->ram_boot) {
+						SB2K_TRACE(
+							"SB2K c3 mirror: pc=%04X data=%02X map=%u cram=%04X,%04X,%04X,%04X,%04X,%04X",
+							R.PC, data, data & 1,
+							sb2k_cram_signature(thiz, 0x0000), sb2k_cram_signature(thiz, 0x0800),
+							sb2k_cram_signature(thiz, 0x1000), sb2k_cram_signature(thiz, 0x1800),
+							sb2k_cram_signature(thiz, 0x2000), sb2k_cram_signature(thiz, 0x2400));
+					}
+#endif
 				}
 				break;
 			case 2:
 				if (addr & 1) {
 					thiz->c3_irq_counter |= 0x80;
+					if (thiz->ram_boot) {
+						SB2K_TRACE("SB2K c3 irq reload: pc=%04X data=%02X scanline=%d",
+							R.PC, data, NES_scanline);
+					}
 					if (NES_scanline < 240) {
 						thiz->c3_irq_preset = 0xFF;
 					} else {
@@ -1082,16 +1331,26 @@ void MAP171_SB2K_Write(uint16 addr, uint8 data)
 					}
 				} else {
 					thiz->c3_irq_latch = data;
+					if (thiz->ram_boot) {
+						SB2K_TRACE("SB2K c3 irq latch: pc=%04X data=%02X", R.PC, data);
+					}
 				}
 				break;
 			case 3:
 				if (addr & 1) {
 					thiz->c3_irq_request = 0;
 					thiz->c3_irq_enable = 1;
+					cpu6502_clr_irq(IRQ_MAPPER);
+					if (thiz->ram_boot) {
+						SB2K_TRACE("SB2K c3 irq enable: pc=%04X", R.PC);
+					}
 				} else {
 					thiz->c3_irq_enable = 0;
 					thiz->c3_irq_request = 0;
 					cpu6502_clr_irq(IRQ_MAPPER);
+					if (thiz->ram_boot) {
+						SB2K_TRACE("SB2K c3 irq disable: pc=%04X", R.PC);
+					}
 				}
 				break;
 		}
@@ -1161,6 +1420,56 @@ void MAP171_SB2K_Clock(int cycles)
 void MAP171_SB2K_HSync(int scanline)
 {
 	MapperSB2K* thiz = sb2k_ctx();
+	if (scanline == 0 && thiz->ram_boot_trace_frames > 0) {
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+		unsigned int chr[8];
+		unsigned int sig[8];
+		unsigned int vchr[8];
+		unsigned int vsig[8];
+		unsigned int rawchr[8];
+		unsigned int rawsig[8];
+		unsigned int prg[4];
+		BYTE std2000 = 0;
+		BYTE std2001 = 0;
+		BYTE std2002 = 0;
+		BYTE std2003 = 0;
+		WORD std_v = 0;
+		WORD std_t = 0;
+		WORD std_x = 0;
+		unsigned char op0 = sb2k_debug_peek_cpu(thiz, R.PC);
+		unsigned char op1 = sb2k_debug_peek_cpu(thiz, (unsigned int)R.PC + 1u);
+		unsigned char op2 = sb2k_debug_peek_cpu(thiz, (unsigned int)R.PC + 2u);
+		unsigned char op3 = sb2k_debug_peek_cpu(thiz, (unsigned int)R.PC + 3u);
+		unsigned char op4 = sb2k_debug_peek_cpu(thiz, (unsigned int)R.PC + 4u);
+		unsigned char op5 = sb2k_debug_peek_cpu(thiz, (unsigned int)R.PC + 5u);
+		sb2k_debug_chr_state(thiz, chr, sig, vchr, vsig, rawchr, rawsig);
+		sb2k_prg_map_indices(thiz, prg);
+		VPPU_GetStdDebugState(&std2000, &std2001, &std2002, &std2003, &std_v, &std_t, &std_x);
+		SB2K_TRACE(
+			"SB2K ram_boot frame: left=%d pc=%04X op=%02X,%02X,%02X,%02X,%02X,%02X a=%02X x=%02X y=%02X s=%02X p=%02X disp=%u nmi=%u stdppu=%02X,%02X,%02X,%02X v=%04X t=%04X x=%04X vbank=%u oldv=%u ebank=%u c3sel=%02X irq=%u/%u/%u/%u prg=%02X,%02X,%02X,%02X regs=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X chr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X sig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X rawchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X rawsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X vchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X vsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X cram=%04X,%04X,%04X,%04X,%04X,%04X",
+			thiz->ram_boot_trace_frames,
+			R.PC, op0, op1, op2, op3, op4, op5,
+			R.A, R.X, R.Y, R.S, R.P,
+			VPPU_IsDispON() ? 1 : 0, VPPU_IsNMIEnabled() ? 1 : 0,
+			std2000, std2001, std2002, std2003, std_v, std_t, std_x,
+			thiz->vbank, thiz->ram_boot_old_vbank, thiz->ebank,
+			thiz->c3_sel,
+			thiz->c3_irq_enable, thiz->c3_irq_request, thiz->c3_irq_latch, thiz->c3_irq_counter,
+			prg[0], prg[1], prg[2], prg[3],
+			thiz->c3_reg[0], thiz->c3_reg[1], thiz->c3_reg[2], thiz->c3_reg[3],
+			thiz->c3_reg[4], thiz->c3_reg[5], thiz->c3_reg[6], thiz->c3_reg[7],
+			chr[0], chr[1], chr[2], chr[3], chr[4], chr[5], chr[6], chr[7],
+			sig[0], sig[1], sig[2], sig[3], sig[4], sig[5], sig[6], sig[7],
+			rawchr[0], rawchr[1], rawchr[2], rawchr[3], rawchr[4], rawchr[5], rawchr[6], rawchr[7],
+			rawsig[0], rawsig[1], rawsig[2], rawsig[3], rawsig[4], rawsig[5], rawsig[6], rawsig[7],
+			vchr[0], vchr[1], vchr[2], vchr[3], vchr[4], vchr[5], vchr[6], vchr[7],
+			vsig[0], vsig[1], vsig[2], vsig[3], vsig[4], vsig[5], vsig[6], vsig[7],
+			sb2k_cram_signature(thiz, 0x0000), sb2k_cram_signature(thiz, 0x0800),
+			sb2k_cram_signature(thiz, 0x1000), sb2k_cram_signature(thiz, 0x1800),
+			sb2k_cram_signature(thiz, 0x2000), sb2k_cram_signature(thiz, 0x2400));
+#endif
+		thiz->ram_boot_trace_frames--;
+	}
 	if ((thiz->reg4034 & 0xA0) == 0xA0) {
 		sb2k_timer_tick(thiz, 1);
 	}
@@ -1181,6 +1490,13 @@ void MAP171_SB2K_HSync(int scanline)
 				if (thiz->c3_irq_enable) {
 					thiz->c3_irq_request = 0xFF;
 					cpu6502_set_irq(IRQ_MAPPER);
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+					if (thiz->ram_boot) {
+						SB2K_TRACE(
+							"SB2K c3 irq assert: pc=%04X scanline=%d latch=%u counter=%u",
+							R.PC, scanline, thiz->c3_irq_latch, thiz->c3_irq_counter);
+					}
+#endif
 				}
 				thiz->c3_irq_preset = 0xFF;
 			}
@@ -1209,8 +1525,10 @@ void* MAP171_SB2K_New(void)
 	MapperSB2K* thiz = (MapperSB2K*)mymalloc(0, sizeof(MapperSB2K));
 	if (!thiz) return 0;
 	memset(thiz, 0, sizeof(MapperSB2K));
+	SB2K_TRACE_RESET();
 	FdcInit(&theFDC);
-	FdcLoadDiskImage(&theFDC, g_ergo_sys_cfg.str);
+	int disk_loaded = FdcLoadDiskImage(&theFDC, g_ergo_sys_cfg.str);
+	SB2K_TRACE("SB2K new: disk_loaded=%d path=%s", disk_loaded, g_ergo_sys_cfg.str);
 	return thiz;
 }
 

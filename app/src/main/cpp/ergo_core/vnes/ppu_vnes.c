@@ -31,6 +31,7 @@
 
 #define VPPU_Init VPPU_Std_Init
 #define VPPU_Reset VPPU_Std_Reset
+#define VPPU_SetVariant VPPU_Std_SetVariant
 #define VPPU_Read VPPU_Std_Read
 #define VPPU_Write VPPU_Std_Write
 #define VPPU_DMA VPPU_Std_DMA
@@ -64,6 +65,7 @@
 #define VPPU_SetVSColorMap VPPU_Std_SetVSColorMap
 #define VPPU_SetVRamMem VPPU_Std_SetVRamMem
 #define VPPU_SetMirroring VPPU_Std_SetMirroring
+#define VPPU_GetDebugState VPPU_Std_GetDebugState
 
 static BYTE	VRAM[0x800];
 static BYTE	PPUREG[0x04];		// Nes $2000-$2003
@@ -93,6 +95,7 @@ static LPBYTE	lpScreen;
 static LPBYTE	lpScanline;
 static INT		ScanlineNo;
 static LPBYTE	lpColormode;
+static INT		PPUVariant;
 
 // Reversed bits
 static BYTE Bit2Rev[256];
@@ -201,6 +204,17 @@ LPBYTE	VPPU_GetScreenPtr()	{ return lpScreen; }
 
 INT		VPPU_GetScanlineNo()	{ return ScanlineNo; }
 
+void VPPU_GetDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x)
+{
+	if (reg2000) *reg2000 = PPUREG[0];
+	if (reg2001) *reg2001 = PPUREG[1];
+	if (reg2002) *reg2002 = PPUREG[2];
+	if (reg2003) *reg2003 = PPUREG[3];
+	if (v) *v = loopy_v;
+	if (t) *t = loopy_t;
+	if (x) *x = loopy_x;
+}
+
 // For VS-Unisystem
 void	VPPU_SetVSMode( BOOL bMode ) { bVSMode = bMode; }
 void	VPPU_SetVSSecurity( BYTE data ) { VSSecurityData = data; }
@@ -227,6 +241,7 @@ void VPPU_Init()
 
 	lpScreen = NULL;
 	lpColormode = NULL;
+	PPUVariant = VPPU_VARIANT_STD;
 
 	bVSMode = 0;
 	nVSColorMap = -1;
@@ -264,6 +279,7 @@ void	VPPU_Reset()
 	bChrLatch = 0;
 	bExtNameTable = 0;
 	bExtMono = 0;
+	PPUVariant = VPPU_VARIANT_STD;
 
 	PPUREG[0] = PPUREG[1] = 0;
 
@@ -283,6 +299,11 @@ void	VPPU_Reset()
 
 	if( lpColormode )
 		memset( lpColormode, 0, SCREEN_HEIGHT*sizeof(BYTE) );
+}
+
+void	VPPU_SetVariant( INT variant )
+{
+	PPUVariant = variant;
 }
 
 BYTE	VPPU_Read( WORD addr )
@@ -420,15 +441,23 @@ void	VPPU_Write( WORD addr, BYTE data )
 						}
 					}
 
-					if( !(vaddr&0x000F) ) {
-						BGPAL[0] = SPPAL[0] = data;
-					} else if( !(vaddr&0x0010) ) {
-						BGPAL[vaddr&0x000F] = data;
+					if( PPUVariant == VPPU_VARIANT_UM6576 ) {
+						if( vaddr&0x0010 ) {
+							SPPAL[vaddr&0x000F] = data;
+						} else {
+							BGPAL[vaddr&0x000F] = data;
+						}
 					} else {
-						SPPAL[vaddr&0x000F] = data;
+						if( !(vaddr&0x000F) ) {
+							BGPAL[0] = SPPAL[0] = data;
+						} else if( !(vaddr&0x0010) ) {
+							BGPAL[vaddr&0x000F] = data;
+						} else {
+							SPPAL[vaddr&0x000F] = data;
+						}
+						BGPAL[0x04] = BGPAL[0x08] = BGPAL[0x0C] = BGPAL[0x00];
+						SPPAL[0x00] = SPPAL[0x04] = SPPAL[0x08] = SPPAL[0x0C] = BGPAL[0x00];
 					}
-					BGPAL[0x04] = BGPAL[0x08] = BGPAL[0x0C] = BGPAL[0x00];
-					SPPAL[0x00] = SPPAL[0x04] = SPPAL[0x08] = SPPAL[0x0C] = BGPAL[0x00];
 					return;
 				}
 				vaddr &= 0xEFFF;
