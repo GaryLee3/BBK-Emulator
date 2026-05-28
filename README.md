@@ -6,6 +6,7 @@
 
 ## 当前状态
 
+- 当前版本：`V1.0.1`。
 - 首页提供两个独立入口：`BBK Emulator` 和 `SB2K`。
 - BBK 使用 `assets/bbk-img-pack/`，内置 `bbk_bios10.nes` 和多张 `.IMG` / `.img` 镜像。
 - SB2K 使用 `assets/sb2k-img-pack/`，内置 `SB2K_BIOS.NES` 和多张 `.ima` 镜像。
@@ -24,6 +25,7 @@
 - BBK 和 SB2K 的键盘布局在 Java 层分开定义；SB2K 的底层扩展键盘/鼠标逻辑也在 mapper 171 的 SB2K 分支里独立处理。
 - BBK 鼠标移动和鼠标点击已拆开：拖动只发送位移，左/中/右键由虚拟鼠标按钮发送。
 - SB2K 部分 NES 游戏花屏问题已定位并修复，019、021 等镜像可进入游戏画面，游戏态标准 NES 手柄端口已恢复。
+- SB2K LPC 语音炸音问题已定位并修复：LPC 解码 EOS 与硬件播放完成状态已分离，`0x4302` 不再在 PCM 尚未播放完时过早返回结束状态。
 - Debug 版本保留日志导出入口和 SB2K 诊断盘，便于后续继续分析兼容性问题。
 
 ## 支持机型
@@ -36,6 +38,11 @@
 两个入口共用 Android UI 框架、JNI bridge 和大部分 emulator core，但机型参数、BIOS、资产目录、音频策略、键盘布局、SB2K 扩展外设逻辑是分开的。维护时不要把 BBK 和 SB2K 的输入映射混为一谈。
 
 ## 版本号规划
+
+当前发版版本：
+
+- `versionName`: `1.0.1`
+- `versionCode`: `10001`
 
 后续发版建议采用语义化显示版本和递增整数版本码：
 
@@ -454,6 +461,8 @@ BIOS / 软件写 speech register
 
 LPC synth 支持 BBK 和 SB2K 两种 variant。BBK preload magic 与 SB2K preload magic 不同，`LPC_STD_VARIANT_BBK` 和 `LPC_STD_VARIANT_SB2K` 不应互换。
 
+SB2K 的 LPC 状态端口需要特别注意：`lpc_eos` 只表示 LPC 解码器读到当前语音段结尾，不等同于真实播放完成。当前实现使用独立的 `lpc_status_end` 表示硬件可见的结束状态，只有在 `sys_aux_audio_drain()` 确认 speech PCM ring buffer 排空后，`0x4302` 才会返回结束位。这样可以避免软件在上一段语音仍在播放时继续推进下一段 LPC 数据，从而解决 DC036 等镜像中“开头正常、中段炸音、末尾偶尔恢复”的问题。
+
 ## 输入
 
 ### 输入模式
@@ -512,6 +521,7 @@ Debug 版本保留低噪声诊断能力：
 - Home 页底部提供日志入口，可进入 Debug 日志界面。
 - Debug 日志可导出到用户手机存储，便于远程分析。
 - native `sysprintf()` 关键日志会写入 Debug 日志。
+- `nativeDebugStats()` 会输出 `apu/lpc/dac` ring buffer、AudioTrack underrun、`lpc_fifo{eos,end}` 和 `sb2k_lpc` 状态端口统计，用于继续诊断 LPC、DAC、APU 混音和外设状态问题。
 - Debug assets 保留 SB2K 诊断盘，用于定位 PPU、CHR、IRQ、PRG bank、RAM boot 等问题。
 
 已完成的 SB2K 花屏专项复盘见：
@@ -519,6 +529,10 @@ Debug 版本保留低噪声诊断能力：
 - [SB2K NES 游戏花屏问题专项技术分析复盘报告](docs/sb2k-flower-screen-postmortem.md)
 - [SB2K NES 游戏花屏问题专项技术分析复盘报告 Word](docs/sb2k-flower-screen-postmortem.docx)
 - [SB2K NES 游戏花屏问题专项技术分析复盘报告 PDF](docs/sb2k-flower-screen-postmortem.pdf)
+
+已完成的 SB2K LPC 语音专项复盘见：
+
+- [SB2K LPC 语音炸音问题专项技术复盘 Word](docs/SB2K-LPC语音炸音问题专项技术复盘.docx)
 
 ## 构建和安装
 
@@ -534,6 +548,7 @@ Debug 版本保留低噪声诊断能力：
 
 ```bash
 JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' ./gradlew assembleDebug
+JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' ./gradlew assembleRelease
 ```
 
 APK 输出：
@@ -568,6 +583,7 @@ adb logcat -d -t 200 --pid=$(adb shell pidof -s com.garylab.bbkemulator)
 - 不要混用 BBK 和 SB2K 输入方案。Java 键盘布局、native mapper 分支、鼠标协议都要按机型区分。
 - 切换机型前必须停模拟线程、停音频线程、清输入、native unload。
 - APU、LPC、DAC 最终应共享一个 Android 输出时钟，避免多 AudioTrack 不同步。
+- SB2K LPC 结束位必须以“播放缓冲排空”为准，不能直接把解码器 EOS 暴露给 `0x4302` 状态端口。
 - 对磁盘写入相关改动要同时考虑 dirty 状态、保存按钮、切盘提示和返回首页提示。
 - SB2K 的性能/音频稳定性对 frame pacing 更敏感，相关改动要关注 `nativeDebugStats()` 和 underrun 信息。
 
@@ -598,6 +614,7 @@ adb logcat -d -t 200 --pid=$(adb shell pidof -s com.garylab.bbkemulator)
 - Debug 版本日志入口可打开并导出日志。
 - APU 背景音乐连续。
 - LPC 语音场景有输出。
+- SB2K 连续 LPC 语音场景无中段炸音，Debug 日志中 `lpc_fifo` 的 `end` 不应早于 speech PCM ring buffer 排空。
 - SB2K DAC 场景有输出。
 - logcat 没有 `AndroidRuntime`、`FATAL EXCEPTION` 或持续 AudioTrack 错误。
 

@@ -22,6 +22,7 @@ extern "C" {
 }
 
 extern FDC theFDC;
+extern "C" void MAP171_GetLpcDebugStats(char* buffer, int buffer_size);
 
 extern "C" {
 
@@ -165,6 +166,7 @@ uint32_t g_frame_argb[kFrameWidth * kFrameHeight] = {};
 
 struct AudioRing {
     std::mutex mutex;
+    std::condition_variable cv;
     int16_t samples[kAudioCapacity] = {};
     int read = 0;
     int write = 0;
@@ -205,6 +207,7 @@ void audio_flush(AudioRing& ring) {
     ring.read = 0;
     ring.write = 0;
     ring.count = 0;
+    ring.cv.notify_all();
 }
 
 void audio_clear(AudioRing& ring) {
@@ -220,6 +223,7 @@ void audio_clear(AudioRing& ring) {
     ring.empty_reads = 0;
     ring.short_reads = 0;
     ring.high_water = 0;
+    ring.cv.notify_all();
 }
 
 void audio_clear_all() {
@@ -269,6 +273,7 @@ int audio_push(AudioRing& ring, const int16_t* samples, int sample_count, bool o
     if (ring.count > ring.high_water) {
         ring.high_water = ring.count;
     }
+    ring.cv.notify_all();
     return accepted;
 }
 
@@ -288,7 +293,17 @@ int audio_read(AudioRing& ring, int16_t* out, int max_samples) {
     }
     ring.count -= n;
     ring.read_samples += static_cast<uint64_t>(n);
+    ring.cv.notify_all();
     return n;
+}
+
+int audio_wait_until_drained(AudioRing& ring, int timeout_ms) {
+    std::unique_lock<std::mutex> lock(ring.mutex);
+    if (ring.count == 0) return 0;
+    const bool drained = ring.cv.wait_for(lock,
+            std::chrono::milliseconds(timeout_ms),
+            [&ring]() { return ring.count == 0; });
+    return drained ? 0 : -1;
 }
 
 void append_audio_stats(char* buffer, int buffer_size, int& offset,
@@ -296,7 +311,7 @@ void append_audio_stats(char* buffer, int buffer_size, int& offset,
     if (offset >= buffer_size) return;
     std::lock_guard<std::mutex> lock(ring.mutex);
     offset += std::snprintf(buffer + offset, static_cast<size_t>(buffer_size - offset),
-            "%s{fill=%d,hi=%d,push=%llu,read=%llu,drop=%llu,ow=%llu,empty=%llu,short=%llu} ",
+            "%s{fill=%d,hi=%d,push=%llu,read=%llu,reject=%llu,ow=%llu,empty=%llu,short=%llu} ",
             name,
             ring.count,
             ring.high_water,
@@ -886,6 +901,9 @@ const char* bbk_android_debug_stats(void) {
     append_audio_stats(stats, sizeof(stats), offset, "apu", g_apu_audio);
     append_audio_stats(stats, sizeof(stats), offset, "lpc", g_speech_audio);
     append_audio_stats(stats, sizeof(stats), offset, "dac", g_dac_audio);
+    if (offset < static_cast<int>(sizeof(stats))) {
+        MAP171_GetLpcDebugStats(stats + offset, static_cast<int>(sizeof(stats) - offset));
+    }
     stats[sizeof(stats) - 1] = '\0';
     return stats;
 }
@@ -942,7 +960,7 @@ int sys_aux_audio_write(const short* pcm, int sample_count) {
             sample_count, false);
 }
 
-int sys_aux_audio_drain(void) { return 0; }
+int sys_aux_audio_drain(void) { return audio_wait_until_drained(g_speech_audio, 2500); }
 int sys_aux_audio_close(void) { return 0; }
 
 int sys_dac_audio_open(void) {

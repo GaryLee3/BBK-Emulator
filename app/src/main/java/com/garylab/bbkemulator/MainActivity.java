@@ -409,7 +409,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.0.0";
+            return "1.0.1";
         }
     }
 
@@ -590,7 +590,7 @@ public final class MainActivity extends Activity {
         if (!activityResumed || !emulatorUiActive || emulatorView == null || running) {
             return;
         }
-        audioOutput = new AudioOutput(currentDevice.machine);
+        audioOutput = new AudioOutput(this, currentDevice.machine);
         audioOutput.start();
         running = true;
         startEmulationThread();
@@ -1840,6 +1840,7 @@ public final class MainActivity extends Activity {
 
     private static final class AudioOutput implements Runnable {
         private static final int AUDIO_CHUNK_SAMPLES = 960;
+        private final MainActivity activity;
         private final int sampleRate = nativeAudioSampleRate();
         private final boolean stableSb2kMode;
         private final short[] apuBuffer = new short[AUDIO_CHUNK_SAMPLES];
@@ -1850,7 +1851,8 @@ public final class MainActivity extends Activity {
         private Thread thread;
         private volatile boolean active;
 
-        AudioOutput(int machine) {
+        AudioOutput(MainActivity activity, int machine) {
+            this.activity = activity;
             stableSb2kMode = machine == MACHINE_SB2K;
             int min = AudioTrack.getMinBufferSize(sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -1931,6 +1933,7 @@ public final class MainActivity extends Activity {
                         stats += " trackUnderrun=" + audioTrack.getUnderrunCount();
                     }
                     Log.d(TAG_AUDIO, stats);
+                    activity.appendDebugLog("audio " + stats);
                     nextStatsAt = now + 1000;
                 }
             }

@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdio.h>
 #include "nes_main.h"
 #include "nes_mapper.h"
 #ifndef WIN32
@@ -80,9 +81,26 @@ static int		nKbdLED;
 static int thLPC;
 
 #define SP_BUF_SIZE 16
+#define SP_BUF_CAPACITY (SP_BUF_SIZE - 1)
 static unsigned char nSPData[SP_BUF_SIZE];
 static int           nSPReadPos;
 static int           nSpWritePos;
+static int           nSPCount;
+static unsigned long nSPBytesWritten;
+static unsigned long nSPBytesRead;
+static unsigned long nSPFullWaits;
+static unsigned long nSPEmptyWaits;
+static unsigned long nSPResets;
+static unsigned long nSPPushFails;
+static unsigned long nSPMaxFill;
+static unsigned long nSPSb2kStatusReads;
+static unsigned long nSPSb2kStatusEndReads;
+static unsigned long nSPSb2kDataWrites;
+static unsigned long nSPSb2kZeroWrites;
+static unsigned long nSPSb2kMaxZeroRun;
+static unsigned long nSPSb2kResetWrites;
+static int nSPSb2kZeroRun;
+static int nSPSb2kLastStatus;
 
 static int nResetLPC;
 static int bRunLPC;
@@ -91,10 +109,174 @@ static int ackLPC;
 static int thdLPC;
 
 static int lpc_eos;
+static int lpc_status_end;
 
 static unsigned char* BIOS;
 
 FDC theFDC;
+
+static int lpc_atomic_load_int(int* ptr)
+{
+	return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+}
+
+static void lpc_atomic_store_int(int* ptr, int value)
+{
+	__atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+}
+
+static int lpc_is_eos()
+{
+	return lpc_atomic_load_int(&lpc_eos);
+}
+
+static void lpc_set_eos(int value)
+{
+	lpc_atomic_store_int(&lpc_eos, value ? 1 : 0);
+}
+
+static int lpc_is_status_end()
+{
+	return lpc_atomic_load_int(&lpc_status_end);
+}
+
+static void lpc_set_status_end(int value)
+{
+	lpc_atomic_store_int(&lpc_status_end, value ? 1 : 0);
+}
+
+static void lpc_update_max_unsigned(unsigned long* ptr, unsigned long value)
+{
+	unsigned long previous = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+	while (value > previous &&
+			!__atomic_compare_exchange_n(
+					ptr, &previous, value, 0,
+					__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
+
+static void lpc_fifo_clear()
+{
+	lpc_atomic_store_int(&nSPReadPos, 0);
+	lpc_atomic_store_int(&nSpWritePos, 0);
+	lpc_atomic_store_int(&nSPCount, 0);
+}
+
+static void lpc_fifo_reset_state()
+{
+	lpc_atomic_store_int(&nResetLPC, 0);
+	lpc_fifo_clear();
+	lpc_set_eos(1);
+	lpc_set_status_end(1);
+}
+
+static void lpc_fifo_start()
+{
+	lpc_fifo_reset_state();
+	lpc_atomic_store_int(&bRunLPC, 1);
+}
+
+static int lpc_fifo_is_running()
+{
+	return lpc_atomic_load_int(&bRunLPC);
+}
+
+static void lpc_fifo_request_reset()
+{
+	lpc_fifo_clear();
+	lpc_set_eos(0);
+	lpc_set_status_end(0);
+	lpc_atomic_store_int(&nResetLPC, 1);
+	__atomic_fetch_add(&nSPResets, 1UL, __ATOMIC_RELAXED);
+}
+
+static int lpc_fifo_take_reset()
+{
+	if (!lpc_atomic_load_int(&nResetLPC)) return 0;
+	lpc_atomic_store_int(&nResetLPC, 0);
+	lpc_fifo_clear();
+	lpc_set_eos(0);
+	lpc_set_status_end(0);
+	return 1;
+}
+
+static int lpc_fifo_is_full()
+{
+	return lpc_atomic_load_int(&nSPCount) >= SP_BUF_CAPACITY;
+}
+
+static int lpc_fifo_push(unsigned char data)
+{
+	lpc_set_eos(0);
+	lpc_set_status_end(0);
+	while (lpc_fifo_is_running() &&
+			!lpc_atomic_load_int(&nResetLPC) &&
+			lpc_atomic_load_int(&nSPCount) >= SP_BUF_CAPACITY) {
+		__atomic_fetch_add(&nSPFullWaits, 1UL, __ATOMIC_RELAXED);
+		sys_sleep(1);
+	}
+	if (!lpc_fifo_is_running() || lpc_atomic_load_int(&nResetLPC)) {
+		__atomic_fetch_add(&nSPPushFails, 1UL, __ATOMIC_RELAXED);
+		return 0;
+	}
+	int write_pos = lpc_atomic_load_int(&nSpWritePos);
+	nSPData[write_pos] = data;
+	lpc_atomic_store_int(&nSpWritePos, (write_pos + 1) & (SP_BUF_SIZE - 1));
+	int fill = __atomic_fetch_add(&nSPCount, 1, __ATOMIC_RELEASE) + 1;
+	lpc_update_max_unsigned(&nSPMaxFill, (unsigned long)fill);
+	__atomic_fetch_add(&nSPBytesWritten, 1UL, __ATOMIC_RELAXED);
+	return 1;
+}
+
+static int lpc_fifo_pop(unsigned char* data)
+{
+	while (lpc_fifo_is_running() &&
+			!lpc_atomic_load_int(&nResetLPC) &&
+			lpc_atomic_load_int(&nSPCount) == 0) {
+		__atomic_fetch_add(&nSPEmptyWaits, 1UL, __ATOMIC_RELAXED);
+		sys_sleep(lpc_is_eos() ? 5 : 1);
+	}
+	if (!lpc_fifo_is_running()) return LPC_CMD_STOP;
+	if (lpc_fifo_take_reset()) return LPC_CMD_RESET;
+	int read_pos = lpc_atomic_load_int(&nSPReadPos);
+	*data = nSPData[read_pos];
+	lpc_atomic_store_int(&nSPReadPos, (read_pos + 1) & (SP_BUF_SIZE - 1));
+	__atomic_fetch_sub(&nSPCount, 1, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&nSPBytesRead, 1UL, __ATOMIC_RELAXED);
+	return LPC_CMD_PAYLOAD;
+}
+
+static void lpc_fifo_stop()
+{
+	lpc_atomic_store_int(&bRunLPC, 0);
+}
+
+void MAP171_GetLpcDebugStats(char* buffer, int buffer_size)
+{
+	if (!buffer || buffer_size <= 0) return;
+	snprintf(buffer, buffer_size,
+			"lpc_fifo{fill=%d,hi=%lu,w=%lu,r=%lu,full_wait=%lu,empty_wait=%lu,reset=%lu,fail=%lu,eos=%d,end=%d} "
+			"sb2k_lpc{status=%lu,end_reads=%lu,data=%lu,zero=%lu,zero_run=%d,zero_max=%lu,rst=%lu,last=%02X} ",
+			lpc_atomic_load_int(&nSPCount),
+			__atomic_load_n(&nSPMaxFill, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPBytesWritten, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPBytesRead, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPFullWaits, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPEmptyWaits, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPResets, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPPushFails, __ATOMIC_RELAXED),
+			lpc_is_eos(),
+			lpc_is_status_end(),
+			__atomic_load_n(&nSPSb2kStatusReads, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kStatusEndReads, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kDataWrites, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kZeroWrites, __ATOMIC_RELAXED),
+			lpc_atomic_load_int(&nSPSb2kZeroRun),
+			__atomic_load_n(&nSPSb2kMaxZeroRun, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kResetWrites, __ATOMIC_RELAXED),
+			lpc_atomic_load_int(&nSPSb2kLastStatus));
+	buffer[buffer_size - 1] = '\0';
+}
 
 #undef EVRAM
 #undef EDRAM
@@ -106,31 +288,10 @@ FDC theFDC;
 
 int FeedLPC(void* host, unsigned char* food)
 {
-	int ret;
-
-	ret = LPC_CMD_NONE;
-
-	while (nSPReadPos == nSpWritePos) {
-		if (!bRunLPC) {
-			ret = LPC_CMD_STOP;
-			break;
-		} else if (nResetLPC) {
-			ret = LPC_CMD_RESET;
-			nResetLPC = 0;
-			break;
-		}
-
-		sys_sleep(lpc_eos ? 50 : 10);
-	}
-
-	if (LPC_CMD_NONE == ret) {
-		*food = nSPData[nSPReadPos];
-		nSPReadPos = (nSPReadPos + 1) & (SP_BUF_SIZE - 1);
-		ret = LPC_CMD_PAYLOAD;
-	} else {
+	int ret = lpc_fifo_pop(food);
+	if (LPC_CMD_PAYLOAD != ret) {
 		sys_event_set(ackLPC);
 	}
-
 	return ret;
 }
 
@@ -144,12 +305,15 @@ int LPCThreadProc(void* lpParam)
 
 	synLPC = lpc_d6_synth_new(FeedLPC, 0, MapperVariant == 1 ? LPC_STD_VARIANT_SB2K : LPC_STD_VARIANT_BBK);
 
-	while (bRunLPC) {
+	while (lpc_fifo_is_running()) {
 		int pcm_size;
+		int eos;
+		int reset_seen = 0;
 
 		short* pcm;
 
-		lpc_eos = lpc_d6_synth_do(synLPC, pcmBuf, &pcm_size, 0);
+		eos = lpc_d6_synth_do(synLPC, pcmBuf, &pcm_size, 0);
+		lpc_set_eos(eos);
 
 		pcm = pcmBuf;
 		//pcm_size *= sizeof(short);
@@ -162,13 +326,13 @@ int LPCThreadProc(void* lpParam)
 			pcm_size -= consumed;
 
 			// command response
-			if (!bRunLPC) {
+			if (!lpc_fifo_is_running()) {
 				sys_event_set(ackLPC);
 				break;
 			}
 
-			if (nResetLPC) {
-				nResetLPC = 0;
+			if (lpc_fifo_take_reset()) {
+				reset_seen = 1;
 				lpc_d6_synth_reset(synLPC);
 				sys_event_set(ackLPC);
 			}
@@ -179,13 +343,20 @@ int LPCThreadProc(void* lpParam)
 			}
 		}
 
-		if (lpc_eos) sys_aux_audio_drain();
+		if (eos && !reset_seen) {
+			if (0 == sys_aux_audio_drain() &&
+				lpc_fifo_is_running() &&
+				!lpc_atomic_load_int(&nResetLPC)) {
+				lpc_set_status_end(1);
+			}
+		}
 	}
 
 	lpc_d6_synth_delete(synLPC);
 
 	sys_aux_audio_drain();
 	sys_aux_audio_close();
+	sys_event_set(ackLPC);
 
 	return 0;
 }
@@ -287,8 +458,7 @@ void MAP171_Reset()
 
 //------------------------------------------------------------------------------
 
-	nResetLPC = 0;
-	nSPReadPos = nSpWritePos = 0;
+	lpc_fifo_reset_state();
 }
 
 //------------------------------------------------------------------------------
@@ -554,7 +724,7 @@ uint8 MAP171_Read(uint16 addr)
 
 		case 0xFF18:
 #ifdef LPC_ENABLE
-			if (((nSpWritePos + 1) & (SP_BUF_SIZE - 1)) == nSPReadPos)
+			if (lpc_fifo_is_full())
 				data = 0x00; // buffer full, busy
 			else
 #endif
@@ -873,7 +1043,7 @@ void MAP171_Write(uint16 addr, uint8 data)
 
 		case 0xFF10:	// SoundPort0/SpeakInitPort
 			if (0 == nRegSPInt && (data & 1)) {
-				nResetLPC = 1;
+				lpc_fifo_request_reset();
 				//if (dbg_dump_cpu_memory)
 				//	cpu_dump_memory();
 #ifdef LPC_ENABLE
@@ -889,13 +1059,7 @@ void MAP171_Write(uint16 addr, uint8 data)
 		case 0xFF18:	// SoundPort1/SpeakDataPort
 			//sys_sleep(1);
 #ifdef LPC_ENABLE
-			while (((nSpWritePos + 1) & (SP_BUF_SIZE - 1)) == nSPReadPos) {
-				//sysprintf("#");
-				sys_sleep(10); // should not be here
-			}
-
-			nSPData[nSpWritePos] = data;
-			nSpWritePos = (nSpWritePos + 1) & (SP_BUF_SIZE - 1);
+			lpc_fifo_push(data);
 #endif
 			break;
 
@@ -969,7 +1133,7 @@ void* MAP171_New()
 void MAP171_Delete()
 {
 //	MapperBBK* thiz = ctx;
-	bRunLPC = 0;
+	lpc_fifo_stop();
 
 	sys_event_wait(ackLPC);
 
@@ -1024,8 +1188,9 @@ void MAP171_Init(void)
 
 	nKbdLED = 0;
 
-	bRunLPC = 1;
-	lpc_eos = 1;
+	lpc_fifo_start();
+	lpc_set_eos(1);
+	lpc_set_status_end(1);
 #ifdef LPC_ENABLE
 	thLPC = sys_thread_start(LPCThreadProc);
 #endif

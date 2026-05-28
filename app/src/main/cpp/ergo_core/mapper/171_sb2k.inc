@@ -774,8 +774,7 @@ void MAP171_SB2K_Reset(void)
 	thiz->speech_padding = 0;
 	thiz->ram_boot_trace_frames = 0;
 	thiz->ram_boot_old_vbank = 0;
-	nResetLPC = 0;
-	nSPReadPos = nSpWritePos = 0;
+	lpc_fifo_reset_state();
 
 	sb2k_expad_reset(&thiz->expad);
 	FdcHardReset(&theFDC);
@@ -815,8 +814,14 @@ uint8 MAP171_SB2K_ReadLow(uint16 addr)
 			return FdcRead(&theFDC, addr & 7);
 		}
 		if (addr == 0x4302) {
-			unsigned char data = (((nSpWritePos + 1) & (SP_BUF_SIZE - 1)) == nSPReadPos) ? 0x00 : 0x80;
-			data |= thiz->speech_end ? 0x0F : 0;
+			unsigned char data = lpc_fifo_is_full() ? 0x00 : 0x80;
+			int status_end = lpc_is_status_end();
+			data |= status_end ? 0x0F : 0;
+			__atomic_fetch_add(&nSPSb2kStatusReads, 1UL, __ATOMIC_RELAXED);
+			if (status_end) {
+				__atomic_fetch_add(&nSPSb2kStatusEndReads, 1UL, __ATOMIC_RELAXED);
+			}
+			lpc_atomic_store_int(&nSPSb2kLastStatus, data);
 			return data;
 		}
 		return 0;
@@ -1029,8 +1034,8 @@ static void MAP171_SB2K_ExWrite(uint16 addr, uint8 data)
 				sb2k_expad_write(&thiz->expad, 1, 0);
 			}
 			if (((thiz->reg4026 ^ data) & 0x40) && (data & 0x40)) {
-				nSPReadPos = nSpWritePos = 0;
-				nResetLPC = 1;
+				__atomic_fetch_add(&nSPSb2kResetWrites, 1UL, __ATOMIC_RELAXED);
+				lpc_fifo_request_reset();
 				sys_event_wait(ackLPC);
 				thiz->speech_end = 0;
 			}
@@ -1245,17 +1250,17 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 			}
 #endif
 		} else if (addr == 0x4302) {
-			while (((nSpWritePos + 1) & (SP_BUF_SIZE - 1)) == nSPReadPos) {
-				sys_sleep(10);
+			if (lpc_fifo_push(data)) {
+				__atomic_fetch_add(&nSPSb2kDataWrites, 1UL, __ATOMIC_RELAXED);
 			}
-			nSPData[nSpWritePos] = data;
-			nSpWritePos = (nSpWritePos + 1) & (SP_BUF_SIZE - 1);
 			if (data == 0) {
 				thiz->speech_padding++;
-				if (thiz->speech_padding > 32) thiz->speech_end = 1;
+				lpc_atomic_store_int(&nSPSb2kZeroRun, thiz->speech_padding);
+				lpc_update_max_unsigned(&nSPSb2kMaxZeroRun, (unsigned long)thiz->speech_padding);
+				__atomic_fetch_add(&nSPSb2kZeroWrites, 1UL, __ATOMIC_RELAXED);
 			} else {
 				thiz->speech_padding = 0;
-				thiz->speech_end = 0;
+				lpc_atomic_store_int(&nSPSb2kZeroRun, 0);
 			}
 		}
 		return;
