@@ -145,6 +145,7 @@ public final class MainActivity extends Activity {
     private static native boolean nativeDiskAccess();
     private static native boolean nativeDiskDirty();
     private static native boolean nativeSaveDiskImage();
+    private static native boolean nativeMouseRequested();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private EmulatorView emulatorView;
@@ -173,6 +174,8 @@ public final class MainActivity extends Activity {
     private boolean syntheticMouseClickActive;
     private boolean activityResumed;
     private boolean emulatorUiActive;
+    private boolean autoMouseSwitchDone;
+    private boolean userSelectedInputMode;
     private volatile boolean running;
     private Thread emulationThread;
     private long nextSb2kIndicatorMs;
@@ -226,6 +229,7 @@ public final class MainActivity extends Activity {
                 emulatorView.refreshFromNative();
                 diskLedView.setActive(nativeDiskAccess());
                 diskSaveButton.setDirty(nativeDiskDirty());
+                autoSwitchToMouseModeIfRequested();
             } else {
                 diskLedView.setActive(false);
                 diskSaveButton.setDirty(false);
@@ -257,6 +261,7 @@ public final class MainActivity extends Activity {
                     diskSaveButton.setDirty(nativeDiskDirty());
                     nextSb2kIndicatorMs = now + 100;
                 }
+                autoSwitchToMouseModeIfRequested();
             } else {
                 diskLedView.setActive(false);
                 diskSaveButton.setDirty(false);
@@ -288,6 +293,8 @@ public final class MainActivity extends Activity {
         currentImageName = null;
         setPreferredRefreshRate(0f);
         emulatorUiActive = false;
+        autoMouseSwitchDone = false;
+        userSelectedInputMode = false;
         emulatorView = null;
         gamepadView = null;
         modeButton = null;
@@ -880,6 +887,8 @@ public final class MainActivity extends Activity {
             stopEmulatorRuntime();
         }
         clearInputState();
+        autoMouseSwitchDone = false;
+        userSelectedInputMode = false;
         try {
             appendDebugLog("load start: machine=" + currentDevice.name
                     + " rom=" + currentRomPath
@@ -1528,6 +1537,7 @@ public final class MainActivity extends Activity {
     }
 
     private void cycleInputMode() {
+        userSelectedInputMode = true;
         inputMode = (inputMode + 1) % 3;
         if (modeButton != null) {
             modeButton.setMode(inputMode);
@@ -1547,6 +1557,27 @@ public final class MainActivity extends Activity {
             mouseTracking = false;
             nativeSetMouse(0, 0, 0);
         }
+    }
+
+    private void autoSwitchToMouseModeIfRequested() {
+        if (currentDevice.machine != MACHINE_BBK || autoMouseSwitchDone
+                || userSelectedInputMode || inputMode == MODE_MOUSE) {
+            return;
+        }
+        if (!nativeMouseRequested()) return;
+        autoMouseSwitchDone = true;
+        inputMode = MODE_MOUSE;
+        if (modeButton != null) modeButton.setMode(inputMode);
+        if (gamepadView != null) gamepadView.setMode(inputMode);
+        releasePanelKeys();
+        if (joypadMask != 0) {
+            joypadMask = 0;
+            panelJoypadMask = 0;
+            hardwareJoypadMask = 0;
+            nativeSetJoypad(0, 0);
+        }
+        appendDebugLog("auto switch to mouse mode: image=" + currentImageName
+                + " machine=" + currentDevice.name);
     }
 
     private void releasePanelKeys() {

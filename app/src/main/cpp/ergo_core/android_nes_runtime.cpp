@@ -188,6 +188,7 @@ std::atomic<long long> g_frame_overruns{0};
 std::atomic<long long> g_frame_us_total{0};
 std::atomic<long long> g_frame_us_max{0};
 std::atomic<long long> g_frame_copy_skips{0};
+std::atomic<int> g_mouse_requested{0};
 std::mutex g_debug_log_mutex;
 std::string g_debug_log_path;
 constexpr long kDebugLogMaxBytes = 4L * 1024L * 1024L;
@@ -327,28 +328,33 @@ void prepare_frame() {
 
 #if defined(BBK_ANDROID) && !defined(NDEBUG)
 void trace_frame_top_rows() {
-    if (bbk_android_machine_type != 1) return;
-
     static long long trace_frame = 0;
     trace_frame++;
     if (trace_frame % 180 != 0) return;
 
     int row0_changes = 0;
     int row1_changes = 0;
+    int row2_changes = 0;
     for (int x = 1; x < kFrameWidth; ++x) {
         if (g_frame_argb[x] != g_frame_argb[x - 1]) row0_changes++;
         if (g_frame_argb[kFrameWidth + x] != g_frame_argb[kFrameWidth + x - 1]) row1_changes++;
+        if (g_frame_argb[kFrameWidth * 2 + x] != g_frame_argb[kFrameWidth * 2 + x - 1]) row2_changes++;
     }
 
-    const bool rows_equal = std::memcmp(
+    const bool row0_row1_equal = std::memcmp(
             g_frame_argb,
             g_frame_argb + kFrameWidth,
             kFrameWidth * sizeof(uint32_t)) == 0;
-    char line[256];
+    const bool row1_row2_equal = std::memcmp(
+            g_frame_argb + kFrameWidth,
+            g_frame_argb + kFrameWidth * 2,
+            kFrameWidth * sizeof(uint32_t)) == 0;
+    char line[384];
     std::snprintf(
             line,
             sizeof(line),
-            "FRAME top_rows: frame=%lld y0=%08X,%08X,%08X chg=%d y1=%08X,%08X,%08X chg=%d equal=%d\n",
+            "FRAME top_rows: machine=%d frame=%lld y0=%08X,%08X,%08X chg=%d y1=%08X,%08X,%08X chg=%d y2=%08X,%08X,%08X chg=%d eq01=%d eq12=%d\n",
+            bbk_android_machine_type,
             trace_frame,
             static_cast<unsigned int>(g_frame_argb[0]),
             static_cast<unsigned int>(g_frame_argb[kFrameWidth / 2]),
@@ -358,7 +364,12 @@ void trace_frame_top_rows() {
             static_cast<unsigned int>(g_frame_argb[kFrameWidth + kFrameWidth / 2]),
             static_cast<unsigned int>(g_frame_argb[kFrameWidth * 2 - 1]),
             row1_changes,
-            rows_equal ? 1 : 0);
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth * 2]),
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth * 2 + kFrameWidth / 2]),
+            static_cast<unsigned int>(g_frame_argb[kFrameWidth * 3 - 1]),
+            row2_changes,
+            row0_row1_equal ? 1 : 0,
+            row1_row2_equal ? 1 : 0);
     bbk_android_debug_log_write(line);
 }
 #endif
@@ -449,6 +460,7 @@ void unload_core_locked() {
     mouse_key = 0;
     mouse_delta_x = 0;
     mouse_delta_y = 0;
+    g_mouse_requested.store(0);
     audio_clear_all();
 }
 
@@ -750,6 +762,7 @@ int bbk_android_load_rom_path(const char* rom_path, const char* disk_path) {
 
 int bbk_android_load_machine_path(int machine, const char* rom_path, const char* disk_path) {
     bbk_android_machine_type = machine;
+    g_mouse_requested.store(0);
     return bbk_android_load_rom_path(rom_path, disk_path);
 }
 
@@ -834,6 +847,16 @@ void bbk_android_set_mouse(int buttons, int dx, int dy) {
             std::clamp<int>(mouse_delta_x + dx, -32768, 32767));
     mouse_delta_y = static_cast<signed short>(
             std::clamp<int>(mouse_delta_y + dy, -32768, 32767));
+}
+
+void bbk_android_note_mouse_requested(void) {
+    if (bbk_android_machine_type == 0) {
+        g_mouse_requested.store(1);
+    }
+}
+
+int bbk_android_mouse_requested(void) {
+    return g_mouse_requested.load() ? 1 : 0;
 }
 
 int bbk_android_audio_sample_rate(void) {

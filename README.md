@@ -85,6 +85,49 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
 - PCM：48 kHz、mono、signed 16-bit。
 - framebuffer：native 侧生成 ARGB8888，Java 侧写入 `Bitmap`。
 
+### BBK 可运行镜像开发
+
+仓库保留了官方开发系统镜像：
+
+- `bbk-img/步步高开发系统BASM_EDIT_DEBUG.IMG`
+
+该镜像包含 BBK 原始开发工具和示例资源，包括 `BASM.CMD`、`EDIT.CMD`、`DEBUG.CMD`、`XNRDEF.H`、`TSTPUTC.ASM`、`TSTTEXT.ASM`、`TSTPRTF.ASM`、`TSTKEYBD.ASM`、`TSTMENU.ASM` 及对应 `.LNK` 文件。后续开发者或 AI 生成 BBK 可运行程序时，应优先参考这些文件，而不是凭空猜测 `.CMD` 格式或系统调用约定。
+
+已经确认的 BBK `.CMD` 基本格式：
+
+- 文件前 2 字节为 little-endian 装载地址，例如 `00 80` 表示装载到 `$8000`。
+- 后续内容为 6502 程序体，开发系统示例常用 `org $8000`。
+- DOS/BIOS 入口定义集中在 `XNRDEF.H`，常用入口包括 `ROMBiosEntry equ $5800`、`FileIOEntry equ $5803`、`KeyBoardEntry equ $5809`、`DosIOEntry equ $580c`。
+- 正常返回 DOS 可通过 `DosProgramReturn` 调用 `$580C`；直接控制 PPU/APU 的 demo 程序也可以常驻循环，不返回 DOS。
+
+制作独立 BBK 启动盘时，不要修改已有源镜像。推荐流程是：
+
+1. 只读读取 `步步高开发系统BASM_EDIT_DEBUG.IMG`，提取必要系统文件，如 `BBGDOS.SYS` 和 `COMMAND.CMD`。
+   如果程序需要中文显示，应同时携带 `BBGCDOS.CMD` 和 `CCLIB16`，并在 `AUTOEXEC.BAT` 中先执行合适的中文系统参数，例如兼容性更稳的 `bbgcdos/z3`。
+2. 新建 FAT12 1.44MB 镜像，写入最小启动环境、`AUTOEXEC.BAT` 和自定义 `.CMD`。
+3. 将新镜像以独立文件名放入 `app/src/main/assets/bbk-img-pack/`。
+4. 保留源镜像用于对照和回归，不做原地覆盖。
+
+本仓库提供了一个可复现示例：
+
+```bash
+/Users/gary/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3 tools/make_bbk_demo_img.py \
+  --variant cool \
+  --out bbk-img/盖瑞演示2026_炫酷版.IMG \
+  --out app/src/main/assets/bbk-img-pack/盖瑞演示2026_炫酷版.IMG \
+  --preview /private/tmp/gary-demo-cool-preview.png
+```
+
+该脚本从零生成独立 FAT12 镜像，只从开发系统盘只读提取启动文件，然后写入 `AUTOEXEC.BAT` 和 `GARYDEMO.CMD`。在当前 Codex 工作环境中可使用上面的 bundled Python 运行。注意：图形类 demo 不应加载 `BBGCDOS`，应直接进入自定义 `.CMD`，在程序入口完成 PPU 显示关闭、vblank 等待、mapper/video bank 重置、palette/pattern/nametable 写入，再打开显示；中文系统适合 DOS 文本类程序，不适合作为全屏图形 demo 的前置环境。
+
+`tools/make_bbk_demo_img.py` 支持三个演示变体：
+
+- `--variant safe`：稳妥版，使用 BIOS/DOS 显示入口，兼容性优先。
+- `--variant cool`：正式炫酷版，不加载中文系统；固化已验证的公共初始化流程，重置 mapper 171 图形状态后冗余写入 pattern table 与全部 nametable，再显示像素艺术和音乐动画。
+- `--variant cool-diagnostic`：炫酷诊断版，保留橙、绿、青、红四套初始化方案循环。该版本用于后续定位 mapper 171 图形页、nametable、pattern table 或启动残留状态问题，不作为普通用户首选。
+
+当前内置了 `盖瑞演示2026_稳妥版.IMG`、`盖瑞演示2026_炫酷版.IMG` 和 `盖瑞演示2026_炫酷诊断版.IMG` 三个独立镜像；三者均为新生成镜像，不覆盖官方开发系统盘和其他原始镜像。`盖瑞演示2026.IMG` 同步为正式炫酷版，避免旧测试镜像残留造成误选。
+
 ## 目录结构
 
 ```text

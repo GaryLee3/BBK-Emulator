@@ -52,9 +52,14 @@ android {
                 keyPassword releaseSigningProperties["keyPassword"]
             }
         }
+    }
 
-        buildTypes {
-            release {
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+            if (hasReleaseSigningConfig) {
                 signingConfig signingConfigs.release
             }
         }

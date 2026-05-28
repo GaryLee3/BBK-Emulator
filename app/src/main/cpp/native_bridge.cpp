@@ -21,6 +21,7 @@ extern "C" long long bbk_android_frame_serial();
 extern "C" int bbk_android_disk_access();
 extern "C" int bbk_android_disk_dirty();
 extern "C" int bbk_android_save_disk_image();
+extern "C" int bbk_android_mouse_requested();
 extern "C" const char* bbk_android_last_error();
 extern "C" void bbk_android_set_debug_log_path(const char* path);
 
@@ -154,6 +155,11 @@ Java_com_garylab_bbkemulator_MainActivity_nativeDiskDirty(JNIEnv*, jclass) {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeSaveDiskImage(JNIEnv*, jclass) {
     return bbk_android_save_disk_image() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeMouseRequested(JNIEnv*, jclass) {
+    return bbk_android_mouse_requested() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

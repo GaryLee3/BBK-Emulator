@@ -1,6 +1,9 @@
 #ifdef WIN32
 #include	<windows.h>
 #endif
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+#include "sys_uart.h"
+#endif
 
 #define MOUSE_ENABLE
 
@@ -47,11 +50,30 @@ extern int MapperVariant;
 extern int bbk_android_machine_type;
 extern int sb2k_std_joy_enabled;
 
+#ifdef BBK_ANDROID
+extern void bbk_android_note_mouse_requested(void);
+#define JOY_NOTE_MOUSE_REQUESTED() do { bbk_android_note_mouse_requested(); } while (0)
+#else
+#define JOY_NOTE_MOUSE_REQUESTED() do {} while (0)
+#endif
+
 #define KEY_SCODE(c) (key_bitmap[(c) / 8] & 1 << ((c) % 8))
 #define JOY_IS_SB2K_COMPUTER() (bbk_android_machine_type == 1 && MapperVariant == 1 && !sb2k_std_joy_enabled)
 
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+static int joy_trace_budget;
+#define JOY_TRACE_RESET() do { joy_trace_budget = 500; } while (0)
+#define JOY_TRACE(...) do { \
+	if (bbk_android_machine_type == 0 && joy_trace_budget-- > 0) sysprintf(__VA_ARGS__); \
+} while (0)
+#else
+#define JOY_TRACE_RESET() do {} while (0)
+#define JOY_TRACE(...) do {} while (0)
+#endif
+
 void Joy_Reset()
 {
+	JOY_TRACE_RESET();
 	bOut = 0;
 	ScanNo = 0;
 	bJoyLatch = 0;
@@ -70,6 +92,7 @@ void Joy_Reset()
 	nEM84502_Data[0]  = 0;
 	nEM84502_Data[1]  = 0;
 	nEM84502_Data[2]  = 0;
+	JOY_TRACE("JOY reset: machine=%d mapperVariant=%d sb2kStdJoy=%d", bbk_android_machine_type, MapperVariant, sb2k_std_joy_enabled);
 }
 
 void Joy_Write4016(unsigned char data)
@@ -89,6 +112,7 @@ void Joy_Write4016(unsigned char data)
 					nEM84502_Command = 0;
 					nEM84502_BitCount = 0;
 					nEM84502_State = EMS_RX_COMMAND;
+					JOY_TRACE("BBK mouse rx begin: write4016=%02X", data);
 				}
 				break;
 			case EMS_RX_COMMAND:
@@ -106,6 +130,8 @@ void Joy_Write4016(unsigned char data)
 
 						if (EM_CMD_SET_REMOTE_MODE == cmd) {
 							nEM84502_TxCount = 1;
+							JOY_NOTE_MOUSE_REQUESTED();
+							JOY_TRACE("BBK mouse cmd SET_REMOTE_MODE: cmd=%02X", cmd);
 						} else if (EM_CMD_READ_DATA == cmd) {
 							unsigned char flag;
 							int dx, dy;
@@ -136,8 +162,13 @@ void Joy_Write4016(unsigned char data)
 							nEM84502_Data[1] = dy;
 							nEM84502_Data[2] = dx;
 							nEM84502_TxCount = 4;
+							JOY_NOTE_MOUSE_REQUESTED();
+							JOY_TRACE("BBK mouse cmd READ_DATA: key=%02X flag=%02X dx=%d dy=%d out=%02X,%02X,%02X",
+								mouse_key, flag, dx, dy,
+								nEM84502_Data[0], nEM84502_Data[1], nEM84502_Data[2]);
 						} else {
 //							assert(0);
+							JOY_TRACE("BBK mouse cmd unknown: cmd=%02X raw=%06X", cmd, nEM84502_Command);
 						}
 
 						nRead$4017Count = 0;
@@ -189,6 +220,7 @@ unsigned char Joy_Read4016(void)
 			// start mouse reading
 			bMouseActived = 1;
 			nEM84502_State = EMS_IDLE;
+			JOY_TRACE("BBK mouse activated: read4016Count=%d", nRead$4016Count);
 		}
 	}
 #endif
@@ -279,6 +311,7 @@ unsigned char Joy_Read4017(void)
 					} else {
 						bMouseActived = 0;
 						nEM84502_State = EMS_IDLE;
+						JOY_TRACE("BBK mouse tx complete");
 					}
 				}
 				break;
