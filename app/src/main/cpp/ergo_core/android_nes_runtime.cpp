@@ -27,6 +27,8 @@ extern "C" void MAP171_GetLpcDebugStats(char* buffer, int buffer_size);
 extern "C" {
 
 void Joy_Reset(void);
+void yx_trace_reset_boot_budgets(void);
+void yx_apu_trace_reset_boot_budget(void);
 
 unsigned char kbd_led_ctl = 0;
 volatile unsigned char key_bitmap[32] = {};
@@ -568,8 +570,9 @@ bool build_yuxing_cdv_rom(const uint8_t* data,
 
     const size_t prg_size = static_cast<size_t>(prg_pages) * 0x4000;
     const size_t chr_size = static_cast<size_t>(chr_pages) * 0x2000;
-    if (prg_offset > size || prg_size > size - prg_offset) return false;
-    if (chr_size > size - prg_offset - prg_size) return false;
+    if (prg_offset > size) return false;
+    const size_t expected_size = prg_offset + prg_size + chr_size;
+    if (expected_size != size) return false;
 
     const size_t rom_size = 16 + prg_size + chr_size;
     uint8_t* rom = static_cast<uint8_t*>(std::malloc(rom_size));
@@ -817,6 +820,9 @@ static u8 nes_load_for_ram_internal(unsigned char* data, int data_len, bool keep
     if (!keep_yuxing_cdv_mode) clear_yuxing_cdv_mode();
     unload_core_locked();
     audio_clear_all();
+    nes_frame_cnt = 0;
+    yx_trace_reset_boot_budgets();
+    yx_apu_trace_reset_boot_budget();
 
     u8 res = nes_sram_malloc(static_cast<u32>(data_len));
     if (res != 0) {

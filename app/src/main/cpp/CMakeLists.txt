@@ -6,6 +6,7 @@ add_library(bbk_native SHARED
     ergo/ergo_core_stub.cpp
     ergo_core/android_nes_runtime.cpp
     ergo_core/LPC_D6_SYNTH.C
+    ergo_core/LPC_PE_SYNTH.C
     ergo_core/nes_apu.c
     ergo_core/nes_cpu.c
     ergo_core/nes_crc32.c
@@ -28,7 +29,7 @@ target_compile_definitions(bbk_native PRIVATE
     BBK_ANDROID=1
 )
 
-set_source_files_properties(ergo_core/LPC_D6_SYNTH.C PROPERTIES LANGUAGE C)
+set_source_files_properties(ergo_core/LPC_D6_SYNTH.C ergo_core/LPC_PE_SYNTH.C PROPERTIES LANGUAGE C)
 
 target_compile_options(bbk_native PRIVATE
     $<$<COMPILE_LANGUAGE:C>:-std=gnu11 -Wno-c23-extensions -Wno-dangling-else -Wno-parentheses -Wno-unused-variable -Wno-unused-function>

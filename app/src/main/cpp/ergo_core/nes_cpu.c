@@ -12,6 +12,9 @@
 #include "nes_ppu.h"
 #include "nes_apu.h"
 #include "nes_mapper.h"
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+#include "sys_uart.h"
+#endif
 
 #ifdef CPU_USE_MCS
 #include "MCS6502/MCS6502.h"
@@ -49,11 +52,84 @@ extern unsigned char* romfile;
 extern u8*            spr_ram; // 256 bytes
 extern int MapperVariant;
 extern int bbk_android_machine_type;
+extern u8 nes_frame_cnt;
 
 u8 cpunmi;
 u8 cpuirq;
 int clocks;
 u8* rombase_p;
+
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+#ifdef CPU_USE_VNES
+extern R6502 R;
+#endif
+
+static int yx_apu_trace_budget = 300;
+static int yx_401x_trace_budget = 180;
+static int yx_trace_last_frame = -1;
+
+static void yx_trace_refresh_budget(void)
+{
+	yx_trace_last_frame = nes_frame_cnt;
+}
+
+void yx_trace_reset_boot_budgets(void)
+{
+	yx_apu_trace_budget = 300;
+	yx_401x_trace_budget = 180;
+	yx_trace_last_frame = -1;
+}
+
+static unsigned short yx_trace_cpu_pc(void)
+{
+#ifdef CPU_USE_VNES
+	return R.PC;
+#else
+	return 0;
+#endif
+}
+
+static void yx_trace_apu_write(uint16 addr, uint8 data)
+{
+	yx_trace_refresh_budget();
+	if (bbk_android_machine_type != 2 || MapperNo != 169
+			|| nes_frame_cnt >= 240 || yx_apu_trace_budget <= 0) return;
+	if (addr == 0x400C || addr == 0x400E || addr == 0x400F
+			|| addr == 0x4010 || addr == 0x4011 || addr == 0x4012
+			|| addr == 0x4013 || addr == 0x4015) {
+		yx_apu_trace_budget--;
+		sysprintf("YX boot APU W f=%u pc=%04X addr=%04X data=%02X clocks=%d",
+				nes_frame_cnt, yx_trace_cpu_pc(), addr, data, clocks);
+	}
+}
+
+static void yx_trace_apu_filter(uint16 addr, uint8 old_data, uint8 new_data, int skipped)
+{
+	if (bbk_android_machine_type != 2 || MapperNo != 169
+			|| nes_frame_cnt >= 240 || yx_apu_trace_budget <= 0) return;
+	yx_apu_trace_budget--;
+	sysprintf("YX boot APU noise filter f=%u pc=%04X addr=%04X old=%02X new=%02X skip=%d",
+			nes_frame_cnt, yx_trace_cpu_pc(), addr, old_data, new_data, skipped);
+}
+
+static void yx_trace_401x_io(const char* op, uint16 addr, uint8 data, int mapper_handled)
+{
+	yx_trace_refresh_budget();
+	if (bbk_android_machine_type != 2 || MapperNo != 169
+			|| nes_frame_cnt >= 240 || yx_401x_trace_budget <= 0) return;
+	yx_401x_trace_budget--;
+	sysprintf("YX boot 401x %s f=%u pc=%04X addr=%04X data=%02X mapper=%d",
+			op, nes_frame_cnt, yx_trace_cpu_pc(), addr, data, mapper_handled);
+}
+#else
+#define yx_trace_apu_write(addr, data) do {} while (0)
+#define yx_trace_apu_filter(addr, old_data, new_data, skipped) do {} while (0)
+#define yx_trace_401x_io(op, addr, data, mapper_handled) do {} while (0)
+#endif
+
+#if !defined(BBK_ANDROID) || defined(NDEBUG)
+void yx_trace_reset_boot_budgets(void) {}
+#endif
 
 #ifdef CPU_USE_MCS
 static MCS6502ExecutionContext context;
@@ -104,12 +180,20 @@ uint8 readBytesFunction(uint16 addr, void* readWriteContext)
 				data = Apu_Read4015(addr);
 				break;
 			case 0x4016:
-				if (MapperNo == 169 && MAP169_Read401x(addr, &data)) break;
+				if (MapperNo == 169 && MAP169_Read401x(addr, &data)) {
+					yx_trace_401x_io("R", addr, data, 1);
+					break;
+				}
 				data = Joy_Read4016();
+				yx_trace_401x_io("R", addr, data, 0);
 				break;
 			case 0x4017:
-				if (MapperNo == 169 && MAP169_Read401x(addr, &data)) break;
+				if (MapperNo == 169 && MAP169_Read401x(addr, &data)) {
+					yx_trace_401x_io("R", addr, data, 1);
+					break;
+				}
 				data = Joy_Read4017();
+				yx_trace_401x_io("R", addr, data, 0);
 				break;
 			default:
 				data = 0;
@@ -169,6 +253,27 @@ void Dma_Write4014(uint8 data)
 #endif
 }
 
+static int yx_is_mapper169_machine(void)
+{
+	return bbk_android_machine_type == 2 && MapperNo == 169;
+}
+
+static int yx_filter_apu_noise_write(uint16 addr, uint8* data)
+{
+	uint8 old_data;
+	if (!data || !yx_is_mapper169_machine()) return 0;
+	old_data = *data;
+	if (addr == 0x400C || addr == 0x400E || addr == 0x400F) {
+		yx_trace_apu_filter(addr, old_data, old_data, 1);
+		return 1;
+	}
+	if (addr == 0x4015 && (old_data & 0x08)) {
+		*data = (uint8)(old_data & ~0x08);
+		yx_trace_apu_filter(addr, old_data, *data, 0);
+	}
+	return 0;
+}
+
 void writeBytesFunction(uint16 addr, uint8 data, void* readWriteContext)
 {
 	if (addr < 0x2000) {
@@ -177,6 +282,8 @@ void writeBytesFunction(uint16 addr, uint8 data, void* readWriteContext)
 		VPPU_Write(addr, data);
 		asm_Mapper_WriteLow(data, addr); // Mapper 171
 	} else if (addr < 0x4014) {
+		yx_trace_apu_write(addr, data);
+		if (yx_filter_apu_noise_write(addr, &data)) return;
 		Apu_Write(data, addr);
 	} else if (addr < 0x4018) {
 		switch (addr) {
@@ -184,13 +291,24 @@ void writeBytesFunction(uint16 addr, uint8 data, void* readWriteContext)
 				Dma_Write4014(data);
 				break;
 			case 0x4015:
+				yx_trace_apu_write(addr, data);
+				yx_filter_apu_noise_write(addr, &data);
 				Apu_Write4015(data, addr);
 				break;
 			case 0x4016:
-				if (MapperNo == 169 && MAP169_Write401x(addr, data)) break;
+				if (MapperNo == 169 && MAP169_Write401x(addr, data)) {
+					yx_trace_401x_io("W", addr, data, 1);
+					break;
+				}
+				yx_trace_401x_io("W", addr, data, 0);
 				Joy_Write4016(data);
 				break;
 			case 0x4017:
+				if (MapperNo == 169 && MAP169_Write401x(addr, data)) {
+					yx_trace_401x_io("W", addr, data, 1);
+					break;
+				}
+				yx_trace_401x_io("W", addr, data, 0);
 				Apu_Write4017(data, addr);
 				break;
 		}

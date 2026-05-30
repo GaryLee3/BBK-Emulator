@@ -4,8 +4,34 @@
 #include <string.h>
 
 #include "nes_fdc.h"
+#include "LPC_PE_SYNTH.H"
 #include "sys_cfg.h"
+#include "../vnes/cpu_vnes.h"
 #include "../vnes/ppu_vnes.h"
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+#include "sys_uart.h"
+static int yx_misc_trace_budget;
+static int yx_fdc_trace_budget;
+static int yx_mouse_trace_budget;
+static int yx_state_trace_budget;
+extern unsigned char nes_frame_cnt;
+extern R6502 R;
+#define YX_TRACE(...) do { if (yx_misc_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define YX_FDC_TRACE(...) do { if (yx_fdc_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define YX_BOOT_TRACE(...) do { if (yx_fdc_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define YX_MOUSE_TRACE(...) do { if (yx_mouse_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define YX_STATE_TRACE(...) do { if (yx_state_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define YX_CPU_PC() (R.PC)
+#define YX_TRACE_RESET() do { yx_misc_trace_budget = 256; yx_fdc_trace_budget = 2200; yx_mouse_trace_budget = 480; yx_state_trace_budget = 96; } while (0)
+#else
+#define YX_TRACE(...) do {} while (0)
+#define YX_FDC_TRACE(...) do {} while (0)
+#define YX_BOOT_TRACE(...) do {} while (0)
+#define YX_MOUSE_TRACE(...) do {} while (0)
+#define YX_STATE_TRACE(...) do {} while (0)
+#define YX_CPU_PC() 0
+#define YX_TRACE_RESET() do {} while (0)
+#endif
 
 #define YX_PRG_RAM_SIZE (1024 * 1024)
 #define YX_SYS_RAM_SIZE (32 * 1024)
@@ -42,6 +68,249 @@ void bbk_android_note_mouse_requested(void);
 
 #define KEY_SCODE(c) (key_bitmap[(c) / 8] & (1 << ((c) % 8)))
 
+#define YX_LPC_STREAM_MAX 8192
+#define YX_LPC_SEGMENT_COUNT 4
+#define YX_LPC_SEGMENT_MASK (YX_LPC_SEGMENT_COUNT - 1)
+#define YX_LPC_PCM_MAX (200 * 1000)
+#define YX_LPC_OUT_CHUNK 960
+
+static int yx_lpc_thread_handle;
+static unsigned char yx_lpc_stream[YX_LPC_STREAM_MAX];
+static int yx_lpc_stream_len;
+static unsigned char yx_lpc_segments[YX_LPC_SEGMENT_COUNT][YX_LPC_STREAM_MAX];
+static int yx_lpc_segment_len[YX_LPC_SEGMENT_COUNT];
+static int yx_lpc_read_pos;
+static int yx_lpc_write_pos;
+static int yx_lpc_count;
+static int yx_lpc_running;
+static int yx_lpc_read_enabled;
+static int yx_lpc_nibble_count;
+static unsigned char yx_lpc_data;
+static short yx_lpc_pcm_buf[YX_LPC_PCM_MAX];
+static short yx_lpc_out_buf[YX_LPC_OUT_CHUNK];
+
+static int yx_lpc_atomic_load_int(int* ptr)
+{
+	return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+}
+
+static void yx_lpc_atomic_store_int(int* ptr, int value)
+{
+	__atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+}
+
+static void yx_lpc_fifo_clear(void)
+{
+	yx_lpc_atomic_store_int(&yx_lpc_read_pos, 0);
+	yx_lpc_atomic_store_int(&yx_lpc_write_pos, 0);
+	yx_lpc_atomic_store_int(&yx_lpc_count, 0);
+	yx_lpc_stream_len = 0;
+}
+
+static int yx_lpc_fifo_is_running(void)
+{
+	return yx_lpc_atomic_load_int(&yx_lpc_running);
+}
+
+static int yx_lpc_queue_segment(const unsigned char* data, int len)
+{
+	while (yx_lpc_fifo_is_running()
+			&& yx_lpc_atomic_load_int(&yx_lpc_count) >= YX_LPC_SEGMENT_COUNT) {
+		sys_sleep(1);
+	}
+	if (!yx_lpc_fifo_is_running()) return 0;
+	int write_pos = yx_lpc_atomic_load_int(&yx_lpc_write_pos);
+	if (len > YX_LPC_STREAM_MAX) len = YX_LPC_STREAM_MAX;
+	memcpy(yx_lpc_segments[write_pos], data, (size_t)len);
+	yx_lpc_segment_len[write_pos] = len;
+	yx_lpc_atomic_store_int(&yx_lpc_write_pos, (write_pos + 1) & YX_LPC_SEGMENT_MASK);
+	__atomic_fetch_add(&yx_lpc_count, 1, __ATOMIC_RELEASE);
+	return 1;
+}
+
+static unsigned char yx_lpc_pe_byte_load(unsigned char a)
+{
+	a = (unsigned char)((a >> 4) | (a << 4));
+	a = (unsigned char)(((a & 0xCC) >> 2) | ((a & 0x33) << 2));
+	a = (unsigned char)(((a & 0xAA) >> 1) | ((a & 0x55) << 1));
+	return a;
+}
+
+static int yx_lpc_pe_take_bits(const unsigned char* data, int len,
+		int* byte_pos, int* bits_left, unsigned short* cache, int bits, int* value)
+{
+	while (*bits_left < bits) {
+		if (*byte_pos >= len) return 0;
+		*cache = (unsigned short)((*cache << 8) | yx_lpc_pe_byte_load(data[*byte_pos]));
+		(*byte_pos)++;
+		*bits_left += 8;
+	}
+	*value = (*cache >> (*bits_left - bits)) & ((1 << bits) - 1);
+	*bits_left -= bits;
+	return 1;
+}
+
+static int yx_lpc_pe_stream_complete(const unsigned char* data, int len)
+{
+	int byte_pos = 0;
+	int bits_left = 0;
+	unsigned short cache = 0;
+	int value;
+	while (1) {
+		int energy;
+		int repeat;
+		int pitch;
+		if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 4, &energy)) return 0;
+		if (energy == 15) return 1;
+		if (energy == 0) continue;
+		if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 1, &repeat)) return 0;
+		if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 6, &pitch)) return 0;
+		if (!repeat) {
+			if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 5, &value)) return 0;
+			if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 5, &value)) return 0;
+			if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 4, &value)) return 0;
+			if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 4, &value)) return 0;
+			if (pitch) {
+				if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 4, &value)) return 0;
+				if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 4, &value)) return 0;
+				if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 4, &value)) return 0;
+				if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 3, &value)) return 0;
+				if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 3, &value)) return 0;
+				if (!yx_lpc_pe_take_bits(data, len, &byte_pos, &bits_left, &cache, 3, &value)) return 0;
+			}
+		}
+	}
+}
+
+static void yx_lpc_write_resampled(const short* pcm, int pcm_size)
+{
+	int out_total = (pcm_size * 24) / 5;
+	int out_index = 0;
+	while (out_index < out_total && yx_lpc_fifo_is_running()) {
+		int chunk = 0;
+		while (chunk < YX_LPC_OUT_CHUNK && out_index < out_total) {
+			int pos24 = out_index * 5;
+			int src = pos24 / 24;
+			int frac = pos24 % 24;
+			int s0 = pcm[src];
+			int s1 = pcm[(src + 1 < pcm_size) ? src + 1 : src];
+			yx_lpc_out_buf[chunk++] = (short)((s0 * (24 - frac) + s1 * frac) / 24);
+			out_index++;
+		}
+		short* out = yx_lpc_out_buf;
+		while (chunk > 0 && yx_lpc_fifo_is_running()) {
+			int consumed = sys_aux_audio_write(out, chunk);
+			out += consumed;
+			chunk -= consumed;
+			if (consumed == 0) sys_sleep(10);
+		}
+	}
+}
+
+static int yx_lpc_thread_proc(void* param)
+{
+	param = param;
+	sys_aux_audio_open();
+
+	while (yx_lpc_fifo_is_running()) {
+		if (yx_lpc_atomic_load_int(&yx_lpc_count) <= 0) {
+			sys_sleep(2);
+			continue;
+		}
+		int read_pos = yx_lpc_atomic_load_int(&yx_lpc_read_pos);
+		int len = yx_lpc_segment_len[read_pos];
+		yx_lpc_atomic_store_int(&yx_lpc_read_pos, (read_pos + 1) & YX_LPC_SEGMENT_MASK);
+		__atomic_fetch_sub(&yx_lpc_count, 1, __ATOMIC_RELEASE);
+		int pcm_size = 0;
+		if (len > 0) {
+			lpc_pe_synth_do(yx_lpc_pcm_buf, &pcm_size,
+					yx_lpc_segments[read_pos], len, 0);
+			if (pcm_size > 0 && pcm_size <= YX_LPC_PCM_MAX) {
+				yx_lpc_write_resampled(yx_lpc_pcm_buf, pcm_size);
+			}
+		}
+	}
+
+	sys_aux_audio_drain();
+	sys_aux_audio_close();
+	return 0;
+}
+
+static void yx_lpc_start(void)
+{
+	if (yx_lpc_fifo_is_running()) return;
+	yx_lpc_fifo_clear();
+	yx_lpc_read_enabled = 0;
+	yx_lpc_nibble_count = 0;
+	yx_lpc_data = 0;
+	yx_lpc_atomic_store_int(&yx_lpc_running, 1);
+	yx_lpc_thread_handle = sys_thread_start(yx_lpc_thread_proc);
+	if (!yx_lpc_thread_handle) {
+		yx_lpc_atomic_store_int(&yx_lpc_running, 0);
+	}
+}
+
+static void yx_lpc_stop(void)
+{
+	yx_lpc_atomic_store_int(&yx_lpc_running, 0);
+	if (yx_lpc_thread_handle) {
+		sys_thread_end(yx_lpc_thread_handle);
+		yx_lpc_thread_handle = 0;
+	}
+	yx_lpc_fifo_clear();
+	yx_lpc_read_enabled = 0;
+	yx_lpc_nibble_count = 0;
+	yx_lpc_data = 0;
+}
+
+static void yx_lpc_reset_stream(void)
+{
+	yx_lpc_read_enabled = 0;
+	yx_lpc_nibble_count = 0;
+	yx_lpc_data = 0;
+	yx_lpc_stream_len = 0;
+}
+
+static void yx_lpc_start_stream(void)
+{
+	yx_lpc_start();
+	yx_lpc_read_enabled = 1;
+	yx_lpc_nibble_count = 0;
+	yx_lpc_data = 0;
+	yx_lpc_stream_len = 0;
+}
+
+static void yx_lpc_write_port(unsigned char data)
+{
+	if (data == 0x00) {
+		yx_lpc_reset_stream();
+		return;
+	}
+	if (data == 0xFF) {
+		yx_lpc_start_stream();
+		return;
+	}
+	if ((data & 0xF0) == 0xC0 && yx_lpc_read_enabled) {
+		yx_lpc_nibble_count++;
+		if (yx_lpc_nibble_count == 1) {
+			yx_lpc_data = data & 0x0F;
+		} else {
+			yx_lpc_data |= (unsigned char)(data << 4);
+			if (yx_lpc_stream_len < YX_LPC_STREAM_MAX) {
+				yx_lpc_stream[yx_lpc_stream_len++] = (unsigned char)(yx_lpc_data ^ 0x41);
+				if (yx_lpc_pe_stream_complete(yx_lpc_stream, yx_lpc_stream_len)) {
+					yx_lpc_queue_segment(yx_lpc_stream, yx_lpc_stream_len);
+					yx_lpc_read_enabled = 0;
+					yx_lpc_stream_len = 0;
+				}
+			} else {
+				yx_lpc_reset_stream();
+			}
+			yx_lpc_nibble_count = 0;
+		}
+	}
+}
+
 typedef struct {
 	unsigned char* buf;
 	int file_size;
@@ -70,12 +339,76 @@ typedef struct {
 } YXCD;
 
 typedef struct {
-	unsigned char bits[64];
-	int bit_count;
-	int bit_pos;
-	int mouse_clock;
-	int selected;
+	int use_mouse;
+	int capture_enabled;
+	unsigned char last_buttons;
+	unsigned char read_times;
+	unsigned char cur_bit;
+	unsigned int mouse_data;
+	unsigned short init;
+	int read_trace_budget;
 } YXMouse;
+
+#define YX_FDC_CMD_NONE -1
+#define YX_FDC_MODE_NONE 0
+#define YX_FDC_MODE_READ 1
+#define YX_FDC_MODE_WRITE 2
+#define YX_FDC_MODE_FORMAT 3
+#define YX_FDC_PHASE_COMMAND 0
+#define YX_FDC_PHASE_RESULT 1
+#define YX_FDC_PHASE_READ 2
+#define YX_FDC_PHASE_WRITE 3
+#define YX_FDC_PHASE_FORMAT 4
+#define YX_FDC_DISK_1440K (1440 * 1024)
+#define YX_FDC_DOR_SELECT_DRIVE 0x03
+#define YX_FDC_DOR_NOT_RESET 0x04
+#define YX_FDC_DOR_MOTOR_A 0x10
+#define YX_FDC_MS_BUSY 0x10
+#define YX_FDC_MS_NO_DMA 0x20
+#define YX_FDC_SRA_IRQ 0x80
+typedef struct {
+	unsigned char main_status;
+	unsigned char dor;
+	unsigned char sra;
+	unsigned char st0;
+	unsigned char st1;
+	unsigned char st2;
+	unsigned char config;
+	unsigned char latch;
+	unsigned char commands[0x10];
+	unsigned char results[0x10];
+	unsigned char format_bytes[4];
+	int active_cmd;
+	int write_length;
+	int read_length;
+	int write_index;
+	int result_index;
+	int result_count;
+	int phase;
+	int data_mode;
+	int data_remaining;
+	int format_index;
+	int status_poll_count;
+	int fdc_status;
+	int head;
+	int cylinder;
+	int record;
+	int number;
+	int sector_size;
+	int drive_cylinder;
+	int drive_sides;
+	int drive_sectors;
+	int drive_cylinders;
+	int drive_rate;
+	int data_rate;
+	int drive_running;
+	int drive_inserted;
+	int drive_changed;
+	int write_protected;
+	int use_dma;
+	int result_data_count;
+	unsigned char* data_ptr;
+} YXFDC;
 
 typedef struct {
 	unsigned char prg_ram[YX_PRG_RAM_SIZE];
@@ -114,6 +447,7 @@ typedef struct {
 	int bios_size;
 	YXCD cd;
 	YXMouse mouse;
+	YXFDC fdc;
 } Mapper169;
 
 static const unsigned char YX_CD_CMDS[][3] = {
@@ -168,6 +502,55 @@ static int yx_has_suffix(const char* path, const char* suffix)
 		path++;
 		suffix++;
 	}
+	return 1;
+}
+
+static int yx_load_floppy_image(FDC* fdc, const char* path)
+{
+	FILE* fp;
+	long file_size;
+	int read_size;
+	int alloc_size;
+
+	if (!fdc || !path || !path[0]) return 0;
+	fp = fopen(path, "rb");
+	if (!fp) return 0;
+	fseek(fp, 0, SEEK_END);
+	file_size = ftell(fp);
+	fseek(fp, 0, SEEK_SET);
+	if (file_size <= 0) {
+		fclose(fp);
+		return 0;
+	}
+
+	read_size = (int)(file_size & ~511L);
+	if (read_size <= 0) read_size = (int)file_size;
+	if (read_size > 0x200000) read_size = 0x200000;
+	alloc_size = read_size;
+	if (alloc_size < YX_FDC_DISK_1440K) alloc_size = YX_FDC_DISK_1440K;
+
+	if (fdc->pDiskImage) free(fdc->pDiskImage);
+	fdc->pDiskImage = (unsigned char*)malloc((size_t)alloc_size);
+	if (!fdc->pDiskImage) {
+		fclose(fp);
+		fdc->nDiskSize = 0;
+		return 0;
+	}
+	memset(fdc->pDiskImage, 0, (size_t)alloc_size);
+	if (fread(fdc->pDiskImage, (size_t)read_size, 1, fp) != 1) {
+		free(fdc->pDiskImage);
+		fdc->pDiskImage = 0;
+		fdc->nDiskSize = 0;
+		fclose(fp);
+		return 0;
+	}
+	fclose(fp);
+	fdc->nDiskSize = alloc_size;
+	fdc->bDirty = 0;
+	strncpy(fdc->szDiskName, path, sizeof(fdc->szDiskName) - 1);
+	fdc->szDiskName[sizeof(fdc->szDiskName) - 1] = 0;
+	YX_FDC_TRACE("YX FDC disk load f=%u pc=%04X size=%d read=%d path=%s",
+			nes_frame_cnt, YX_CPU_PC(), fdc->nDiskSize, read_size, path);
 	return 1;
 }
 
@@ -670,44 +1053,619 @@ static int yx_cd_write(YXCD* cd, unsigned short addr, unsigned char data)
 	}
 }
 
+static void yx_fdc_reset(YXFDC* fdc)
+{
+	memset(fdc, 0, sizeof(*fdc));
+	fdc->main_status = FDC_MS_RQM;
+	fdc->active_cmd = YX_FDC_CMD_NONE;
+	fdc->phase = YX_FDC_PHASE_COMMAND;
+	fdc->data_rate = 500;
+	fdc->drive_inserted = theFDC.pDiskImage != 0;
+	fdc->drive_cylinders = 80;
+	fdc->drive_sides = 2;
+	fdc->drive_sectors = 18;
+	fdc->drive_rate = 500;
+}
+
+static int yx_fdc_cmd_length(unsigned char cmd)
+{
+	switch (cmd & FDC_CC_MASK) {
+		case FDC_CC_READ_TRACK:
+		case FDC_CC_WRITE_DELETED_DATA:
+		case FDC_CC_READ_DELETED_DATA:
+		case FDC_CC_SCAN_EQUAL:
+		case FDC_CC_SCAN_LOW_OR_EQUAL:
+		case FDC_CC_SCAN_HIGH_OR_EQUAL:
+			return 9;
+		case FDC_CC_SPECIFY:
+			return 3;
+		case FDC_CC_SENSE_DRIVE_STATUS:
+			return 2;
+		case FDC_CC_WRITE_DATA:
+		case FDC_CC_READ_DATA:
+			return 9;
+		case FDC_CC_RECALIBRATE:
+			return 2;
+		case FDC_CC_SENSE_INTERRUPT_STATUS:
+			return 1;
+		case FDC_CC_READ_ID:
+			return 2;
+		case FDC_CC_FORMAT_TRACK:
+			return 6;
+		case FDC_CC_SEEK:
+			return 3;
+		case 0x13:
+			return 4;
+		default:
+			return 1;
+	}
+}
+
+static int yx_fdc_cmd_known(unsigned char cmd)
+{
+	switch (cmd & FDC_CC_MASK) {
+		case FDC_CC_SPECIFY:
+		case FDC_CC_SENSE_DRIVE_STATUS:
+		case FDC_CC_WRITE_DATA:
+		case FDC_CC_READ_DATA:
+		case FDC_CC_RECALIBRATE:
+		case FDC_CC_SENSE_INTERRUPT_STATUS:
+		case FDC_CC_READ_ID:
+		case FDC_CC_FORMAT_TRACK:
+		case FDC_CC_SEEK:
+		case 0x13:
+			return 1;
+		default:
+			return 0;
+	}
+}
+
+static void yx_fdc_set_geometry(YXFDC* fdc)
+{
+	int size = theFDC.nDiskSize;
+	fdc->drive_inserted = theFDC.pDiskImage != 0 && size > 0;
+	fdc->drive_cylinders = 80;
+	fdc->drive_sides = 2;
+	fdc->drive_sectors = 18;
+	fdc->drive_rate = 500;
+	switch (size) {
+		case 160 * 1024:
+			fdc->drive_cylinders = 40;
+			fdc->drive_sides = 1;
+			fdc->drive_sectors = 8;
+			fdc->drive_rate = 250;
+			break;
+		case 180 * 1024:
+			fdc->drive_cylinders = 40;
+			fdc->drive_sides = 1;
+			fdc->drive_sectors = 9;
+			fdc->drive_rate = 250;
+			break;
+		case 320 * 1024:
+			fdc->drive_cylinders = 40;
+			fdc->drive_sides = 2;
+			fdc->drive_sectors = 8;
+			fdc->drive_rate = 250;
+			break;
+		case 360 * 1024:
+			fdc->drive_cylinders = 40;
+			fdc->drive_sides = 2;
+			fdc->drive_sectors = 9;
+			fdc->drive_rate = 250;
+			break;
+		case 720 * 1024:
+			fdc->drive_cylinders = 80;
+			fdc->drive_sides = 2;
+			fdc->drive_sectors = 9;
+			fdc->drive_rate = 250;
+			break;
+		case 1200 * 1024:
+			fdc->drive_cylinders = 80;
+			fdc->drive_sides = 2;
+			fdc->drive_sectors = 15;
+			fdc->drive_rate = 500;
+			break;
+		case 2880 * 1024:
+			fdc->drive_cylinders = 80;
+			fdc->drive_sides = 2;
+			fdc->drive_sectors = 36;
+			fdc->drive_rate = 1000;
+			break;
+		default:
+			break;
+	}
+}
+
+static int yx_fdc_lba(YXFDC* fdc, int c, int h, int r)
+{
+	(void)fdc;
+	return h * 18 + c * 36 + (r - 1);
+}
+
+static void yx_fdc_advance_chrn(YXFDC* fdc, int* c, int* h, int* r)
+{
+	int sectors = 18;
+	int sides = 2;
+	int cylinders = 80;
+	(void)fdc;
+	(*r)++;
+	if (*r > sectors) {
+		*r = 1;
+		(*h)++;
+		if (*h >= sides) {
+			*h = 0;
+			(*c)++;
+			if (*c >= cylinders) *c = 0;
+		}
+	}
+}
+
+static void yx_fdc_finish_command(YXFDC* fdc)
+{
+	fdc->phase = YX_FDC_PHASE_COMMAND;
+	fdc->active_cmd = YX_FDC_CMD_NONE;
+	fdc->write_length = 0;
+	fdc->read_length = 0;
+	fdc->write_index = 0;
+	fdc->result_index = 0;
+	fdc->result_count = 0;
+	fdc->result_data_count = 0;
+	fdc->data_ptr = 0;
+	fdc->data_remaining = 0;
+	fdc->data_mode = YX_FDC_MODE_NONE;
+	fdc->main_status = FDC_MS_RQM;
+}
+
+static void yx_fdc_clear_command(YXFDC* fdc)
+{
+	yx_fdc_finish_command(fdc);
+	memset(fdc->commands, 0, sizeof(fdc->commands));
+	memset(fdc->results, 0, sizeof(fdc->results));
+}
+
+static void yx_fdc_end_command(YXFDC* fdc, int raise_irq, int count,
+		unsigned char r0, unsigned char r1, unsigned char r2, unsigned char r3,
+		unsigned char r4, unsigned char r5, unsigned char r6)
+{
+	if (raise_irq) fdc->sra |= YX_FDC_SRA_IRQ;
+	if (count <= 0) {
+		yx_fdc_finish_command(fdc);
+		return;
+	}
+	fdc->results[0] = r0;
+	fdc->results[1] = r1;
+	fdc->results[2] = r2;
+	fdc->results[3] = r3;
+	fdc->results[4] = r4;
+	fdc->results[5] = r5;
+	fdc->results[6] = r6;
+	YX_FDC_TRACE("YX FDC result f=%u pc=%04X cmd=%02X count=%d st=%02X/%02X/%02X C=%02X H=%02X R=%02X N=%02X",
+			nes_frame_cnt, YX_CPU_PC(), fdc->active_cmd & 0xFF, count,
+			r0, r1, r2, r3, r4, r5, r6);
+	fdc->result_count = count;
+	fdc->result_index = 0;
+	fdc->result_data_count = count;
+	fdc->phase = YX_FDC_PHASE_RESULT;
+	fdc->main_status = FDC_MS_BUSYRW;
+}
+
+static int yx_fdc_drive_ready(YXFDC* fdc)
+{
+	yx_fdc_set_geometry(fdc);
+	return fdc->drive_inserted;
+}
+
+static void yx_fdc_finish_sector_result(YXFDC* fdc)
+{
+	int done_c = fdc->cylinder;
+	int done_h = fdc->head;
+	int done_r = fdc->record;
+	int c = done_c;
+	int h = done_h;
+	int r = done_r;
+	int n = fdc->number;
+	yx_fdc_advance_chrn(fdc, &c, &h, &r);
+	YX_FDC_TRACE("YX FDC sector done f=%u pc=%04X cmd=%02X C=%d H=%d R=%d N=%d nextC=%d nextH=%d nextR=%d",
+			nes_frame_cnt, YX_CPU_PC(), fdc->active_cmd & 0xFF,
+			done_c, done_h, done_r, n, c, h, r);
+	fdc->cylinder = c;
+	fdc->head = h;
+	fdc->record = r;
+	fdc->number = n;
+	fdc->drive_cylinder = c;
+	yx_fdc_end_command(fdc, 1, 7, 0, 0,
+			(unsigned char)c, (unsigned char)h, (unsigned char)r,
+			(unsigned char)n, (unsigned char)r);
+}
+
+static int yx_fdc_next_sector(YXFDC* fdc)
+{
+	int lba;
+	if (!fdc->data_ptr) {
+		fdc->cylinder = fdc->commands[2];
+		fdc->head = fdc->commands[3];
+		fdc->record = fdc->commands[4];
+		fdc->number = fdc->commands[5];
+		fdc->sector_size = 128 << fdc->number;
+		if (fdc->sector_size > 8192) fdc->sector_size = 8192;
+	}
+
+	if (!yx_fdc_drive_ready(fdc)
+			|| fdc->cylinder >= fdc->drive_cylinders
+			|| fdc->head >= fdc->drive_sides
+			|| fdc->record < 1
+			|| fdc->record > fdc->drive_sectors
+			|| fdc->sector_size != 512) {
+		fdc->st0 |= FDC_S0_IC0;
+		fdc->st1 |= FDC_S1_MA | FDC_S1_ND;
+		yx_fdc_end_command(fdc, 1, 7, fdc->st0, fdc->st1, fdc->st2,
+				(unsigned char)fdc->cylinder, (unsigned char)fdc->head,
+				(unsigned char)fdc->record, fdc->commands[5]);
+		return 0;
+	}
+
+	lba = yx_fdc_lba(fdc, fdc->cylinder, fdc->head, fdc->record);
+	if (lba < 0 || lba * fdc->sector_size + fdc->sector_size > theFDC.nDiskSize) {
+		fdc->st0 |= FDC_S0_IC0;
+		fdc->st1 |= FDC_S1_MA | FDC_S1_ND;
+		yx_fdc_end_command(fdc, 1, 7, fdc->st0, fdc->st1, fdc->st2,
+				(unsigned char)fdc->cylinder, (unsigned char)fdc->head,
+				(unsigned char)fdc->record, fdc->commands[5]);
+		return 0;
+	}
+	fdc->data_ptr = theFDC.pDiskImage + lba * fdc->sector_size;
+	fdc->data_remaining = fdc->sector_size;
+	YX_FDC_TRACE("YX FDC sector f=%u pc=%04X C=%d H=%d R=%d N=%d LBA=%d",
+			nes_frame_cnt, YX_CPU_PC(), fdc->cylinder, fdc->head, fdc->record, fdc->number, lba);
+	return 1;
+}
+
+static void yx_fdc_queue_result(YXFDC* fdc)
+{
+	if ((fdc->main_status & FDC_MS_RQM) || fdc->phase != YX_FDC_PHASE_RESULT) return;
+	if (fdc->result_index >= fdc->result_count) {
+		yx_fdc_finish_command(fdc);
+		return;
+	}
+	fdc->latch = fdc->results[fdc->result_index++];
+	fdc->main_status = FDC_MS_BUSYRW | FDC_MS_RQM | FDC_MS_DATA_IN;
+}
+
+static void yx_fdc_queue_read_byte(YXFDC* fdc)
+{
+	if ((fdc->main_status & FDC_MS_RQM) || fdc->phase != YX_FDC_PHASE_READ) return;
+	if (fdc->data_ptr && fdc->data_remaining <= 0) {
+		yx_fdc_finish_sector_result(fdc);
+		return;
+	}
+	if (fdc->data_remaining <= 0 && !yx_fdc_next_sector(fdc)) return;
+	fdc->latch = fdc->data_ptr ? *fdc->data_ptr++ : 0;
+	fdc->data_remaining--;
+	fdc->main_status = FDC_MS_BUSYRW | FDC_MS_EXECUTION | FDC_MS_RQM | FDC_MS_DATA_IN;
+	fdc->sra |= YX_FDC_SRA_IRQ;
+}
+
+static void yx_fdc_queue_write_request(YXFDC* fdc)
+{
+	int wrote = 0;
+	if ((fdc->main_status & FDC_MS_RQM) || fdc->phase != YX_FDC_PHASE_WRITE) return;
+	if (fdc->data_ptr && fdc->data_remaining > 0) {
+		*fdc->data_ptr++ = fdc->latch;
+		fdc->data_remaining--;
+		theFDC.bDirty = 1;
+		wrote = 1;
+	}
+	if (wrote && fdc->data_remaining <= 0) {
+		yx_fdc_finish_sector_result(fdc);
+		return;
+	}
+	if (fdc->data_remaining <= 0 && !yx_fdc_next_sector(fdc)) return;
+	fdc->main_status = FDC_MS_BUSYRW | FDC_MS_EXECUTION | FDC_MS_RQM;
+	fdc->sra |= YX_FDC_SRA_IRQ;
+}
+
+static void yx_fdc_queue_format_request(YXFDC* fdc)
+{
+	if ((fdc->main_status & FDC_MS_RQM) || fdc->phase != YX_FDC_PHASE_FORMAT) return;
+	if (fdc->data_remaining > 0 && fdc->format_index > 0) {
+		fdc->format_bytes[(fdc->format_index - 1) & 3] = fdc->latch;
+		if ((fdc->format_index & 3) == 0) {
+			int lba = yx_fdc_lba(fdc, fdc->format_bytes[0],
+					fdc->format_bytes[1], fdc->format_bytes[2]);
+			if (theFDC.pDiskImage && lba >= 0
+					&& lba * 512 + 512 <= theFDC.nDiskSize) {
+				memset(theFDC.pDiskImage + lba * 512, fdc->commands[5], 512);
+				theFDC.bDirty = 1;
+			}
+		}
+		fdc->data_remaining--;
+	}
+	if (fdc->data_remaining <= 0) {
+		yx_fdc_end_command(fdc, 1, 7, 0, FDC_S1_EN, 0,
+				fdc->commands[1], fdc->commands[2], 1, fdc->commands[4]);
+		return;
+	}
+	fdc->format_index++;
+	fdc->main_status = FDC_MS_BUSYRW | FDC_MS_EXECUTION | FDC_MS_RQM;
+	fdc->sra |= YX_FDC_SRA_IRQ;
+}
+
+static void yx_fdc_execute_command(YXFDC* fdc)
+{
+	unsigned char cmd = fdc->commands[0] & FDC_CC_MASK;
+	memset(fdc->results, 0, sizeof(fdc->results));
+	fdc->result_index = 0;
+	fdc->result_count = 0;
+	fdc->data_ptr = 0;
+	fdc->data_remaining = 0;
+	if (cmd != FDC_CC_SENSE_INTERRUPT_STATUS) {
+		fdc->st0 = fdc->commands[1] & 7;
+		fdc->st1 = 0;
+		fdc->st2 = 0;
+	}
+	YX_FDC_TRACE("YX FDC exec f=%u pc=%04X cmd=%02X bytes=%02X %02X %02X %02X %02X %02X %02X %02X %02X",
+			nes_frame_cnt, YX_CPU_PC(), cmd,
+			fdc->commands[0], fdc->commands[1], fdc->commands[2],
+			fdc->commands[3], fdc->commands[4], fdc->commands[5],
+			fdc->commands[6], fdc->commands[7], fdc->commands[8]);
+
+	switch (cmd) {
+		case FDC_CC_SPECIFY:
+			fdc->use_dma = !(fdc->commands[2] & 1);
+			yx_fdc_finish_command(fdc);
+			break;
+		case FDC_CC_SENSE_DRIVE_STATUS:
+			yx_fdc_end_command(fdc, 0, 1, 0, 0, 0, 0, 0, 0, 0);
+			break;
+		case FDC_CC_WRITE_DATA:
+			fdc->phase = YX_FDC_PHASE_WRITE;
+			fdc->data_mode = YX_FDC_MODE_WRITE;
+			fdc->main_status = FDC_MS_BUSYRW;
+			yx_fdc_queue_write_request(fdc);
+			break;
+		case FDC_CC_READ_DATA:
+			fdc->phase = YX_FDC_PHASE_READ;
+			fdc->data_mode = YX_FDC_MODE_READ;
+			fdc->main_status = FDC_MS_BUSYRW;
+			yx_fdc_queue_read_byte(fdc);
+			break;
+		case FDC_CC_RECALIBRATE:
+			fdc->cylinder = 0;
+			fdc->drive_cylinder = 0;
+			fdc->st0 = FDC_S0_SE;
+			yx_fdc_end_command(fdc, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+			break;
+		case FDC_CC_SENSE_INTERRUPT_STATUS:
+			fdc->sra &= (unsigned char)~YX_FDC_SRA_IRQ;
+			yx_fdc_end_command(fdc, 0, 2, FDC_S0_SE, 0, 0, 0, 0, 0, 0);
+			break;
+		case FDC_CC_READ_ID:
+			yx_fdc_end_command(fdc, 1, 7, 0, 0, 0, 0, 0, 0, 0);
+			break;
+		case FDC_CC_FORMAT_TRACK:
+			fdc->phase = YX_FDC_PHASE_FORMAT;
+			fdc->data_mode = YX_FDC_MODE_FORMAT;
+			fdc->data_remaining = fdc->commands[3] * 4;
+			fdc->format_index = 0;
+			fdc->main_status = FDC_MS_BUSYRW;
+			yx_fdc_queue_format_request(fdc);
+			break;
+		case FDC_CC_SEEK:
+			fdc->head = (fdc->commands[1] >> 2) & 1;
+			fdc->cylinder = fdc->commands[2];
+			fdc->drive_cylinder = fdc->commands[2];
+			fdc->st0 = FDC_S0_SE;
+			yx_fdc_end_command(fdc, 1, 0, 0, 0, 0, 0, 0, 0, 0);
+			break;
+		case 0x13:
+			fdc->config = fdc->commands[2];
+			yx_fdc_finish_command(fdc);
+			break;
+		default:
+			fdc->st0 |= FDC_S0_IC1;
+			yx_fdc_end_command(fdc, 0, 1, fdc->st0, 0, 0, 0, 0, 0, 0);
+			break;
+	}
+}
+
+static void yx_fdc_run(YXFDC* fdc)
+{
+	switch (fdc->phase) {
+		case YX_FDC_PHASE_COMMAND:
+			if (fdc->main_status & FDC_MS_RQM) return;
+			if (fdc->write_index == 0) {
+				fdc->write_length = yx_fdc_cmd_length(fdc->latch);
+				fdc->active_cmd = fdc->latch & FDC_CC_MASK;
+				memset(fdc->commands, 0, sizeof(fdc->commands));
+			}
+			fdc->commands[fdc->write_index++] = fdc->latch;
+			if (fdc->write_index >= fdc->write_length) {
+				yx_fdc_execute_command(fdc);
+			} else {
+				fdc->main_status |= FDC_MS_RQM;
+			}
+			break;
+		case YX_FDC_PHASE_RESULT:
+			yx_fdc_queue_result(fdc);
+			break;
+		case YX_FDC_PHASE_READ:
+			yx_fdc_queue_read_byte(fdc);
+			break;
+		case YX_FDC_PHASE_WRITE:
+			yx_fdc_queue_write_request(fdc);
+			break;
+		case YX_FDC_PHASE_FORMAT:
+			yx_fdc_queue_format_request(fdc);
+			break;
+		default:
+			break;
+	}
+}
+
+static unsigned char yx_fdc_read_status(YXFDC* fdc)
+{
+	yx_fdc_run(fdc);
+	if (++fdc->status_poll_count > 20) {
+		fdc->main_status = FDC_MS_RQM;
+	}
+	if (fdc->status_poll_count > 40) {
+		YX_BOOT_TRACE("YX boot FDC poll timeout f=%u pc=%04X phase=%d cmd=%02X",
+				nes_frame_cnt, YX_CPU_PC(), fdc->phase, fdc->active_cmd & 0xFF);
+		yx_fdc_clear_command(fdc);
+		fdc->status_poll_count = 0;
+	}
+	YX_BOOT_TRACE("YX boot FDC R4304 f=%u pc=%04X st=%02X phase=%d cmd=%02X poll=%d",
+			nes_frame_cnt, YX_CPU_PC(), fdc->main_status, fdc->phase,
+			fdc->active_cmd & 0xFF, fdc->status_poll_count);
+	return fdc->main_status;
+}
+
+static unsigned char yx_fdc_read_data(YXFDC* fdc)
+{
+	unsigned char data = 0x00;
+	int trace_byte;
+	fdc->status_poll_count = 0;
+	yx_fdc_run(fdc);
+	if ((fdc->main_status & FDC_MS_RQM)
+			&& (fdc->main_status & FDC_MS_DATA_IN)
+			&& (fdc->phase == YX_FDC_PHASE_READ || fdc->phase == YX_FDC_PHASE_RESULT)) {
+		data = fdc->latch;
+		fdc->main_status &= (unsigned char)~FDC_MS_RQM;
+		fdc->sra &= (unsigned char)~YX_FDC_SRA_IRQ;
+		yx_fdc_run(fdc);
+	}
+	trace_byte = fdc->phase != YX_FDC_PHASE_READ
+			|| fdc->data_remaining >= fdc->sector_size - 8
+			|| fdc->data_remaining < 8;
+	if (trace_byte) {
+		YX_BOOT_TRACE("YX boot FDC R4305 f=%u pc=%04X data=%02X phase=%d cmd=%02X left=%d ri=%d/%d",
+				nes_frame_cnt, YX_CPU_PC(), data, fdc->phase, fdc->active_cmd & 0xFF,
+				fdc->data_remaining, fdc->result_index, fdc->result_count);
+	}
+	return data;
+}
+
+static void yx_fdc_write_control(YXFDC* fdc, unsigned char data)
+{
+	YX_FDC_TRACE("YX FDC ctrl f=%u pc=%04X data=%02X", nes_frame_cnt, YX_CPU_PC(), data);
+	fdc->status_poll_count = 0;
+	if (data & 0x80) {
+		yx_fdc_clear_command(fdc);
+		fdc->main_status = FDC_MS_RQM;
+		fdc->sra = 0;
+	}
+	fdc->dor = data;
+	fdc->drive_running = (data & YX_FDC_DOR_MOTOR_A) ? 1 : 0;
+	yx_fdc_set_geometry(fdc);
+}
+
+static void yx_fdc_write_rate(YXFDC* fdc, unsigned char data)
+{
+	static const int rates[4] = {500, 300, 250, 1000};
+	fdc->data_rate = rates[data & 3];
+	YX_BOOT_TRACE("YX boot FDC W4200 f=%u pc=%04X data=%02X rate=%d",
+			nes_frame_cnt, YX_CPU_PC(), data, fdc->data_rate);
+}
+
+static void yx_fdc_write_data(YXFDC* fdc, unsigned char data)
+{
+	fdc->status_poll_count = 0;
+	YX_BOOT_TRACE("YX boot FDC W4205 f=%u pc=%04X data=%02X phase=%d cmd=%02X wi=%d/%d",
+			nes_frame_cnt, YX_CPU_PC(), data, fdc->phase, fdc->active_cmd & 0xFF,
+			fdc->write_index, fdc->write_length);
+	if (fdc->phase == YX_FDC_PHASE_READ || fdc->phase == YX_FDC_PHASE_RESULT) {
+		return;
+	}
+	fdc->latch = data;
+	fdc->sra &= (unsigned char)~YX_FDC_SRA_IRQ;
+	if (fdc->phase == YX_FDC_PHASE_WRITE) {
+		fdc->main_status &= (unsigned char)~FDC_MS_RQM;
+		yx_fdc_queue_write_request(fdc);
+		return;
+	}
+	if (fdc->phase == YX_FDC_PHASE_FORMAT) {
+		fdc->main_status &= (unsigned char)~FDC_MS_RQM;
+		yx_fdc_queue_format_request(fdc);
+		return;
+	}
+	if (fdc->active_cmd != YX_FDC_CMD_NONE
+			&& fdc->phase == YX_FDC_PHASE_COMMAND
+			&& fdc->write_index < fdc->write_length) {
+		fdc->commands[fdc->write_index++] = data;
+	} else {
+		memset(fdc->commands, 0, sizeof(fdc->commands));
+		fdc->active_cmd = data & FDC_CC_MASK;
+		fdc->write_length = yx_fdc_cmd_length(data);
+		fdc->write_index = 0;
+		fdc->result_index = 0;
+		fdc->result_count = 0;
+		fdc->data_remaining = 0;
+		fdc->data_ptr = 0;
+		fdc->phase = YX_FDC_PHASE_COMMAND;
+		fdc->commands[fdc->write_index++] = data;
+		if (!yx_fdc_cmd_known(data)) {
+			fdc->fdc_status = FDC_S0_IC1;
+			yx_fdc_finish_command(fdc);
+			return;
+		}
+	}
+	if (fdc->write_index >= fdc->write_length) {
+		yx_fdc_execute_command(fdc);
+	} else {
+		fdc->main_status = FDC_MS_RQM;
+	}
+}
+
 static void yx_mouse_reset(YXMouse* mouse)
 {
 	memset(mouse, 0, sizeof(*mouse));
+	mouse->read_times = 0xFF;
 }
 
-static void yx_mouse_add_byte(YXMouse* mouse, unsigned char data)
+static int yx_mouse_take_axis(signed short* axis)
 {
-	if (mouse->bit_count + 9 >= (int)sizeof(mouse->bits)) return;
-	mouse->bits[mouse->bit_count++] = 0;
-	for (int i = 0; i < 7; ++i) {
-		mouse->bits[mouse->bit_count++] = (data & 0x40) ? 1 : 0;
-		data <<= 1;
-	}
-	mouse->bits[mouse->bit_count++] = 1;
+	int raw = *axis;
+	*axis = 0;
+	if (raw > 255) raw = 255;
+	if (raw < -255) raw = -255;
+	return raw;
 }
 
-static int yx_clamp_delta(int value)
+static void yx_mouse_begin_frame(YXMouse* mouse)
 {
-	if (value < -127) return -127;
-	if (value > 127) return 127;
-	return value;
+	mouse->read_times = 0;
+}
+
+static int yx_mouse_has_input(YXMouse* mouse)
+{
+	return mouse_key || mouse_delta_x || mouse_delta_y
+			|| (mouse && mouse->last_buttons != mouse_key);
 }
 
 static void yx_mouse_load_packet(YXMouse* mouse)
 {
-	int dx = yx_clamp_delta(mouse_delta_x);
-	int dy = yx_clamp_delta(mouse_delta_y);
+	int raw_x = yx_mouse_take_axis(&mouse_delta_x);
+	int raw_y = yx_mouse_take_axis(&mouse_delta_y);
+	int dx = -raw_x - 1;
+	int dy = -raw_y - 1;
 	unsigned char ux = (unsigned char)dx;
 	unsigned char uy = (unsigned char)dy;
 	unsigned char buttons = mouse_key;
-	mouse_delta_x = 0;
-	mouse_delta_y = 0;
-	yx_mouse_add_byte(mouse, (unsigned char)((buttons & 1 ? 0x60 : 0x40)
-			| (buttons & 2 ? 0x50 : 0x40)
-			| ((ux >> 4) & 0x0C)
-			| ((uy >> 6) & 0x03)));
-	yx_mouse_add_byte(mouse, (unsigned char)(uy & 0x3F));
-	yx_mouse_add_byte(mouse, (unsigned char)(ux & 0x3F));
+	mouse->last_buttons = buttons;
+
+	mouse->mouse_data = (unsigned int)(
+			((buttons & 1 ? 0 : 1) << 29)
+			| ((buttons & 2 ? 0 : 1) << 28)
+			| (((unsigned int)uy & 0xC0) << 18)
+			| (((unsigned int)ux & 0xC0) << 20)
+			| (((unsigned int)uy & 0x7F) << 16)
+			| (((unsigned int)ux & 0x7F) << 8));
+	mouse->mouse_data <<= 1;
+	mouse->cur_bit = 0;
+	mouse->read_trace_budget = 12;
+	YX_MOUSE_TRACE("YX mouse packet f=%u pc=%04X buttons=%02X raw=%d,%d dx=%d dy=%d data=%08X",
+			nes_frame_cnt, YX_CPU_PC(),
+			buttons, raw_x, raw_y, dx, dy, mouse->mouse_data);
 #ifdef BBK_ANDROID
 	bbk_android_note_mouse_requested();
 #endif
@@ -715,35 +1673,84 @@ static void yx_mouse_load_packet(YXMouse* mouse)
 
 static int yx_mouse_write(YXMouse* mouse, unsigned char data)
 {
-	int yx_mouse_select = (data == 0xFE || data == 0xFF);
-	if (yx_mouse_select) {
-		mouse->selected = 1;
-		data &= 1;
-	}
-	if (!(mouse->selected || mouse->mouse_clock || mouse->bit_pos < mouse->bit_count)) {
+	mouse->use_mouse = 0;
+	if (data != 0xFE && data != 0xFF && data != 0x00 && data != 0x01) {
 		return 0;
 	}
-	if ((~data & 4) && !mouse->mouse_clock && (data & 1)) {
-		if (mouse->bit_pos >= mouse->bit_count) {
-			mouse->bit_pos = 0;
-			mouse->bit_count = 0;
-			yx_mouse_load_packet(mouse);
-		} else {
-			mouse->bit_pos++;
-		}
+	mouse->init = (unsigned short)((mouse->init << 8) | data);
+	if (mouse->init != 0xFEFF && mouse->init != 0x0001) {
+		return 0;
 	}
-	mouse->mouse_clock = (data & 1) ? 1 : 0;
-	return mouse->selected || mouse->bit_pos < mouse->bit_count;
+	int has_input = yx_mouse_has_input(mouse);
+	YX_MOUSE_TRACE("YX mouse request f=%u pc=%04X data=%02X init=%04X input=%d capture=%d read_times=%u",
+			nes_frame_cnt, YX_CPU_PC(), data, mouse->init, has_input,
+			mouse->capture_enabled, mouse->read_times);
+#ifdef BBK_ANDROID
+	bbk_android_note_mouse_requested();
+#endif
+	if (!mouse->capture_enabled) {
+		if (!has_input) return 0;
+		mouse->capture_enabled = 1;
+		YX_MOUSE_TRACE("YX mouse capture f=%u pc=%04X buttons=%02X delta=%d,%d",
+				nes_frame_cnt, YX_CPU_PC(), mouse_key, mouse_delta_x, mouse_delta_y);
+	}
+	mouse->use_mouse = 1;
+	if (mouse->read_times == 0) {
+		mouse->read_times++;
+		yx_mouse_load_packet(mouse);
+	}
+	YX_MOUSE_TRACE("YX mouse write f=%u pc=%04X data=%02X init=%04X input=%d capture=%d read_times=%u",
+			nes_frame_cnt, YX_CPU_PC(), data, mouse->init, has_input,
+			mouse->capture_enabled, mouse->read_times);
+	return 1;
+}
+
+static void yx_mouse_trace_read(YXMouse* mouse, unsigned char data)
+{
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+	if (mouse->read_trace_budget > 0) {
+		mouse->read_trace_budget--;
+		YX_MOUSE_TRACE("YX mouse read f=%u pc=%04X rt=%u bit=%u data=%02X",
+				nes_frame_cnt, YX_CPU_PC(), mouse->read_times, mouse->cur_bit, data);
+	}
+#else
+	(void)mouse;
+	(void)data;
+#endif
 }
 
 static int yx_mouse_read(YXMouse* mouse, unsigned char* data)
 {
-	unsigned char outbit = 0x40;
-	if (!(mouse->selected || mouse->mouse_clock || mouse->bit_pos < mouse->bit_count)) return 0;
-	if (mouse->mouse_clock && mouse->bit_pos < mouse->bit_count) {
-		outbit |= (unsigned char)(mouse->bits[mouse->bit_pos] ^ 1);
+	if (!mouse->use_mouse) return 0;
+	if (mouse->read_times == 1) {
+		*data = 0xFF;
+		mouse->read_times++;
+		mouse->cur_bit = 0;
+		yx_mouse_trace_read(mouse, *data);
+		return 1;
 	}
-	*data = (unsigned char)((outbit << 3) & 0xFF);
+	if (mouse->cur_bit == 7) {
+		mouse->cur_bit++;
+		*data = 0;
+		yx_mouse_trace_read(mouse, *data);
+		return 1;
+	}
+	if (mouse->cur_bit == 8) {
+		mouse->cur_bit = 0;
+		*data = 0xFF;
+		mouse->mouse_data <<= 1;
+		yx_mouse_trace_read(mouse, *data);
+		return 1;
+	}
+	if (mouse->read_times++ <= 26) {
+		mouse->cur_bit++;
+		*data = (mouse->mouse_data & 0x80000000) ? 0xFF : 0;
+		mouse->mouse_data <<= 1;
+		yx_mouse_trace_read(mouse, *data);
+		return 1;
+	}
+	*data = 8;
+	yx_mouse_trace_read(mouse, *data);
 	return 1;
 }
 
@@ -820,7 +1827,7 @@ static void yx_set_bank_cpu(Mapper169* thiz)
 			yx_set_ram8(thiz, 3, (unsigned char)(0x3C & thiz->pram_mask));
 		}
 	} else {
-		yx_set_sysram8(thiz, 3, (unsigned char)(thiz->reg[2] & 3));
+		yx_set_ram8(thiz, 3, (unsigned char)(thiz->reg[2] & 3));
 	}
 }
 
@@ -869,9 +1876,13 @@ void MAP169_Reset(void)
 {
 	Mapper169* thiz = yx_ctx();
 	if (!thiz) return;
+	YX_TRACE_RESET();
 	thiz->bios = romfile + 16;
 	thiz->bios_size = RomHeader->num_16k_rom_banks * 0x4000;
 	yx_configure_memory_type(thiz);
+	YX_STATE_TRACE("YX boot mapper reset f=%u pc=%04X crc=%08X yx_type=%d pram=%02X cram=%02X media=%s",
+			nes_frame_cnt, YX_CPU_PC(), NESrom_crc32, thiz->yx_type,
+			thiz->pram_mask, thiz->cram_mask, g_ergo_sys_cfg.str);
 	memset(thiz->reg, 0, sizeof(thiz->reg));
 	thiz->reg[0] = 0xFF;
 	thiz->reg[7] = 0x01;
@@ -891,6 +1902,7 @@ void MAP169_Reset(void)
 	thiz->bin_mode = 0;
 	yx_cd_reset(&thiz->cd);
 	yx_mouse_reset(&thiz->mouse);
+	yx_fdc_reset(&thiz->fdc);
 	FdcHardReset(&theFDC);
 	if (yx_setup_bin_mode(thiz)) return;
 	yx_set_vram8(thiz, 0);
@@ -915,12 +1927,17 @@ uint8 MAP169_ReadLow(uint16 addr)
 	switch (addr) {
 		case 0x4304:
 			yx_note_disk_access(thiz);
-			return FdcRead(&theFDC, 4);
+			return yx_fdc_read_status(&thiz->fdc);
 		case 0x4305:
 			yx_note_disk_access(thiz);
-			return FdcRead(&theFDC, 5);
+			return yx_fdc_read_data(&thiz->fdc);
+		case 0x4701:
+			return (yx_lpc_atomic_load_int(&yx_lpc_count) < YX_LPC_SEGMENT_COUNT) ? 0x00 : 0x80;
 		case 0x5002:
-			return thiz->is_vcd ? 0x00 : 0xFF;
+			data = thiz->is_vcd ? 0x00 : 0xFF;
+			YX_STATE_TRACE("YX boot state R5002 f=%u pc=%04X data=%02X is_vcd=%d yx_type=%d",
+					nes_frame_cnt, YX_CPU_PC(), data, thiz->is_vcd, thiz->yx_type);
+			return data;
 		default:
 			break;
 	}
@@ -939,32 +1956,41 @@ void MAP169_WriteLow(uint16 addr, uint8 data)
 	switch (addr) {
 		case 0x4200:
 			yx_note_disk_access(thiz);
-			FdcWrite(&theFDC, 7, data);
+			yx_fdc_write_rate(&thiz->fdc, data);
 			return;
 		case 0x4201:
 			yx_note_disk_access(thiz);
-			FdcWrite(&theFDC, 2, data);
+			yx_fdc_write_control(&thiz->fdc, data);
 			return;
 		case 0x4205:
 			yx_note_disk_access(thiz);
-			FdcWrite(&theFDC, 5, data);
+			yx_fdc_write_data(&thiz->fdc, data);
+			return;
+		case 0x4700:
+			yx_lpc_write_port(data);
 			return;
 		case 0x4800:
 			thiz->reg[1] = data;
 			thiz->cmd4800_6 = data & 0x20;
 			thiz->cmd4800_7 = data & 0x40;
 			thiz->cmd4800_8 = data & 0x80;
+			YX_STATE_TRACE("YX boot state W4800 f=%u pc=%04X data=%02X",
+					nes_frame_cnt, YX_CPU_PC(), data);
 			yx_set_bank_cpu(thiz);
 			return;
 		case 0x5500:
 			thiz->reg[2] = data;
 			thiz->cmd5500_3 = data & 0x04;
 			thiz->cmd5500_8 = data & 0x80;
+			YX_STATE_TRACE("YX boot state W5500 f=%u pc=%04X data=%02X",
+					nes_frame_cnt, YX_CPU_PC(), data);
 			yx_set_bank_cpu(thiz);
 			return;
 		case 0x5501:
 			thiz->reg[3] = data;
 			thiz->cmd5501_8 = data & 0x80;
+			YX_STATE_TRACE("YX boot state W5501 f=%u pc=%04X data=%02X",
+					nes_frame_cnt, YX_CPU_PC(), data);
 			yx_set_vram8(thiz, (unsigned char)(data & 0x7F));
 			if (thiz->cmd5501_8) {
 				thiz->mmc3_mode = 1;
@@ -1082,9 +2108,21 @@ uint8 MAP169_PPUExtLatchSP(void)
 	return yx_split_2scr(thiz) ? 2 : 0;
 }
 
+void MAP169_VSync(void)
+{
+	Mapper169* thiz = yx_ctx();
+	if (!thiz) return;
+	yx_mouse_begin_frame(&thiz->mouse);
+}
+
 void MAP169_PPUHook(uint16 addr)
 {
 	MAP169_PPULatch(addr);
+}
+
+void MAP169_Clock(int cycles)
+{
+	cycles = cycles;
 }
 
 int MAP169_Read401x(uint16 addr, uint8* data)
@@ -1100,9 +2138,9 @@ int MAP169_Write401x(uint16 addr, uint8 data)
 {
 	Mapper169* thiz = yx_ctx();
 	int handled = 0;
-	if (!thiz || addr != 0x4016) return 0;
+	if (!thiz || (addr != 0x4016 && addr != 0x4017)) return 0;
 	if (thiz->is_vcd) handled = yx_cd_write(&thiz->cd, addr, data);
-	if (yx_mouse_write(&thiz->mouse, data)) handled = 1;
+	yx_mouse_write(&thiz->mouse, data);
 	return handled;
 }
 
@@ -1116,7 +2154,9 @@ int MAP169_Get(int index)
 		if (thiz->disk_access_pulse <= 0) thiz->disk_access = 0;
 		return active || thiz->disk_access;
 	}
-	if (index == MGI_KBD_LED) return thiz->kbd_led;
+	if (index == MGI_KBD_LED) {
+		return thiz->kbd_led;
+	}
 	return 0;
 }
 
@@ -1134,9 +2174,12 @@ void* MAP169_New(void)
 	int is_bin = yx_has_suffix(g_ergo_sys_cfg.str, ".bin");
 	if (!thiz) return 0;
 	memset(thiz, 0, sizeof(*thiz));
+	YX_TRACE_RESET();
+	YX_STATE_TRACE("YX boot mapper new f=%u pc=%04X media=%s floppy=%d bin=%d",
+			nes_frame_cnt, YX_CPU_PC(), g_ergo_sys_cfg.str, is_floppy, is_bin);
 	FdcInit(&theFDC);
 	if (is_floppy) {
-		FdcLoadDiskImage(&theFDC, g_ergo_sys_cfg.str);
+		yx_load_floppy_image(&theFDC, g_ergo_sys_cfg.str);
 	} else if (is_bin) {
 		if (!yx_cd_load(&thiz->cd, g_ergo_sys_cfg.str)) {
 			FdcDone(&theFDC);
@@ -1151,6 +2194,7 @@ void* MAP169_New(void)
 void MAP169_Delete(void)
 {
 	Mapper169* thiz = yx_ctx();
+	yx_lpc_stop();
 	if (thiz) yx_cd_unload(&thiz->cd);
 	FdcDone(&theFDC);
 }
@@ -1166,6 +2210,8 @@ void MAP169_Init(void)
 	NES_Mapper->PPUExtLatchX = MAP169_PPUExtLatchX;
 	NES_Mapper->PPUExtLatch = MAP169_PPUExtLatch;
 	NES_Mapper->PPUExtLatchSP = MAP169_PPUExtLatchSP;
+	NES_Mapper->VSync    = MAP169_VSync;
+	NES_Mapper->Clock    = 0;
 	NES_Mapper->Delete   = MAP169_Delete;
 	NES_Mapper->Get      = MAP169_Get;
 	NES_Mapper->Set      = MAP169_Set;

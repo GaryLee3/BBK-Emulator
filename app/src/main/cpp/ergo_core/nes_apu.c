@@ -20,6 +20,33 @@
 u8 K6502_Read( u16 wAddr );	  //6502.s
 extern u32 clocks;			  //6502.s
 
+#if defined(BBK_ANDROID)
+extern int bbk_android_machine_type;
+extern int MapperNo;
+
+static int yx_apu_is_mapper169(void)
+{
+	return bbk_android_machine_type == 2 && MapperNo == 169;
+}
+#else
+static int yx_apu_is_mapper169(void)
+{
+	return 0;
+}
+#endif
+
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+#include "sys_uart.h"
+static int yx_apu_noise_trace_budget = 240;
+
+void yx_apu_trace_reset_boot_budget(void)
+{
+	yx_apu_noise_trace_budget = 240;
+}
+#else
+void yx_apu_trace_reset_boot_budget(void) {}
+#endif
+
 int frame_irq_enabled;
 int frame_irq_timer;
 
@@ -63,6 +90,26 @@ static const int duty_lut[4] = { 2, 4, 8, 12 };
 
 /*** Simple queue routines简单队列例程*/
 #define  APU_QEMPTY()   (apu->q_head == apu->q_tail)
+
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+static void yx_apu_trace_noise_state(u32 address, u8 value)
+{
+	noise_t *noise;
+	if (!yx_apu_is_mapper169() || nes_frame_cnt >= 240
+			|| yx_apu_noise_trace_budget <= 0) return;
+	if (address != APU_WRD0 && address != APU_WRD2
+			&& address != APU_WRD3 && address != APU_SMASK) return;
+	noise = &(apu->noise);
+	yx_apu_noise_trace_budget--;
+	sysprintf("YX boot APU noise state f=%u addr=%04X data=%02X en=%u len=%d hold=%u fixed=%u vol=%u env=%u freq=%d out=%d enable=%02X q=%d/%d",
+			nes_frame_cnt, (unsigned int)address, value, noise->enabled,
+			noise->vbl_length, noise->holdnote, noise->fixed_envelope,
+			noise->volume, noise->env_vol, noise->freq, noise->output_vol,
+			apu->enable_reg, apu->q_head, apu->q_tail);
+}
+#else
+#define yx_apu_trace_noise_state(address, value) do {} while (0)
+#endif
 
 void apu_enqueue(apudata_t *d)
 {
@@ -343,7 +390,14 @@ int apu_noise(noise_t *chan)
    APU_VOLUME_DECAY(chan->output_vol);
 
    if (FALSE == chan->enabled || 0 == chan->vbl_length)
+   {
+	  if (yx_apu_is_mapper169())
+	  {
+		 chan->output_vol = 0;
+		 return 0;
+	  }
 	  return APU_NOISE_OUTPUT;
+   }
 
    /* vbl length counter */
    if (FALSE == chan->holdnote)
@@ -939,6 +993,12 @@ void apu_regwrite(u32 address, u8 value)
 		  {
 			  noise->enabled = FALSE;
 			  noise->vbl_length = 0;
+			  if (yx_apu_is_mapper169())
+			  {
+				  noise->output_vol = 0;
+				  noise->env_vol = 0;
+				  noise->phaseacc = 0;
+			  }
 		  }
 
 		  if (value & 0x10)
@@ -976,6 +1036,7 @@ void apu_regwrite(u32 address, u8 value)
 	  }
 	  break;
    }
+   yx_apu_trace_noise_state(address, value);
 }
 
 /* Read from $4000-$4017 */
@@ -1256,4 +1317,3 @@ void apu_soundoutput(void)
 
 	nes_apu_fill_buffer(APU_PCMBUF_SIZE, wave_buffers);
 }
-

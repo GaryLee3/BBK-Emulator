@@ -17,15 +17,18 @@ import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.text.method.LinkMovementMethod;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StyleSpan;
+import android.text.util.Linkify;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Display;
@@ -56,6 +59,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -76,6 +80,7 @@ public final class MainActivity extends Activity {
     private static final long SB2K_AUDIO_PREROLL_MS = 180;
     private static final long SB2K_AUDIO_PREROLL_POLL_MS = 5;
     private static final String TAG_AUDIO = "BBKAudio";
+    private static final String APP_PUBLIC_ROOT = "6502-Emulator";
     private static final String USER_DISK_ROOT = "user-disks";
     private static final String DEBUG_LOG_DIR = "debug-logs";
     private static final String DEBUG_LOG_FILE = "bbk-debug.log";
@@ -88,6 +93,7 @@ public final class MainActivity extends Activity {
             "BBK Emulator",
             "bbk-img-pack",
             "bbk_bios10.nes",
+            "BBK",
             R.drawable.app_icon,
             "步步高软驱一号复刻版",
             "步步高软驱一号学生电脑是90年代国内教育电子市场的代表性设备之一，"
@@ -98,20 +104,22 @@ public final class MainActivity extends Activity {
             "SB2K",
             "sb2k-img-pack",
             "SB2K_BIOS.NES",
+            "SB2K",
             R.drawable.sb2k_icon,
             "小霸王 SB2K 学习机",
             "SB2K 是小霸王学习机系列中具有独立硬件特征的一台机器，"
                     + "本入口复用同一套模拟器操作界面，并切换到底层 SB2K BIOS、软驱镜像与机器核心。");
     private static final DeviceProfile YUXING_VCD_PROFILE = new DeviceProfile(
             MACHINE_YUXING_VCD,
-            "裕兴电脑VCD",
+            "裕兴98型学习机",
             "yuxing-vcd-pack",
-            "YuxingVCD315.NES",
+            "YX98.NES",
+            "YX",
             R.drawable.yuxing_vcd_icon,
-            "裕兴电脑 VCD 315L/351D",
-            "裕兴电脑 VCD 代表了国内 VCD 学习机路线的一类硬件，"
-                    + "在 6502/VT 系平台上扩展了键盘、鼠标、软驱与光盘扇区读取能力。"
-                    + "本入口使用独立裕兴机器核心，支持 VCD .BIN 与软盘镜像，不影响 BBK 与 SB2K。");
+            "裕兴 98 型学习机",
+            "裕兴 98 型学习机是裕兴学习电脑路线中的软盘机型，"
+                    + "在 6502/VT 系平台上扩展了键盘、鼠标与软驱读取能力。"
+                    + "本入口使用独立裕兴机器核心，面向软盘镜像，不影响 BBK 与 SB2K。");
 
     private static final int JOY_A = 1;
     private static final int JOY_B = 1 << 1;
@@ -135,6 +143,30 @@ public final class MainActivity extends Activity {
     private static final int MOUSE_RIGHT = 1 << 1;
     private static final int MOUSE_MIDDLE = 1 << 2;
     private static final long MOUSE_TAP_CLICK_MS = 70;
+    private static final long MOUSE_AUTO_SWITCH_CLICK_SUPPRESS_MS = 1200;
+    private static final long YUXING_AUTO_MOUSE_BOOT_GRACE_MS = 4500;
+    private static final String ABOUT_TEXT =
+            "项目初衷\n"
+                    + "做这款6502学生电脑Android、IOS仿真器，初衷为了圆我自己的一个童年遗憾。\n\n"
+                    + "小时候的步步高学生电脑，承载了我们一代人最简单、最真诚的快乐。当初一点点摸索功能、敲写代码、慢慢学习的日子，是再也回不去的珍贵时光。我花了比较多的业余精力和项目费用支出，包括开发者账号，Agent辅助开发成本，既是致敬当年热爱探索的小小少年，也真心感谢初代开发者的用心创作。正是他们当初的匠心打造，才有了陪伴我们成长的经典设备，让我今天有机会把这份童年回忆，重新复刻回来。\n\n"
+                    + "项目开放说明（非开源）\n"
+                    + "这个项目完全免费分享、零盈利，没有任何付费项目、内购和捆绑软件，纯粹是出于情怀分享给大家，仅供个人怀旧、简单学习体验使用。手机平台特殊。它是我们每天都在用、存放所有隐私的重要设备，安全优先级远高于普通电脑软件。开源会导致二次打包，植入广告、木马和后门的门槛极低，会直接威胁每一位使用者的手机安全和个人隐私。为了防止恶意篡改、打包倒卖、等乱象，保护普通用户的使用安全，本项目不开放源代码。以上所有限制，不适用于原设备开发组、模拟器开发者成员。我一直非常敬畏和感谢初代开发团队，是他们造就了这款经典设备。此模拟器也建立在他们的基础之上，原版开发者可自由研究、修改，不受任何限制。\n\n"
+                    + "严禁牟利（重要）\n"
+                    + "任何人、任何团体，都不允许拿本项目做商业牟利。禁止二次售卖、付费打包、篡改后商用，也禁止私自破解、植入恶意代码再对外传播。如果有发现这种行为，欢迎各位私聊我举报，我会在后续版本立刻开启项目强加密授权机制，限制公开使用，并考虑永久停止所有更新、维护与适配。\n\n"
+                    + "写在最后\n"
+                    + "不为别的，只希望和我有同款童年的朋友，能在当今最常用的设备上，重新找回当年简单的快乐。也希望大家一起守住这份干净的热爱，不辜负初代开发者的匠心，也不辜负我们的年少时光。\n\n"
+                    + "如果你也喜欢本应用，欢迎点点关注！\n"
+                    + "B站： https://b23.tv/aCwsuCc";
+    private static final String PRIVACY_TEXT =
+            "权限说明\n"
+                    + "本应用用于本地运行6502学生电脑模拟器，不包含付费、内购和广告逻辑，也不会主动上传用户镜像、日志或个人文件。\n\n"
+                    + "镜像文件\n"
+                    + "应用启动时会尝试在手机存储中创建6502-Emulator目录，并为BBK、SB2K、YX分别建立导入文件夹。若系统限制公共目录写入，应用会自动使用自身可写目录作为兜底，不额外申请高危的“管理所有文件”权限。\n\n"
+                    + "文件选择器\n"
+                    + "点击导入手机镜像时，系统文件选择器只用于读取你主动选择的镜像文件，并复制到当前机型对应目录。应用不会扫描通讯录、照片、定位、短信等无关数据。\n\n"
+                    + "Debug日志\n"
+                    + "Debug版本提供日志入口，用于开发调试和导出本地日志；Release版本不显示Debug入口。日志只保存在本机，除非你主动点击导出。\n\n"
+                    + "当前版本不申请相机、麦克风、通讯录、定位、短信等隐私权限。";
 
     static {
         System.loadLibrary("bbk_native");
@@ -175,6 +207,7 @@ public final class MainActivity extends Activity {
     private String currentRomPath;
     private String currentDiskPath;
     private String currentImageName;
+    private File userImageRoot;
     private int joypadMask;
     private int panelJoypadMask;
     private int hardwareJoypadMask;
@@ -187,12 +220,14 @@ public final class MainActivity extends Activity {
     private boolean mouseTracking;
     private boolean mouseTapCandidate;
     private boolean syntheticMouseClickActive;
+    private long mouseClickSuppressUntilMs;
     private boolean activityResumed;
     private boolean emulatorUiActive;
     private boolean autoMouseSwitchDone;
     private boolean userSelectedInputMode;
     private volatile boolean running;
     private Thread emulationThread;
+    private long emulationLoadUptimeMs;
     private long nextSb2kIndicatorMs;
 
     private static final class DeviceProfile {
@@ -200,16 +235,18 @@ public final class MainActivity extends Activity {
         final String name;
         final String assetDir;
         final String biosAsset;
+        final String userFolder;
         final int iconResId;
         final String launcherTitle;
         final String launcherAbout;
 
         DeviceProfile(int machine, String name, String assetDir, String biosAsset,
-                      int iconResId, String launcherTitle, String launcherAbout) {
+                      String userFolder, int iconResId, String launcherTitle, String launcherAbout) {
             this.machine = machine;
             this.name = name;
             this.assetDir = assetDir;
             this.biosAsset = biosAsset;
+            this.userFolder = userFolder;
             this.iconResId = iconResId;
             this.launcherTitle = launcherTitle;
             this.launcherAbout = launcherAbout;
@@ -292,6 +329,7 @@ public final class MainActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         hideSystemBars();
         setupDebugLogging();
+        ensureUserImageDirectories();
         appendDebugLog("App onCreate");
 
         showHome();
@@ -353,22 +391,24 @@ public final class MainActivity extends Activity {
         LinearLayout yuxingItem = makeHomeIcon(YUXING_VCD_PROFILE.name, YUXING_VCD_PROFILE.iconResId);
         yuxingItem.setOnClickListener(v -> showDeviceEmulator(YUXING_VCD_PROFILE, true));
         secondRow.addView(yuxingItem, new LinearLayout.LayoutParams(dp(128), dp(184)));
+        View yuxingColumnSpacer = new View(this);
+        LinearLayout.LayoutParams yuxingSpacerParams = new LinearLayout.LayoutParams(dp(128), dp(184));
+        yuxingSpacerParams.leftMargin = dp(16);
+        secondRow.addView(yuxingColumnSpacer, yuxingSpacerParams);
 
         View homeSpacer = new View(this);
         root.addView(homeSpacer, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        if (isDebugBuild()) {
-            TextView debugLogEntry = makeDebugLogEntry();
-            LinearLayout.LayoutParams debugParams = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(40));
-            debugParams.bottomMargin = dp(12);
-            root.addView(debugLogEntry, debugParams);
-        }
-
         TextView versionLabel = makeVersionLabel();
-        root.addView(versionLabel, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams versionParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        versionParams.bottomMargin = dp(8);
+        root.addView(versionLabel, versionParams);
+
+        LinearLayout footer = makeHomeFooter();
+        root.addView(footer, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
 
         setContentView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -406,6 +446,42 @@ public final class MainActivity extends Activity {
         return item;
     }
 
+    private LinearLayout makeHomeFooter() {
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView privacy = makeFooterLink("隐私 / Privacy", Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        privacy.setOnClickListener(v -> showPrivacyDialog());
+        footer.addView(privacy, new LinearLayout.LayoutParams(0, dp(40), 1f));
+
+        if (isDebugBuild()) {
+            TextView debugLogEntry = makeDebugLogEntry();
+            footer.addView(debugLogEntry, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        } else {
+            footer.addView(new View(this), new LinearLayout.LayoutParams(0, dp(40), 1f));
+        }
+
+        TextView about = makeFooterLink("About", Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        about.setOnClickListener(v -> showAboutDialog());
+        footer.addView(about, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        return footer;
+    }
+
+    private TextView makeFooterLink(String text, int gravity) {
+        TextView link = new TextView(this);
+        link.setText(text);
+        link.setTextColor(0xFF8EC8FF);
+        link.setTextSize(13);
+        link.setTypeface(Typeface.DEFAULT_BOLD);
+        link.setGravity(gravity);
+        link.setIncludeFontPadding(false);
+        link.setPadding(dp(4), 0, dp(4), 0);
+        link.setClickable(true);
+        link.setFocusable(true);
+        return link;
+    }
+
     private TextView makeDebugLogEntry() {
         TextView entry = new TextView(this);
         entry.setText("Debug 日志");
@@ -422,6 +498,14 @@ public final class MainActivity extends Activity {
         return entry;
     }
 
+    private void showPrivacyDialog() {
+        showDialogMessage("隐私 / Privacy", PRIVACY_TEXT);
+    }
+
+    private void showAboutDialog() {
+        showDialogMessage("About", ABOUT_TEXT);
+    }
+
     private TextView makeVersionLabel() {
         TextView label = new TextView(this);
         label.setText("V" + getAppVersionName());
@@ -436,7 +520,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.0.1";
+            return "1.0.2";
         }
     }
 
@@ -472,7 +556,7 @@ public final class MainActivity extends Activity {
         emulatorView = new EmulatorView(this);
         emulatorView.setOnTouchListener((v, event) -> {
             if (inputMode != MODE_MOUSE) return false;
-            handleMouseTouch(event, 1f);
+            handleMouseTouch(event, mouseTouchSensitivity());
             return true;
         });
         gamepadView = new GamepadView(this);
@@ -577,6 +661,7 @@ public final class MainActivity extends Activity {
         mouseTracking = false;
         mouseTapCandidate = false;
         syntheticMouseClickActive = false;
+        mouseClickSuppressUntilMs = 0;
         if (gamepadView != null) gamepadView.releaseKeys();
         nativeSetJoypad(0, 0);
         nativeSetMouse(0, 0, 0);
@@ -906,10 +991,12 @@ public final class MainActivity extends Activity {
     }
 
     private void openExternalDiskPickerUnchecked() {
-        appendDebugLog("open external disk picker: " + currentDevice.name);
+        appendDebugLog("open external disk picker: " + currentDevice.name
+                + " dir=" + userImageDir().getAbsolutePath());
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
+        intent.putExtra("android.content.extra.SHOW_ADVANCED", true);
         startActivityForResult(intent, REQUEST_OPEN_DISK);
     }
 
@@ -921,6 +1008,7 @@ public final class MainActivity extends Activity {
         clearInputState();
         autoMouseSwitchDone = false;
         userSelectedInputMode = false;
+        emulationLoadUptimeMs = SystemClock.uptimeMillis();
         try {
             appendDebugLog("load start: machine=" + currentDevice.name
                     + " rom=" + currentRomPath
@@ -949,15 +1037,8 @@ public final class MainActivity extends Activity {
         try {
             appendDebugLog("select bundled disk: " + currentDevice.name + "/" + diskName);
             File selected = copyAssetToPrivateFile(diskName);
-            if (currentDevice.machine == MACHINE_YUXING_VCD
-                    && diskName.toLowerCase(Locale.US).endsWith(".bin")
-                    && isLikelyYuxingCdvBin(selected)) {
-                currentRomPath = selected.getAbsolutePath();
-                currentDiskPath = null;
-            } else {
-                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
-                currentDiskPath = selected.getAbsolutePath();
-            }
+            currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+            currentDiskPath = selected.getAbsolutePath();
             currentImageName = diskName;
             loadCurrentSelection();
         } catch (Exception e) {
@@ -993,8 +1074,8 @@ public final class MainActivity extends Activity {
 
         String targetName = userTargetName(sourceName);
         if (conflictsWithBuiltInName(sourceName) || conflictsWithBuiltInName(targetName)
-                || new File(userImageDir(), sourceName).exists()
-                || new File(userImageDir(), targetName).exists()) {
+                || userImageFileExists(sourceName)
+                || userImageFileExists(targetName)) {
             throw new IllegalStateException("镜像文件名已存在，请修改文件名后再导入。");
         }
 
@@ -1029,6 +1110,7 @@ public final class MainActivity extends Activity {
         ArrayList<String> images = new ArrayList<>();
         if (names != null) {
             for (String name : names) {
+                if (name.toLowerCase(Locale.US).endsWith(".nes")) continue;
                 if (name.equalsIgnoreCase(currentDevice.biosAsset)) continue;
                 if (isSupportedImageName(name)) images.add(name);
             }
@@ -1039,16 +1121,25 @@ public final class MainActivity extends Activity {
 
     private ArrayList<File> userImageFiles() {
         ArrayList<File> files = new ArrayList<>();
-        File[] entries = userImageDir().listFiles();
+        HashSet<String> seen = new HashSet<>();
+        addUserImageFiles(files, seen, userImageDir());
+        addUserImageFiles(files, seen, legacyUserImageDir());
+        Collections.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        return files;
+    }
+
+    private void addUserImageFiles(ArrayList<File> files, HashSet<String> seen, File dir) {
+        File[] entries = dir.listFiles();
         if (entries != null) {
             for (File file : entries) {
                 if (file.isFile() && isSupportedImageName(file.getName())) {
+                    String key = file.getName().toLowerCase(Locale.US);
+                    if (seen.contains(key)) continue;
+                    seen.add(key);
                     files.add(file);
                 }
             }
         }
-        Collections.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
-        return files;
     }
 
     private void showUserImageManager() {
@@ -1142,11 +1233,17 @@ public final class MainActivity extends Activity {
 
     private void showDialogMessage(String title, String message) {
         if (message == null || message.isEmpty()) return;
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(message)
                 .setPositiveButton("知道了", null)
                 .show();
+        TextView messageView = dialog.findViewById(android.R.id.message);
+        if (messageView != null) {
+            Linkify.addLinks(messageView, Linkify.WEB_URLS);
+            messageView.setLinksClickable(true);
+            messageView.setMovementMethod(LinkMovementMethod.getInstance());
+        }
     }
 
     private void setupDebugLogging() {
@@ -1358,8 +1455,53 @@ public final class MainActivity extends Activity {
         return name.isEmpty() ? fallback : name;
     }
 
+    private void ensureUserImageDirectories() {
+        File root = userImageRoot();
+        ensureDir(new File(root, BBK_PROFILE.userFolder));
+        ensureDir(new File(root, SB2K_PROFILE.userFolder));
+        ensureDir(new File(root, YUXING_VCD_PROFILE.userFolder));
+    }
+
+    private File userImageRoot() {
+        if (userImageRoot != null) return userImageRoot;
+        File publicRoot = new File(Environment.getExternalStorageDirectory(), APP_PUBLIC_ROOT);
+        if (ensureDir(publicRoot) && publicRoot.canWrite()) {
+            userImageRoot = publicRoot;
+            return userImageRoot;
+        }
+
+        File externalFiles = getExternalFilesDir(null);
+        if (externalFiles != null) {
+            userImageRoot = new File(externalFiles, APP_PUBLIC_ROOT);
+        } else {
+            userImageRoot = new File(getFilesDir(), USER_DISK_ROOT);
+        }
+        ensureDir(userImageRoot);
+        return userImageRoot;
+    }
+
+    private boolean ensureDir(File dir) {
+        try {
+            return dir.exists() ? dir.isDirectory() : dir.mkdirs();
+        } catch (Exception e) {
+            appendDebugLog("ensure dir failed: " + dir.getAbsolutePath() + " " + e.getMessage());
+            return false;
+        }
+    }
+
     private File userImageDir() {
+        File dir = new File(userImageRoot(), currentDevice.userFolder);
+        ensureDir(dir);
+        return dir;
+    }
+
+    private File legacyUserImageDir() {
         return new File(new File(getFilesDir(), USER_DISK_ROOT), currentDevice.assetDir);
+    }
+
+    private boolean userImageFileExists(String name) {
+        return new File(userImageDir(), name).exists()
+                || new File(legacyUserImageDir(), name).exists();
     }
 
     private String userTargetName(String sourceName) {
@@ -1375,14 +1517,10 @@ public final class MainActivity extends Activity {
         return lower.endsWith(".nes")
                 || lower.endsWith(".img")
                 || lower.endsWith(".ima")
-                || lower.endsWith(".imz")
-                || (currentDevice.machine == MACHINE_YUXING_VCD && lower.endsWith(".bin"));
+                || lower.endsWith(".imz");
     }
 
     private String supportedImageHint() {
-        if (currentDevice.machine == MACHINE_YUXING_VCD) {
-            return "请选择 .nes / .bin / .img / .ima / .imz 镜像文件。";
-        }
         return "请选择 .nes / .img / .ima / .imz 镜像文件。";
     }
 
@@ -1397,9 +1535,6 @@ public final class MainActivity extends Activity {
 
     private boolean isLikelyRomFile(File file) throws Exception {
         String lower = file.getName().toLowerCase(Locale.US);
-        if (currentDevice.machine == MACHINE_YUXING_VCD && lower.endsWith(".bin")) {
-            return isLikelyYuxingCdvBin(file);
-        }
         if (lower.endsWith(".img") || lower.endsWith(".ima")
                 || lower.endsWith(".imz") || lower.endsWith(".bin")) {
             return false;
@@ -1425,7 +1560,7 @@ public final class MainActivity extends Activity {
             int mode = header[3] & 0xFF;
             long offset = 0x800L + (trainerFlag == 1 ? 0x2000L : 0L);
             long required = offset + prgPages * 0x4000L + chrPages * 0x2000L;
-            return mode <= 0x0F && required <= file.length();
+            return mode <= 0x0F && required == file.length();
         }
     }
 
@@ -1642,11 +1777,23 @@ public final class MainActivity extends Activity {
             return;
         }
         if (!nativeMouseRequested()) return;
+        if (currentDevice.machine == MACHINE_YUXING_VCD
+                && SystemClock.uptimeMillis() - emulationLoadUptimeMs
+                < YUXING_AUTO_MOUSE_BOOT_GRACE_MS) {
+            return;
+        }
         autoMouseSwitchDone = true;
         inputMode = MODE_MOUSE;
         if (modeButton != null) modeButton.setMode(inputMode);
         if (gamepadView != null) gamepadView.setMode(inputMode);
         releasePanelKeys();
+        handler.removeCallbacks(mouseTapRelease);
+        syntheticMouseClickActive = false;
+        mouseButtons = 0;
+        mouseTracking = false;
+        mouseTapCandidate = false;
+        mouseClickSuppressUntilMs = SystemClock.uptimeMillis() + MOUSE_AUTO_SWITCH_CLICK_SUPPRESS_MS;
+        nativeSetMouse(0, 0, 0);
         if (joypadMask != 0) {
             joypadMask = 0;
             panelJoypadMask = 0;
@@ -1728,7 +1875,8 @@ public final class MainActivity extends Activity {
             lastMouseY = event.getY(0);
             mouseDownX = lastMouseX;
             mouseDownY = lastMouseY;
-            mouseTapCandidate = action == MotionEvent.ACTION_DOWN && mouseButtons == 0;
+            mouseTapCandidate = action == MotionEvent.ACTION_DOWN && mouseButtons == 0
+                    && SystemClock.uptimeMillis() >= mouseClickSuppressUntilMs;
             // Moving the pointer must not imply a click; mouse buttons are handled separately.
             nativeSetMouse(mouseButtons, 0, 0);
             return true;
@@ -1764,6 +1912,10 @@ public final class MainActivity extends Activity {
             return true;
         }
         return true;
+    }
+
+    private float mouseTouchSensitivity() {
+        return 1f;
     }
 
     private void setMouseButton(int button, boolean pressed) {
