@@ -24,6 +24,11 @@ typedef struct
 	void    (*Clock)(int cycles);
 	uint8   (*PPURead)(uint16 addr);
 	void    (*PPUWrite)(uint16 addr, uint8 data);
+	void    (*PPUHook)(uint16 addr);
+	void    (*PPULatch)(uint16 addr);
+	void    (*PPUExtLatchX)(int x);
+	void    (*PPUExtLatch)(uint16 ntbladr, uint8* chr_l, uint8* chr_h, uint8* attr);
+	uint8   (*PPUExtLatchSP)(void);
 	void    (*Delete)(void);
 	int     (*Get)(int);
 	void    (*Set)(int, int);
@@ -146,6 +151,11 @@ void set_VRAM_bank(uint8 bank, uint32 bank_num);
 
 void* MAP171_New(void);
 void MAP171_Delete(void);
+
+void* MAP169_New(void);
+void MAP169_Delete(void);
+int MAP169_Read401x(uint16 addr, uint8* data);
+int MAP169_Write401x(uint16 addr, uint8 data);
 
 
 #endif

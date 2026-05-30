@@ -93,15 +93,16 @@
 	void	VPPU_ScanlineStart();
 	void	VPPU_ScanlineNext();
 
-//	WORD	GetPPUADDR()	{ return loopy_v; }
-//	WORD	GetTILEY()	{ return loopy_y; }
+	WORD	VPPU_GetPPUADDR(void);
+	WORD	VPPU_GetTILEY(void);
+	BYTE	VPPU_GetControlReg0(void);
 
 	// Scanline base render
 	void	VPPU_Scanline( INT scanline, BOOL bMax, BOOL bLeftClip );
 	void	VPPU_DummyScanline( INT scanline );
 
 	// For mapper
-//	void	VPPU_SetExtLatchMode( BOOL bMode )	{ bExtLatch = bMode; }
+	void	VPPU_SetExtLatchMode( BOOL bMode );
 //	void	VPPU_SetChrLatchMode( BOOL bMode )	{ bChrLatch = bMode; }
 //	void	VPPU_SetExtNameTableMode( BOOL bMode ) { bExtNameTable = bMode; }
 //	void	VPPU_SetExtMonoMode( BOOL bMode )	{ bExtMono = bMode; }
@@ -140,6 +141,9 @@
 	void	VPPU_SetVRamMem(int bank, void* mem);
 
 	void	VPPU_SetMirroring(int nt0, int nt1, int nt2, int nt3);
+
+	extern LPBYTE PPU_MEM_BANK[12];
+	extern BYTE PPU_MEM_TYPE[12];
 //protected:
 //	NES*	nes;
 

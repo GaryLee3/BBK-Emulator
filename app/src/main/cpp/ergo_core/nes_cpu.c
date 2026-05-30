@@ -104,9 +104,11 @@ uint8 readBytesFunction(uint16 addr, void* readWriteContext)
 				data = Apu_Read4015(addr);
 				break;
 			case 0x4016:
+				if (MapperNo == 169 && MAP169_Read401x(addr, &data)) break;
 				data = Joy_Read4016();
 				break;
 			case 0x4017:
+				if (MapperNo == 169 && MAP169_Read401x(addr, &data)) break;
 				data = Joy_Read4017();
 				break;
 			default:
@@ -185,6 +187,7 @@ void writeBytesFunction(uint16 addr, uint8 data, void* readWriteContext)
 				Apu_Write4015(data, addr);
 				break;
 			case 0x4016:
+				if (MapperNo == 169 && MAP169_Write401x(addr, data)) break;
 				Joy_Write4016(data);
 				break;
 			case 0x4017:

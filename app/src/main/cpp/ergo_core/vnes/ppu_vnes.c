@@ -28,6 +28,7 @@
 #include "cpu_vnes.h"
 #include "ppu_vnes.h"
 #include "../nes_main.h"
+#include "../nes_mapper.h"
 
 #define VPPU_Init VPPU_Std_Init
 #define VPPU_Reset VPPU_Std_Reset
@@ -96,6 +97,14 @@ static LPBYTE	lpScanline;
 static INT		ScanlineNo;
 static LPBYTE	lpColormode;
 static INT		PPUVariant;
+
+static void VPPU_MapperHook(WORD addr)
+{
+	if (NES_Mapper) {
+		if (NES_Mapper->PPULatch) NES_Mapper->PPULatch(addr);
+		if (NES_Mapper->PPUHook) NES_Mapper->PPUHook(addr);
+	}
+}
 
 // Reversed bits
 static BYTE Bit2Rev[256];
@@ -203,6 +212,11 @@ void	VPPU_SetScreenPtr( LPBYTE lpScn, LPBYTE lpMode ) { lpScreen = lpScn; lpColo
 LPBYTE	VPPU_GetScreenPtr()	{ return lpScreen; }
 
 INT		VPPU_GetScanlineNo()	{ return ScanlineNo; }
+
+WORD VPPU_GetPPUADDR(void) { return loopy_v; }
+WORD VPPU_GetTILEY(void) { return loopy_y; }
+BYTE VPPU_GetControlReg0(void) { return PPUREG[0]; }
+void VPPU_SetExtLatchMode(BOOL bMode) { bExtLatch = bMode; }
 
 void VPPU_GetDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x)
 {
@@ -345,6 +359,7 @@ BYTE	VPPU_Read( WORD addr )
 				}
 				addr &= 0xEFFF;
 			}
+			VPPU_MapperHook(addr);
 			PPU7_Temp = PPU_MEM_BANK[addr>>10][addr&0x03FF];
 	}
 
@@ -421,7 +436,7 @@ void	VPPU_Write( WORD addr, BYTE data )
 				// v=t
 				loopy_v = loopy_t;
 
-//				nes->mapper->PPU_Latch( loopy_v );
+				VPPU_MapperHook(loopy_v);
 			}
 			PPU56Toggle = !PPU56Toggle;
 			break;
@@ -463,6 +478,7 @@ void	VPPU_Write( WORD addr, BYTE data )
 				vaddr &= 0xEFFF;
 			}
 //			if( PPU_MEM_TYPE[vaddr>>10] != BANKTYPE_VROM ) {
+				VPPU_MapperHook(vaddr);
 				PPU_MEM_BANK[vaddr>>10][vaddr&0x03FF] = data;
 //			}
 			break;
@@ -527,6 +543,7 @@ void	VPPU_ScanlineStart()
 		loopy_v = (loopy_v & 0xFBE0)|(loopy_t & 0x041F);
 		loopy_shift = loopy_x;
 		loopy_y = (loopy_v&0x7000)>>12;
+		VPPU_MapperHook(0x2000 + (loopy_v & 0x0FFF));
 //		nes->mapper->PPU_Latch( 0x2000 + (loopy_v & 0x0FFF) );
 	}
 }
@@ -557,6 +574,7 @@ void	VPPU_Scanline( INT scanline, BOOL bMax, BOOL bLeftClip )
 {
 BYTE	BGwrite[33+1];
 BYTE	BGmono[33+1];
+BYTE	sppadr_offset = 0;
 
 //	ZEROMEMORY( BGwrite, sizeof(BGwrite) );
 //	ZEROMEMORY( BGmono, sizeof(BGmono) );
@@ -576,6 +594,7 @@ BYTE	BGmono[33+1];
 	} else {
 //		if( nes->GetRenderMethod() != NES::TILE_RENDER ) {
 //			if( !bExtLatch ) {
+		if (!bExtLatch || !NES_Mapper || !NES_Mapper->PPUExtLatch) {
 				// Without Extension Latch
 				LPBYTE pScn = lpScanline + (8 - loopy_shift);
 				LPBYTE pBGw = BGwrite;
@@ -596,6 +615,7 @@ BYTE	BGmono[33+1];
 				attradr &= 0x3FF;
 
 				for( INT i = 0; i < 33; i++ ) {
+					VPPU_MapperHook(ntbladr);
 					tileadr = tileofs+pNTBL[ntbladr&0x03FF]*0x10+loopy_y;
 					attr = ((pNTBL[attradr+(ntbl_x>>2)]>>((ntbl_x&2)+attrsft))&3)<<2;
 
@@ -641,6 +661,44 @@ BYTE	BGmono[33+1];
 						ntbladr++;
 					}
 				}
+		} else {
+			LPBYTE pScn = lpScanline + (8 - loopy_shift);
+			LPBYTE pBGw = BGwrite;
+			INT ntbladr = 0x2000 + (loopy_v & 0x0FFF);
+			INT ntbl_x = ntbladr & 0x001F;
+			BYTE chr_h = 0, chr_l = 0, attr = 0, exattr = 0;
+
+			if (NES_Mapper->PPUExtLatchSP) sppadr_offset = NES_Mapper->PPUExtLatchSP();
+
+			for (INT i = 0; i < 33; i++) {
+				if (NES_Mapper->PPUExtLatchX) NES_Mapper->PPUExtLatchX(i);
+				NES_Mapper->PPUExtLatch(ntbladr, &chr_l, &chr_h, &exattr);
+				attr = exattr & 0x0C;
+				*pBGw = chr_h | chr_l;
+
+				LPBYTE pBGPAL = &BGPAL[attr];
+				INT c1 = ((chr_l >> 1) & 0x55) | (chr_h & 0xAA);
+				INT c2 = (chr_l & 0x55) | ((chr_h << 1) & 0xAA);
+
+				pScn[0] = pBGPAL[(c1 >> 6)];
+				pScn[1] = pBGPAL[(c2 >> 6)];
+				pScn[2] = pBGPAL[(c1 >> 4) & 3];
+				pScn[3] = pBGPAL[(c2 >> 4) & 3];
+				pScn[4] = pBGPAL[(c1 >> 2) & 3];
+				pScn[5] = pBGPAL[(c2 >> 2) & 3];
+				pScn[6] = pBGPAL[c1 & 3];
+				pScn[7] = pBGPAL[c2 & 3];
+
+				pScn += 8;
+				pBGw++;
+				if (++ntbl_x == 32) {
+					ntbl_x = 0;
+					ntbladr ^= 0x41F;
+				} else {
+					ntbladr++;
+				}
+			}
+		}
 #if 0
 			} else {
 				// With Extension Latch(For MMC5)
@@ -999,7 +1057,7 @@ BYTE	BGmono[33+1];
 		}
 
 		// Attribute
-		LPBYTE pSPPAL = &SPPAL[(sp->attr & SP_COLOR_BIT) << 2];
+		LPBYTE pSPPAL = &SPPAL[(sp->attr & SP_COLOR_BIT) << 2] + sppadr_offset;
 		// Ptr
 		LPBYTE pScn = lpScanline + sp->x + 8;
 

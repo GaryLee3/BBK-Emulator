@@ -4,6 +4,7 @@
 
 //根据自己需要添加其他map文件用.
 #include "mapper/000.cpp"
+#include "mapper/169.cpp"
 #include "mapper/171.cpp"
 
 #if 0
@@ -64,6 +65,7 @@ const int MapTab[] =
 	64,65,66,67,69,70,71,72,73,75,76,78,79,85,87,88,99,113,
 	189,225,227,240,245,
 #endif
+	169,
 	171,
 	-1,//最后一个,-1,表示不支持的map号
 };
@@ -90,6 +92,11 @@ void  Mapper_VSync(void){}
 void  Mapper_Clock(int cycles){}
 uint8 Mapper_PPURead(uint16 addr){ return 0; }
 void  Mapper_PPUWrite(uint16 addr, uint8 data){}
+void  Mapper_PPUHook(uint16 addr){}
+void  Mapper_PPULatch(uint16 addr){}
+void  Mapper_PPUExtLatchX(int x){}
+void  Mapper_PPUExtLatch(uint16 ntbladr, uint8* chr_l, uint8* chr_h, uint8* attr){}
+uint8 Mapper_PPUExtLatchSP(void){ return 0; }
 
 void  Mapper_Delete(void){}
 int   Mapper_Get(int index){ return 0; }
@@ -109,6 +116,11 @@ void Mapper_Init(void)
 	NES_Mapper->Clock         = Mapper_Clock;
 	NES_Mapper->PPURead       = Mapper_PPURead;
 	NES_Mapper->PPUWrite      = Mapper_PPUWrite;
+	NES_Mapper->PPUHook       = 0;
+	NES_Mapper->PPULatch      = 0;
+	NES_Mapper->PPUExtLatchX  = 0;
+	NES_Mapper->PPUExtLatch   = 0;
+	NES_Mapper->PPUExtLatchSP = 0;
 	NES_Mapper->Delete        = Mapper_Delete;
 	NES_Mapper->Get           = Mapper_Get;
 	NES_Mapper->Set           = Mapper_Set;
@@ -121,6 +133,7 @@ void Mapper_Init(void)
 
 	switch (MapperNo) {
 		case 0 :MAP0_Init();break;
+		case 169:MAP169_Init();break;
 #if 0
 		case 1 :MAP1_Init();break;
 		case 2 :MAP2_Init();break;

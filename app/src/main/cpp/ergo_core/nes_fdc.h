@@ -76,6 +76,10 @@ struct tagFDC {
 	int		bFdcDmaInt;
 	int		nFdcDrvSel;
 	int		nFdcMotor;
+	int     bFdcNonDma;
+	int     nFdcSectorsPerTrack;
+	int     nFdcSides;
+	int     nFdcCylinders;
 
 #define FDC_MS_BUSYS0		0x01	// FDD0 in SEEK mode
 #define FDC_MS_BUSYS1		0x02	// FDD1 in SEEK mode

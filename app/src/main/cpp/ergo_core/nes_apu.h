@@ -199,7 +199,7 @@ typedef struct apuext_s
 } apuext_t;
 
 /* APU queue structure */
-#define  APUQUEUE_SIZE  256  //4096
+#define  APUQUEUE_SIZE  8192
 #define  APUQUEUE_MASK  (APUQUEUE_SIZE - 1)
 
 /* apu ring buffer member */

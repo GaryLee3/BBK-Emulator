@@ -50,6 +50,10 @@ u8 nes_frame_cnt = 0;
 int MapperNo = 0;
 int MapperVariant = 0;
 int bbk_android_machine_type = 0;
+int yuxing_cdv_mode = 0;
+unsigned char yuxing_cdv_header[0x800] = {};
+unsigned char yuxing_cdv_trainer[0x2000] = {};
+int yuxing_cdv_trainer_size = 0;
 int NES_scanline = 0;
 int VROM_1K_SIZE = 0;
 int VROM_8K_SIZE = 0;
@@ -122,7 +126,7 @@ void bbk_android_set_disk_image_path(const char* path) {
 
 const char* bbk_android_core_summary(void) {
     return "BBK core linked: VNES CPU, VNES PPU, APU, joystick/keyboard matrix, "
-           "mapper 0/171, FDC, and LPC D6 speech synth. Native APIs now support "
+           "mapper 0/169/171, FDC, Yuxing VCD media, and LPC D6 speech synth. Native APIs now support "
            "path-based ROM loading, single-frame stepping, and ARGB framebuffer export.";
 }
 
@@ -431,7 +435,7 @@ void free_core_allocations() {
         myfree(0, VROM_banks);
     }
 
-    if (MapperNo == 171 && MapperContext) {
+    if ((MapperNo == 169 || MapperNo == 171) && MapperContext) {
         myfree(0, MapperContext);
     }
     myfree(0, MAPx);
@@ -517,6 +521,88 @@ bool read_file(const char* path, uint8_t** out_data, size_t* out_size) {
 
     *out_data = data;
     *out_size = static_cast<size_t>(len);
+    return true;
+}
+
+bool has_suffix_ci(const char* path, const char* suffix) {
+    if (!path || !suffix) return false;
+    const size_t path_len = std::strlen(path);
+    const size_t suffix_len = std::strlen(suffix);
+    if (path_len < suffix_len) return false;
+    path += path_len - suffix_len;
+    for (size_t i = 0; i < suffix_len; ++i) {
+        char a = path[i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+void clear_yuxing_cdv_mode() {
+    yuxing_cdv_mode = 0;
+    std::memset(yuxing_cdv_header, 0, sizeof(yuxing_cdv_header));
+    std::memset(yuxing_cdv_trainer, 0, sizeof(yuxing_cdv_trainer));
+    yuxing_cdv_trainer_size = 0;
+}
+
+bool build_yuxing_cdv_rom(const uint8_t* data,
+                          size_t size,
+                          uint8_t** out_data,
+                          size_t* out_size) {
+    *out_data = nullptr;
+    *out_size = 0;
+    if (!data || size < sizeof(yuxing_cdv_header)) return false;
+
+    const int prg_pages = static_cast<int>(data[0]) + 1;
+    const int chr_pages = data[1] == 0xFF ? 0 : (static_cast<int>(data[1]) << 1);
+    if (prg_pages <= 0 || chr_pages < 0) return false;
+
+    size_t prg_offset = sizeof(yuxing_cdv_header);
+    int trainer_size = 0;
+    if (data[2] == 1) {
+        trainer_size = sizeof(yuxing_cdv_trainer);
+        prg_offset += static_cast<size_t>(trainer_size);
+    }
+
+    const size_t prg_size = static_cast<size_t>(prg_pages) * 0x4000;
+    const size_t chr_size = static_cast<size_t>(chr_pages) * 0x2000;
+    if (prg_offset > size || prg_size > size - prg_offset) return false;
+    if (chr_size > size - prg_offset - prg_size) return false;
+
+    const size_t rom_size = 16 + prg_size + chr_size;
+    uint8_t* rom = static_cast<uint8_t*>(std::malloc(rom_size));
+    if (!rom) {
+        g_last_error = "Out of memory converting YuXing BIN.";
+        return false;
+    }
+    std::memset(rom, 0, rom_size);
+    rom[0] = 'N';
+    rom[1] = 'E';
+    rom[2] = 'S';
+    rom[3] = 0x1A;
+    rom[4] = static_cast<uint8_t>(prg_pages);
+    rom[5] = static_cast<uint8_t>(chr_pages);
+    rom[6] = 0x90;
+    rom[7] = 0xA0;
+    std::memcpy(rom + 16, data + prg_offset, prg_size);
+    if (chr_size > 0) {
+        std::memcpy(rom + 16 + prg_size, data + prg_offset + prg_size, chr_size);
+    }
+
+    std::memcpy(yuxing_cdv_header, data, sizeof(yuxing_cdv_header));
+    yuxing_cdv_trainer_size = trainer_size;
+    if (trainer_size > 0) {
+        std::memcpy(yuxing_cdv_trainer, data + sizeof(yuxing_cdv_header),
+                    static_cast<size_t>(trainer_size));
+    } else {
+        std::memset(yuxing_cdv_trainer, 0, sizeof(yuxing_cdv_trainer));
+    }
+    yuxing_cdv_mode = 1;
+
+    *out_data = rom;
+    *out_size = rom_size;
     return true;
 }
 
@@ -713,7 +799,10 @@ u8 nes_load_rom(void) {
     }
     if (!supported) return 3;
 
-    if (MapperNo == 171) {
+    if (MapperNo == 169) {
+        MapperContext = MAP169_New();
+        if (!MapperContext) return 1;
+    } else if (MapperNo == 171) {
         MapperContext = MAP171_New();
         if (!MapperContext) return 1;
     }
@@ -721,10 +810,11 @@ u8 nes_load_rom(void) {
     return 0;
 }
 
-u8 nes_load_for_ram(unsigned char* data, int data_len) {
+static u8 nes_load_for_ram_internal(unsigned char* data, int data_len, bool keep_yuxing_cdv_mode) {
     if (!data || data_len <= 16) return 2;
     std::lock_guard<std::mutex> lock(g_core_mutex);
 
+    if (!keep_yuxing_cdv_mode) clear_yuxing_cdv_mode();
     unload_core_locked();
     audio_clear_all();
 
@@ -760,12 +850,30 @@ u8 nes_load_for_ram(unsigned char* data, int data_len) {
     return 0;
 }
 
+u8 nes_load_for_ram(unsigned char* data, int data_len) {
+    return nes_load_for_ram_internal(data, data_len, false);
+}
+
 u8 nes_load_for_fat(const char* path) {
     uint8_t* data = nullptr;
     size_t size = 0;
     if (!read_file(path, &data, &size)) return 2;
 
-    const u8 res = nes_load_for_ram(data, static_cast<int>(size));
+    u8 res;
+    if (bbk_android_machine_type == 2 && has_suffix_ci(path, ".bin")) {
+        uint8_t* rom_data = nullptr;
+        size_t rom_size = 0;
+        clear_yuxing_cdv_mode();
+        if (!build_yuxing_cdv_rom(data, size, &rom_data, &rom_size)) {
+            std::free(data);
+            g_last_error = "YuXing BIN parsing failed.";
+            return 2;
+        }
+        res = nes_load_for_ram_internal(rom_data, static_cast<int>(rom_size), true);
+        std::free(rom_data);
+    } else {
+        res = nes_load_for_ram_internal(data, static_cast<int>(size), false);
+    }
     std::free(data);
     return res;
 }
@@ -865,7 +973,7 @@ void bbk_android_set_mouse(int buttons, int dx, int dy) {
 }
 
 void bbk_android_note_mouse_requested(void) {
-    if (bbk_android_machine_type == 0) {
+    if (bbk_android_machine_type == 0 || bbk_android_machine_type == 2) {
         g_mouse_requested.store(1);
     }
 }

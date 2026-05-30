@@ -66,8 +66,10 @@ public final class MainActivity extends Activity {
     private static final long RENDER_DELAY_MS = 20;
     private static final long EMULATION_FRAME_NS = 20_000_000L;
     private static final float SB2K_REQUESTED_FRAME_RATE = 50f;
+    private static final float YUXING_REQUESTED_FRAME_RATE = 50f;
     private static final int MACHINE_BBK = 0;
     private static final int MACHINE_SB2K = 1;
+    private static final int MACHINE_YUXING_VCD = 2;
     private static final int AUDIO_SOURCE_APU = 0;
     private static final int AUDIO_SOURCE_LPC = 1;
     private static final int AUDIO_SOURCE_DAC = 2;
@@ -100,6 +102,16 @@ public final class MainActivity extends Activity {
             "小霸王 SB2K 学习机",
             "SB2K 是小霸王学习机系列中具有独立硬件特征的一台机器，"
                     + "本入口复用同一套模拟器操作界面，并切换到底层 SB2K BIOS、软驱镜像与机器核心。");
+    private static final DeviceProfile YUXING_VCD_PROFILE = new DeviceProfile(
+            MACHINE_YUXING_VCD,
+            "裕兴电脑VCD",
+            "yuxing-vcd-pack",
+            "YuxingVCD315.NES",
+            R.drawable.yuxing_vcd_icon,
+            "裕兴电脑 VCD 315L/351D",
+            "裕兴电脑 VCD 代表了国内 VCD 学习机路线的一类硬件，"
+                    + "在 6502/VT 系平台上扩展了键盘、鼠标、软驱与光盘扇区读取能力。"
+                    + "本入口使用独立裕兴机器核心，支持 VCD .BIN 与软盘镜像，不影响 BBK 与 SB2K。");
 
     private static final int JOY_A = 1;
     private static final int JOY_B = 1 << 1;
@@ -110,6 +122,9 @@ public final class MainActivity extends Activity {
     private static final int JOY_LEFT = 1 << 6;
     private static final int JOY_RIGHT = 1 << 7;
     private static final int JOY_DPAD_MASK = JOY_UP | JOY_DOWN | JOY_LEFT | JOY_RIGHT;
+    private static final int YUXING_KEY_COMPUTER = 0xF0;
+    private static final int YUXING_KEY_MENU_EXIT = 0xF1;
+    private static final int YUXING_KEY_HELP = 0xF2;
     private static final float GAMEPAD_AXIS_DEADZONE = 0.35f;
 
     private static final int MODE_GAMEPAD = 0;
@@ -327,6 +342,18 @@ public final class MainActivity extends Activity {
         sb2kParams.leftMargin = dp(16);
         grid.addView(sb2kItem, sb2kParams);
 
+        LinearLayout secondRow = new LinearLayout(this);
+        secondRow.setOrientation(LinearLayout.HORIZONTAL);
+        secondRow.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams secondRowParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        secondRowParams.topMargin = dp(18);
+        root.addView(secondRow, secondRowParams);
+
+        LinearLayout yuxingItem = makeHomeIcon(YUXING_VCD_PROFILE.name, YUXING_VCD_PROFILE.iconResId);
+        yuxingItem.setOnClickListener(v -> showDeviceEmulator(YUXING_VCD_PROFILE, true));
+        secondRow.addView(yuxingItem, new LinearLayout.LayoutParams(dp(128), dp(184)));
+
         View homeSpacer = new View(this);
         root.addView(homeSpacer, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -507,8 +534,7 @@ public final class MainActivity extends Activity {
         setContentView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
-        applyRequestedFrameRate(root,
-                currentDevice.machine == MACHINE_SB2K ? SB2K_REQUESTED_FRAME_RATE : 0f);
+        applyRequestedFrameRate(root, requestedFrameRateForDevice(currentDevice));
         applySafeAreaInsets(root, bar);
         root.setFocusableInTouchMode(true);
         root.requestFocus();
@@ -532,7 +558,7 @@ public final class MainActivity extends Activity {
                 currentDiskPath = null;
                 currentImageName = null;
             }
-            if (profile.machine == MACHINE_SB2K) {
+            if (profile.machine == MACHINE_SB2K || profile.machine == MACHINE_YUXING_VCD) {
                 inputMode = MODE_KEYBOARD;
                 if (modeButton != null) modeButton.setMode(inputMode);
                 if (gamepadView != null) gamepadView.setMode(inputMode);
@@ -640,6 +666,12 @@ public final class MainActivity extends Activity {
             }
         }
         return best >= 60f ? best : 0f;
+    }
+
+    private float requestedFrameRateForDevice(DeviceProfile profile) {
+        if (profile.machine == MACHINE_SB2K) return SB2K_REQUESTED_FRAME_RATE;
+        if (profile.machine == MACHINE_YUXING_VCD) return YUXING_REQUESTED_FRAME_RATE;
+        return 0f;
     }
 
     private void applyRequestedFrameRate(View root, float frameRate) {
@@ -916,8 +948,16 @@ public final class MainActivity extends Activity {
     private void loadBundledDisk(String diskName) {
         try {
             appendDebugLog("select bundled disk: " + currentDevice.name + "/" + diskName);
-            currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
-            currentDiskPath = copyAssetToPrivateFile(diskName).getAbsolutePath();
+            File selected = copyAssetToPrivateFile(diskName);
+            if (currentDevice.machine == MACHINE_YUXING_VCD
+                    && diskName.toLowerCase(Locale.US).endsWith(".bin")
+                    && isLikelyYuxingCdvBin(selected)) {
+                currentRomPath = selected.getAbsolutePath();
+                currentDiskPath = null;
+            } else {
+                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+                currentDiskPath = selected.getAbsolutePath();
+            }
             currentImageName = diskName;
             loadCurrentSelection();
         } catch (Exception e) {
@@ -948,7 +988,7 @@ public final class MainActivity extends Activity {
         String sourceName = importedFileName(uri, "selected.img");
         appendDebugLog("import start: source=" + sourceName + " uri=" + uri);
         if (!isSupportedImageName(sourceName)) {
-            throw new IllegalStateException("请选择 .nes / .img / .ima / .imz 镜像文件。");
+            throw new IllegalStateException(supportedImageHint());
         }
 
         String targetName = userTargetName(sourceName);
@@ -1266,8 +1306,14 @@ public final class MainActivity extends Activity {
         int machine = intent.getIntExtra("machine", MACHINE_BBK);
         appendDebugLog("handle launch intent: machine=" + machine
                 + " rom=" + romPath + " disk=" + diskPath);
-        showDeviceEmulator(machine == MACHINE_SB2K ? SB2K_PROFILE : BBK_PROFILE, false);
+        showDeviceEmulator(profileForMachine(machine), false);
         loadCurrentSelection();
+    }
+
+    private DeviceProfile profileForMachine(int machine) {
+        if (machine == MACHINE_SB2K) return SB2K_PROFILE;
+        if (machine == MACHINE_YUXING_VCD) return YUXING_VCD_PROFILE;
+        return BBK_PROFILE;
     }
 
     private void copyUriToFile(Uri uri, File outFile) throws Exception {
@@ -1329,7 +1375,15 @@ public final class MainActivity extends Activity {
         return lower.endsWith(".nes")
                 || lower.endsWith(".img")
                 || lower.endsWith(".ima")
-                || lower.endsWith(".imz");
+                || lower.endsWith(".imz")
+                || (currentDevice.machine == MACHINE_YUXING_VCD && lower.endsWith(".bin"));
+    }
+
+    private String supportedImageHint() {
+        if (currentDevice.machine == MACHINE_YUXING_VCD) {
+            return "请选择 .nes / .bin / .img / .ima / .imz 镜像文件。";
+        }
+        return "请选择 .nes / .img / .ima / .imz 镜像文件。";
     }
 
     private boolean conflictsWithBuiltInName(String name) throws Exception {
@@ -1343,7 +1397,11 @@ public final class MainActivity extends Activity {
 
     private boolean isLikelyRomFile(File file) throws Exception {
         String lower = file.getName().toLowerCase(Locale.US);
-        if (lower.endsWith(".img") || lower.endsWith(".ima") || lower.endsWith(".imz")) {
+        if (currentDevice.machine == MACHINE_YUXING_VCD && lower.endsWith(".bin")) {
+            return isLikelyYuxingCdvBin(file);
+        }
+        if (lower.endsWith(".img") || lower.endsWith(".ima")
+                || lower.endsWith(".imz") || lower.endsWith(".bin")) {
             return false;
         }
         try (InputStream in = new java.io.FileInputStream(file)) {
@@ -1354,8 +1412,27 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean isLikelyYuxingCdvBin(File file) throws Exception {
+        if (file.length() < 0x800) return false;
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            byte[] header = new byte[4];
+            int read = in.read(header);
+            if (read != 4) return false;
+            int prgPages = (header[0] & 0xFF) + 1;
+            int chrHeader = header[1] & 0xFF;
+            int chrPages = chrHeader == 0xFF ? 0 : chrHeader << 1;
+            int trainerFlag = header[2] & 0xFF;
+            int mode = header[3] & 0xFF;
+            long offset = 0x800L + (trainerFlag == 1 ? 0x2000L : 0L);
+            long required = offset + prgPages * 0x4000L + chrPages * 0x2000L;
+            return mode <= 0x0F && required <= file.length();
+        }
+    }
+
     private boolean matchesKnownBios(File file) throws Exception {
-        return matchesAsset(file, BBK_PROFILE) || matchesAsset(file, SB2K_PROFILE);
+        return matchesAsset(file, BBK_PROFILE)
+                || matchesAsset(file, SB2K_PROFILE)
+                || matchesAsset(file, YUXING_VCD_PROFILE);
     }
 
     private boolean matchesAsset(File file, DeviceProfile profile) throws Exception {
@@ -1560,7 +1637,7 @@ public final class MainActivity extends Activity {
     }
 
     private void autoSwitchToMouseModeIfRequested() {
-        if (currentDevice.machine != MACHINE_BBK || autoMouseSwitchDone
+        if (!currentDeviceSupportsAutoMouse() || autoMouseSwitchDone
                 || userSelectedInputMode || inputMode == MODE_MOUSE) {
             return;
         }
@@ -1578,6 +1655,11 @@ public final class MainActivity extends Activity {
         }
         appendDebugLog("auto switch to mouse mode: image=" + currentImageName
                 + " machine=" + currentDevice.name);
+    }
+
+    private boolean currentDeviceSupportsAutoMouse() {
+        return currentDevice.machine == MACHINE_BBK
+                || currentDevice.machine == MACHINE_YUXING_VCD;
     }
 
     private void releasePanelKeys() {
@@ -1704,6 +1786,24 @@ public final class MainActivity extends Activity {
         if (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12) {
             return 0x3A + keyCode - KeyEvent.KEYCODE_F1;
         }
+        if (currentDevice != null && currentDevice.machine == MACHINE_YUXING_VCD) {
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_MENU:
+                    return YUXING_KEY_COMPUTER;
+                case KeyEvent.KEYCODE_META_LEFT:
+                    return 0xE3;
+                case KeyEvent.KEYCODE_META_RIGHT:
+                    return 0xE7;
+                case KeyEvent.KEYCODE_SYSRQ:
+                    return 0x46;
+                case KeyEvent.KEYCODE_SCROLL_LOCK:
+                    return 0x47;
+                case KeyEvent.KEYCODE_BREAK:
+                    return 0x48;
+                default:
+                    break;
+            }
+        }
 
         switch (keyCode) {
             case KeyEvent.KEYCODE_ENTER:
@@ -1811,6 +1911,7 @@ public final class MainActivity extends Activity {
     }
 
     private KeySpec[] keyboardSpecs() {
+        if (currentDevice.machine == MACHINE_YUXING_VCD) return YUXING_KEYS;
         return currentDevice.machine == MACHINE_SB2K ? SB2K_KEYS : BBK_KEYS;
     }
 
@@ -2563,6 +2664,72 @@ public final class MainActivity extends Activity {
             new KeySpec("→", 0x4F)
     };
 
+    private static final KeySpec[] YUXING_KEYS = {
+            new KeySpec("Esc", 0x29, 1.15f),
+            new KeySpec("F1", 0x3A), new KeySpec("F2", 0x3B),
+            new KeySpec("F3", 0x3C), new KeySpec("F4", 0x3D),
+            new KeySpec("F5", 0x3E), new KeySpec("F6", 0x3F),
+            new KeySpec("F7", 0x40), new KeySpec("F8", 0x41),
+            new KeySpec("F9", 0x42), new KeySpec("F10", 0x43),
+            new KeySpec("F11", 0x44), new KeySpec("F12", 0x45),
+            new KeySpec("电脑", YUXING_KEY_COMPUTER, 1.35f),
+
+            new KeySpec("`", 0x35), new KeySpec("1", 0x1E),
+            new KeySpec("2", 0x1F), new KeySpec("3", 0x20),
+            new KeySpec("4", 0x21), new KeySpec("5", 0x22),
+            new KeySpec("6", 0x23), new KeySpec("7", 0x24),
+            new KeySpec("8", 0x25), new KeySpec("9", 0x26),
+            new KeySpec("0", 0x27), new KeySpec("-", 0x2D),
+            new KeySpec("=", 0x2E), new KeySpec("Bksp", 0x2A, 1.45f),
+
+            new KeySpec("Tab", 0x2B, 1.25f), new KeySpec("Q", 0x14),
+            new KeySpec("W", 0x1A), new KeySpec("E", 0x08),
+            new KeySpec("R", 0x15), new KeySpec("T", 0x17),
+            new KeySpec("Y", 0x1C), new KeySpec("U", 0x18),
+            new KeySpec("I", 0x0C), new KeySpec("O", 0x12),
+            new KeySpec("P", 0x13), new KeySpec("[", 0x2F),
+            new KeySpec("]", 0x30), new KeySpec("\\", 0x31, 1.1f),
+
+            new KeySpec("Caps", 0x39, 1.35f), new KeySpec("A", 0x04),
+            new KeySpec("S", 0x16), new KeySpec("D", 0x07),
+            new KeySpec("F", 0x09), new KeySpec("G", 0x0A),
+            new KeySpec("H", 0x0B), new KeySpec("J", 0x0D),
+            new KeySpec("K", 0x0E), new KeySpec("L", 0x0F),
+            new KeySpec(";", 0x33), new KeySpec("'", 0x34),
+            new KeySpec("Enter", 0x28, 1.65f),
+
+            new KeySpec("Shift", 0xE1, 1.65f), new KeySpec("Z", 0x1D),
+            new KeySpec("X", 0x1B), new KeySpec("C", 0x06),
+            new KeySpec("V", 0x19), new KeySpec("B", 0x05),
+            new KeySpec("N", 0x11), new KeySpec("M", 0x10),
+            new KeySpec(",", 0x36), new KeySpec(".", 0x37),
+            new KeySpec("/", 0x38), new KeySpec("Shift", 0xE5, 1.65f),
+
+            new KeySpec("Ctrl", 0xE0, 1.15f), new KeySpec("Alt", 0xE2, 1.05f),
+            new KeySpec("Win", 0xE3, 1.05f), new KeySpec("Space", 0x2C, 2.6f),
+            new KeySpec("App", 0x65, 1.05f), new KeySpec("RWin", 0xE7, 1.05f),
+            new KeySpec("Ins", 0x49), new KeySpec("Home", 0x4A),
+            new KeySpec("PgUp", 0x4B), new KeySpec("Del", 0x4C),
+            new KeySpec("End", 0x4D), new KeySpec("PgDn", 0x4E),
+            new KeySpec("Scr", 0x47),
+
+            new KeySpec("退出", YUXING_KEY_MENU_EXIT, 1.15f),
+            new KeySpec("帮助", YUXING_KEY_HELP, 1.15f),
+            new KeySpec("Sys", 0x46), new KeySpec("Pause", 0x48),
+            new KeySpec("←", 0x50), new KeySpec("↓", 0x51),
+            new KeySpec("↑", 0x52), new KeySpec("→", 0x4F),
+            new KeySpec("Num", 0x53, 1.15f), new KeySpec("N/", 0x54),
+            new KeySpec("N*", 0x55), new KeySpec("N-", 0x56),
+            new KeySpec("N7", 0x5F),
+
+            new KeySpec("N8", 0x60), new KeySpec("N9", 0x61),
+            new KeySpec("N+", 0x57), new KeySpec("N4", 0x5C),
+            new KeySpec("N5", 0x5D), new KeySpec("N6", 0x5E),
+            new KeySpec("N1", 0x59), new KeySpec("N2", 0x5A),
+            new KeySpec("N3", 0x5B), new KeySpec("N0", 0x62),
+            new KeySpec("N.", 0x63), new KeySpec("NEnt", 0x58, 1.25f)
+    };
+
     private static final KeyboardRow[] BBK_KEY_ROWS = {
             new KeyboardRow(14),
             new KeyboardRow(14),
@@ -2583,7 +2750,19 @@ public final class MainActivity extends Activity {
             new KeyboardRow(13)
     };
 
-    private static final int MAX_KEY_COUNT = Math.max(BBK_KEYS.length, SB2K_KEYS.length);
+    private static final KeyboardRow[] YUXING_KEY_ROWS = {
+            new KeyboardRow(14),
+            new KeyboardRow(14),
+            new KeyboardRow(14),
+            new KeyboardRow(13),
+            new KeyboardRow(12, 0.025f, 0.025f),
+            new KeyboardRow(13),
+            new KeyboardRow(13),
+            new KeyboardRow(12, 0.04f, 0.04f)
+    };
+
+    private static final int MAX_KEY_COUNT = Math.max(
+            Math.max(BBK_KEYS.length, SB2K_KEYS.length), YUXING_KEYS.length);
 
     private final class GamepadView extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2793,6 +2972,7 @@ public final class MainActivity extends Activity {
         }
 
         private KeyboardRow[] keyboardRows() {
+            if (currentDevice.machine == MACHINE_YUXING_VCD) return YUXING_KEY_ROWS;
             return currentDevice.machine == MACHINE_SB2K ? SB2K_KEY_ROWS : BBK_KEY_ROWS;
         }
 
