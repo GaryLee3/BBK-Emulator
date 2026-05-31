@@ -3521,6 +3521,13 @@ public final class MainActivity extends Activity {
         private int dpiX;
         private int dpiY;
         private int lineSpaceRaw;
+        private int graphicsBlockIndex;
+        private int graphicsBlockExpected;
+        private int graphicsBlockBytes;
+        private int graphicsBlockNonZero;
+        private int graphicsBlockDots;
+        private int graphicsBlockMode;
+        private String graphicsBlockCommand = "";
         private int commandLogBudget = 120;
         private int receivedBytes;
         private float x;
@@ -3582,6 +3589,7 @@ public final class MainActivity extends Activity {
             if (state == STATE_DATA && dataRemaining > 0) {
                 appendDebugLog("printer finishing partial graphics: remain=" + dataRemaining
                         + " bytes=" + receivedBytes);
+                finishGraphicsBlock("partial remain=" + dataRemaining);
                 state = STATE_IDLE;
                 dataRemaining = 0;
                 graphicsT = 0;
@@ -3602,15 +3610,27 @@ public final class MainActivity extends Activity {
 
             finishPage();
             File dir = mediaOutputDir(PRINT_DIR);
-            File outFile = new File(dir, "BBK_Print_"
-                    + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
-                    + ".pdf");
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+            saveRawDebugPrint(dir, stamp, data);
+            File outFile = new File(dir, "BBK_Print_" + stamp + ".pdf");
             try (FileOutputStream out = new FileOutputStream(outFile)) {
                 document.writeTo(out);
             } finally {
                 closeDocument();
             }
             return outFile;
+        }
+
+        private void saveRawDebugPrint(File dir, String stamp, byte[] data) {
+            if (!isDebugBuild()) return;
+            File rawFile = new File(dir, "BBK_Print_" + stamp + ".prn");
+            try (FileOutputStream out = new FileOutputStream(rawFile)) {
+                out.write(data);
+                appendDebugLog("printer raw saved: " + rawFile.getAbsolutePath()
+                        + " bytes=" + data.length);
+            } catch (Exception e) {
+                appendDebugLog("printer raw save failed: " + e.getMessage());
+            }
         }
 
         private void scanData(int value) {
@@ -3878,6 +3898,7 @@ public final class MainActivity extends Activity {
                     graphicsMode = false;
                     graphicsT = 0;
                     beginPrintIfNeeded();
+                    beginGraphicsBlock("ESC *", params[0], dataRemaining);
                     tracePrinterCommand("ESC * mode=" + params[0]
                             + " bytes=" + dataRemaining
                             + " dpi=" + dpiX + "x" + dpiY);
@@ -3911,6 +3932,7 @@ public final class MainActivity extends Activity {
                     graphicsMode = true;
                     graphicsT = 0;
                     beginPrintIfNeeded();
+                    beginGraphicsBlock("ESC L", -1, dataRemaining);
                     tracePrinterCommand("ESC " + Integer.toHexString(escCommand)
                             + " bytes=" + dataRemaining
                             + " dpi=" + dpiX + "x" + dpiY);
@@ -3926,6 +3948,7 @@ public final class MainActivity extends Activity {
                     graphicsMode = true;
                     graphicsT = 0;
                     beginPrintIfNeeded();
+                    beginGraphicsBlock("ESC " + Integer.toHexString(escCommand), -1, dataRemaining);
                     tracePrinterCommand("ESC " + Integer.toHexString(escCommand)
                             + " bytes=" + dataRemaining
                             + " dpi=" + dpiX + "x" + dpiY);
@@ -4023,6 +4046,33 @@ public final class MainActivity extends Activity {
             appendDebugLog("printer " + message);
         }
 
+        private void beginGraphicsBlock(String command, int mode, int expected) {
+            graphicsBlockIndex++;
+            graphicsBlockCommand = command;
+            graphicsBlockMode = mode;
+            graphicsBlockExpected = expected;
+            graphicsBlockBytes = 0;
+            graphicsBlockNonZero = 0;
+            graphicsBlockDots = 0;
+        }
+
+        private void finishGraphicsBlock(String reason) {
+            if (graphicsBlockExpected <= 0) return;
+            tracePrinterCommand("graphics block #" + graphicsBlockIndex
+                    + " " + graphicsBlockCommand
+                    + " mode=" + graphicsBlockMode
+                    + " expected=" + graphicsBlockExpected
+                    + " bytes=" + graphicsBlockBytes
+                    + " nonzero=" + graphicsBlockNonZero
+                    + " dots=" + graphicsBlockDots
+                    + " reason=" + reason);
+            graphicsBlockExpected = 0;
+            graphicsBlockBytes = 0;
+            graphicsBlockNonZero = 0;
+            graphicsBlockDots = 0;
+            graphicsBlockCommand = "";
+        }
+
         private boolean is24PinGraphicsMode(int mode) {
             return mode == 32 || mode == 33 || mode == 38 || mode == 39 || mode == 40
                     || (mode > 40);
@@ -4102,6 +4152,10 @@ public final class MainActivity extends Activity {
         private void drawGraphicsByte(int value) {
             beginPrintIfNeeded();
             ensureCanvas();
+            graphicsBlockBytes++;
+            int byteValue = value & 0xFF;
+            if (byteValue != 0) graphicsBlockNonZero++;
+            graphicsBlockDots += Integer.bitCount(byteValue);
             float dotW = Math.max(0.55f, 72f / Math.max(1, dpiX));
             float dotH = Math.max(0.55f, 72f / Math.max(1, dpiY));
             int mask = 0x80;
@@ -4128,6 +4182,7 @@ public final class MainActivity extends Activity {
 
             dataRemaining--;
             if (dataRemaining <= 0) {
+                finishGraphicsBlock("complete");
                 state = STATE_IDLE;
                 graphicsT = 0;
                 if (graphicsMode) {
@@ -4293,6 +4348,13 @@ public final class MainActivity extends Activity {
             dpiX = 120;
             dpiY = 72;
             lineSpaceRaw = 30;
+            graphicsBlockIndex = 0;
+            graphicsBlockExpected = 0;
+            graphicsBlockBytes = 0;
+            graphicsBlockNonZero = 0;
+            graphicsBlockDots = 0;
+            graphicsBlockMode = 0;
+            graphicsBlockCommand = "";
             x = LEFT_MARGIN;
             y = TOP_MARGIN;
             textBuffer.reset();
