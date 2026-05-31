@@ -1917,16 +1917,23 @@ public final class MainActivity extends Activity {
         }
         virtualPrinter = null;
         setPrinterButtonActive(false);
-        try {
-            File file = printer.finish();
-            if (file != null) {
-                appendDebugLog("printer saved: " + file.getAbsolutePath());
-                if (showToast) showMessage("打印已保存：" + file.getName());
+        Thread finisher = new Thread(() -> {
+            try {
+                File file = printer.finish();
+                if (file != null) {
+                    appendDebugLog("printer saved: " + file.getAbsolutePath());
+                    if (showToast) {
+                        handler.post(() -> showMessage("打印已保存：" + file.getName()));
+                    }
+                }
+            } catch (Exception e) {
+                appendDebugLog("printer failed: " + e.getMessage());
+                if (showToast) {
+                    handler.post(() -> showDialogMessage("打印失败", e.getMessage()));
+                }
             }
-        } catch (Exception e) {
-            appendDebugLog("printer failed: " + e.getMessage());
-            if (showToast) showDialogMessage("打印失败", e.getMessage());
-        }
+        }, "BBKPrinterFinish");
+        finisher.start();
     }
 
     private void setPrinterButtonActive(boolean active) {
@@ -2772,6 +2779,7 @@ public final class MainActivity extends Activity {
 
     private static final class AudioOutput implements Runnable {
         private static final int AUDIO_CHUNK_SAMPLES = 960;
+        private static final int SB2K_AUDIO_CHUNK_SAMPLES = 480;
         private final MainActivity activity;
         private final int sampleRate = nativeAudioSampleRate();
         private final boolean stableSb2kMode;
@@ -2852,11 +2860,12 @@ public final class MainActivity extends Activity {
             audioTrack.play();
             long nextStatsAt = SystemClock.uptimeMillis() + 1000;
             while (active) {
-                int apu = nativeReadAudio(AUDIO_SOURCE_APU, apuBuffer, AUDIO_CHUNK_SAMPLES);
-                int speech = nativeReadAudio(AUDIO_SOURCE_LPC, speechBuffer, AUDIO_CHUNK_SAMPLES);
-                int dac = nativeReadAudio(AUDIO_SOURCE_DAC, dacBuffer, AUDIO_CHUNK_SAMPLES);
-                mixSb2k(apu, speech, dac);
-                writeFully(audioTrack, mixBuffer, AUDIO_CHUNK_SAMPLES);
+                int sampleCount = SB2K_AUDIO_CHUNK_SAMPLES;
+                int apu = nativeReadAudio(AUDIO_SOURCE_APU, apuBuffer, sampleCount);
+                int speech = nativeReadAudio(AUDIO_SOURCE_LPC, speechBuffer, sampleCount);
+                int dac = nativeReadAudio(AUDIO_SOURCE_DAC, dacBuffer, sampleCount);
+                mixSb2k(apu, speech, dac, sampleCount);
+                writeFully(audioTrack, mixBuffer, sampleCount);
 
                 long now = SystemClock.uptimeMillis();
                 if (activity.isDebugBuild() && now >= nextStatsAt) {
@@ -2904,8 +2913,8 @@ public final class MainActivity extends Activity {
             }
         }
 
-        private void mixSb2k(int apuSamples, int speechSamples, int dacSamples) {
-            for (int i = 0; i < AUDIO_CHUNK_SAMPLES; i++) {
+        private void mixSb2k(int apuSamples, int speechSamples, int dacSamples, int sampleCount) {
+            for (int i = 0; i < sampleCount; i++) {
                 int sample = 0;
                 if (i < apuSamples) sample += apuBuffer[i];
                 if (i < speechSamples) sample += speechBuffer[i];
@@ -3475,7 +3484,9 @@ public final class MainActivity extends Activity {
         private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream(128);
+        private final ByteArrayOutputStream rawData = new ByteArrayOutputStream(8192);
         private final int[] params = new int[8];
+        private final int[] scanParams = new int[3];
         private PdfDocument document;
         private PdfDocument.Page page;
         private Canvas pageCanvas;
@@ -3487,6 +3498,13 @@ public final class MainActivity extends Activity {
         private int paramCount;
         private int dataRemaining;
         private int skipRemaining;
+        private int scanState = STATE_IDLE;
+        private int scanEscCommand;
+        private int scanParamRemaining;
+        private int scanParamCount;
+        private int scanDataRemaining;
+        private int scanSkipRemaining;
+        private boolean scanMode24p;
         private boolean initialized;
         private boolean finishRequested;
         private boolean hasContent;
@@ -3525,7 +3543,8 @@ public final class MainActivity extends Activity {
                 int value = buffer[i + 1] & 0xFF;
                 if (type == PRINTER_EVENT_DATA) {
                     noteData(now);
-                    writeData(value);
+                    rawData.write(value);
+                    scanData(value);
                 }
             }
         }
@@ -3550,6 +3569,15 @@ public final class MainActivity extends Activity {
 
         File finish() throws Exception {
             finishRequested = false;
+            byte[] data = rawData.toByteArray();
+            if (data.length <= 0) {
+                closeDocument();
+                return null;
+            }
+            resetPrinterSettings();
+            for (byte value : data) {
+                writeData(value & 0xFF);
+            }
             flushText();
             if (state == STATE_DATA && dataRemaining > 0) {
                 appendDebugLog("printer finishing partial graphics: remain=" + dataRemaining
@@ -3564,10 +3592,6 @@ public final class MainActivity extends Activity {
                 state = STATE_IDLE;
                 paramRemaining = 0;
                 skipRemaining = 0;
-            }
-            if (receivedBytes <= 0) {
-                closeDocument();
-                return null;
             }
             if (document == null) {
                 ensureCanvas();
@@ -3587,6 +3611,94 @@ public final class MainActivity extends Activity {
                 closeDocument();
             }
             return outFile;
+        }
+
+        private void scanData(int value) {
+            if (scanState == STATE_DATA) {
+                scanDataRemaining--;
+                if (scanDataRemaining <= 0) scanState = STATE_IDLE;
+                return;
+            }
+            if (scanState == STATE_SKIP) {
+                scanSkipRemaining--;
+                if (scanSkipRemaining <= 0) scanState = STATE_IDLE;
+                return;
+            }
+            if (scanState == STATE_PARAM) {
+                if (scanParamCount < scanParams.length) {
+                    scanParams[scanParamCount++] = value;
+                }
+                scanParamRemaining--;
+                if (scanParamRemaining <= 0) {
+                    executeScanEscCommand();
+                }
+                return;
+            }
+            if (scanState == STATE_ESC) {
+                handleScanEscCommand(value);
+                return;
+            }
+            if (value == 0x0C) {
+                finishRequested = true;
+            } else if (value == 0x1B) {
+                scanState = STATE_ESC;
+            }
+        }
+
+        private void handleScanEscCommand(int value) {
+            scanEscCommand = value;
+            scanParamCount = 0;
+            switch (value) {
+                case 0x2A:
+                    scanParamRemaining = 3;
+                    scanState = STATE_PARAM;
+                    break;
+                case 0x4B:
+                case 0x4C:
+                case 0x59:
+                case 0x5A:
+                    scanParamRemaining = 2;
+                    scanState = STATE_PARAM;
+                    break;
+                case 0x33:
+                case 0x4A:
+                case 0x4E:
+                    scanParamRemaining = 1;
+                    scanState = STATE_PARAM;
+                    break;
+                case 0x43:
+                    scanParamRemaining = 1;
+                    scanState = STATE_PARAM;
+                    break;
+                case 0x28:
+                    scanSkipRemaining = 3;
+                    scanState = STATE_SKIP;
+                    break;
+                default:
+                    scanState = STATE_IDLE;
+                    break;
+            }
+        }
+
+        private void executeScanEscCommand() {
+            scanState = STATE_IDLE;
+            switch (scanEscCommand) {
+                case 0x2A:
+                    scanMode24p = is24PinGraphicsMode(scanParams[0]);
+                    scanDataRemaining = (scanParams[2] << 8) | scanParams[1];
+                    if (scanMode24p) scanDataRemaining *= 3;
+                    scanState = scanDataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                    break;
+                case 0x4B:
+                case 0x4C:
+                case 0x59:
+                case 0x5A:
+                    scanDataRemaining = (scanParams[1] << 8) | scanParams[0];
+                    scanState = scanDataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                    break;
+                default:
+                    break;
+            }
         }
 
         private void writeData(int value) {
@@ -3909,6 +4021,11 @@ public final class MainActivity extends Activity {
             if (commandLogBudget <= 0 || !isDebugBuild()) return;
             commandLogBudget--;
             appendDebugLog("printer " + message);
+        }
+
+        private boolean is24PinGraphicsMode(int mode) {
+            return mode == 32 || mode == 33 || mode == 38 || mode == 39 || mode == 40
+                    || (mode > 40);
         }
 
         private void applyDotDensity(int mode) {

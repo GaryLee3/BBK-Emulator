@@ -5,6 +5,8 @@
 #define SB2K_MOUSE_REPORT_INTERVAL (SB2K_MCLK_1_MS * 150)
 #define SB2K_DAC_PRE_BUF_SIZE 2048
 #define SB2K_DAC_FADE_THRESHOLD 512
+#define SB2K_DAC_PCM_BATCH 256
+#define SB2K_DAC_PCM_PENDING_MAX 512
 #define SB2K_DMA_MEM_SIZE (512 * 1024)
 #define SB2K_DMA_MEM_MASK (SB2K_DMA_MEM_SIZE - 1)
 
@@ -109,6 +111,8 @@ typedef struct {
 	int dac_on;
 	int dac_rate;
 	int dac_resample_accum;
+	short dac_pcm_pending[SB2K_DAC_PCM_PENDING_MAX];
+	int dac_pcm_pending_count;
 	SB2KDacPreProc dac_dpp;
 	int disk_access;
 	int speech_end;
@@ -768,6 +772,7 @@ void MAP171_SB2K_Reset(void)
 	thiz->dac_on = 0;
 	thiz->dac_rate = 48000;
 	thiz->dac_resample_accum = 0;
+	thiz->dac_pcm_pending_count = 0;
 	sb2k_dpp_init(&thiz->dac_dpp);
 	sb2k_dac_debug_reset();
 	thiz->disk_access = 0;
@@ -958,15 +963,32 @@ static void sb2k_open_dac(MapperSB2K* thiz)
 	thiz->dac_rate = sb2k_nearest_dac_rate(1662607 / div);
 	sb2k_dac_debug_record_open(thiz->dac_rate, div);
 	thiz->dac_resample_accum = 0;
+	thiz->dac_pcm_pending_count = 0;
 	sb2k_dpp_init(&thiz->dac_dpp);
 	thiz->dac_on = 1;
 	sys_dac_audio_open();
 }
 
+static void sb2k_flush_dac_pcm(MapperSB2K* thiz, int force)
+{
+	if (thiz->dac_pcm_pending_count <= 0) return;
+	if (!force && thiz->dac_pcm_pending_count < SB2K_DAC_PCM_BATCH) return;
+	sys_dac_audio_write(thiz->dac_pcm_pending, thiz->dac_pcm_pending_count);
+	thiz->dac_pcm_pending_count = 0;
+}
+
+static void sb2k_queue_dac_pcm(MapperSB2K* thiz, short sample)
+{
+	if (thiz->dac_pcm_pending_count >= SB2K_DAC_PCM_PENDING_MAX) {
+		sb2k_flush_dac_pcm(thiz, 1);
+	}
+	thiz->dac_pcm_pending[thiz->dac_pcm_pending_count++] = sample;
+	sb2k_flush_dac_pcm(thiz, 0);
+}
+
 static void sb2k_push_dac_output_byte(MapperSB2K* thiz, unsigned char data)
 {
 	short sample = ((short)data - 128) << 8;
-	short out[8];
 	int out_count;
 
 	if (thiz->dac_rate <= 0) {
@@ -979,13 +1001,8 @@ static void sb2k_push_dac_output_byte(MapperSB2K* thiz, unsigned char data)
 	if (out_count <= 0) return;
 	sb2k_dac_debug_record_output(data, out_count);
 
-	while (out_count > 0) {
-		int chunk = out_count > (int)(sizeof(out) / sizeof(out[0]))
-				? (int)(sizeof(out) / sizeof(out[0]))
-				: out_count;
-		for (int i = 0; i < chunk; ++i) out[i] = sample;
-		sys_dac_audio_write(out, chunk);
-		out_count -= chunk;
+	for (int i = 0; i < out_count; ++i) {
+		sb2k_queue_dac_pcm(thiz, sample);
 	}
 }
 
@@ -1016,6 +1033,7 @@ static void sb2k_close_dac(MapperSB2K* thiz)
 		sb2k_dac_debug_record_drain();
 		sb2k_push_dac_output_byte(thiz, out);
 	}
+	sb2k_flush_dac_pcm(thiz, 1);
 	thiz->dac_on = 0;
 	sys_dac_audio_drain();
 	sys_dac_audio_close();
@@ -1232,6 +1250,7 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 			thiz->dac_on = 0;
 			thiz->dac_rate = 48000;
 			thiz->dac_resample_accum = 0;
+			thiz->dac_pcm_pending_count = 0;
 			sb2k_dpp_init(&thiz->dac_dpp);
 			sb2k_dac_debug_reset();
 			sb2k_expad_reset(&thiz->expad);

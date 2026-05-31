@@ -355,6 +355,13 @@ typedef struct {
 	unsigned int mouse_data;
 	unsigned short init;
 	int read_trace_budget;
+	int vcd_mouse_clock;
+	unsigned char vcd_buttons;
+	int vcd_x;
+	int vcd_y;
+	unsigned char vcd_bits[27];
+	int vcd_bit_count;
+	int vcd_bit_pos;
 } YXMouse;
 
 #define YX_FDC_CMD_NONE -1
@@ -1935,9 +1942,19 @@ static int yx_mouse_take_axis(signed short* axis)
 	return raw;
 }
 
-static void yx_mouse_begin_frame(YXMouse* mouse)
+static void yx_mouse_begin_frame(YXMouse* mouse, int vcd_mode)
 {
 	mouse->read_times = 0;
+	if (vcd_mode) {
+		mouse->vcd_x = yx_mouse_take_axis(&mouse_delta_x);
+		mouse->vcd_y = yx_mouse_take_axis(&mouse_delta_y);
+		mouse->vcd_buttons = mouse_key;
+		if (mouse->vcd_x || mouse->vcd_y || mouse->last_buttons != mouse->vcd_buttons) {
+			YX_MOUSE_TRACE("YX VCD mouse sync f=%u pc=%04X buttons=%02X raw=%d,%d",
+					nes_frame_cnt, YX_CPU_PC(),
+					mouse->vcd_buttons, mouse->vcd_x, mouse->vcd_y);
+		}
+	}
 }
 
 static int yx_mouse_has_input(YXMouse* mouse)
@@ -2021,6 +2038,72 @@ static void yx_mouse_trace_read(YXMouse* mouse, unsigned char data)
 	(void)mouse;
 	(void)data;
 #endif
+}
+
+static void yx_mouse_vcd_add_bit(YXMouse* mouse, int bit)
+{
+	if (mouse->vcd_bit_count >= (int)(sizeof(mouse->vcd_bits) / sizeof(mouse->vcd_bits[0]))) return;
+	mouse->vcd_bits[mouse->vcd_bit_count++] = bit ? 1 : 0;
+}
+
+static void yx_mouse_vcd_add_byte(YXMouse* mouse, unsigned char data)
+{
+	yx_mouse_vcd_add_bit(mouse, 0);
+	for (int i = 0; i < 7; ++i) {
+		yx_mouse_vcd_add_bit(mouse, data & 0x40);
+		data <<= 1;
+	}
+	yx_mouse_vcd_add_bit(mouse, 1);
+}
+
+static void yx_mouse_vcd_load_packet(YXMouse* mouse)
+{
+	int raw_x = mouse->vcd_x;
+	int raw_y = mouse->vcd_y;
+	unsigned char x = (unsigned char)raw_x;
+	unsigned char y = (unsigned char)raw_y;
+	unsigned char buttons = mouse->vcd_buttons;
+	unsigned char header = (unsigned char)(
+			(buttons & 1 ? 0x60 : 0x40)
+			| (buttons & 2 ? 0x50 : 0x40)
+			| ((x >> 4) & 0x0C)
+			| ((y >> 6) & 0x03));
+	mouse->last_buttons = buttons;
+	mouse->vcd_bit_count = 0;
+	mouse->vcd_bit_pos = 0;
+	yx_mouse_vcd_add_byte(mouse, header);
+	yx_mouse_vcd_add_byte(mouse, y & 0x3F);
+	yx_mouse_vcd_add_byte(mouse, x & 0x3F);
+	mouse->read_trace_budget = 12;
+	YX_MOUSE_TRACE("YX VCD mouse packet f=%u pc=%04X buttons=%02X raw=%d,%d header=%02X",
+			nes_frame_cnt, YX_CPU_PC(), buttons, raw_x, raw_y, header);
+#ifdef BBK_ANDROID
+	bbk_android_note_mouse_requested();
+#endif
+}
+
+static int yx_mouse_vcd_write(YXMouse* mouse, unsigned char data)
+{
+	if (data == 0xFE || data == 0xFF) data &= 1;
+	if (!(data & 4) && !mouse->vcd_mouse_clock && (data & 1)) {
+		if (mouse->vcd_bit_pos >= mouse->vcd_bit_count) {
+			yx_mouse_vcd_load_packet(mouse);
+		} else {
+			mouse->vcd_bit_pos++;
+		}
+		mouse->vcd_mouse_clock = !!(data & 1);
+		return 1;
+	}
+	mouse->vcd_mouse_clock = !!(data & 1);
+	return 0;
+}
+
+static int yx_mouse_vcd_read(YXMouse* mouse, unsigned char* data)
+{
+	if (!mouse->vcd_mouse_clock || mouse->vcd_bit_pos >= mouse->vcd_bit_count) return 0;
+	*data = mouse->vcd_bits[mouse->vcd_bit_pos] ? 0x00 : 0x08;
+	yx_mouse_trace_read(mouse, *data);
+	return 1;
 }
 
 static int yx_mouse_read(YXMouse* mouse, unsigned char* data)
@@ -2434,7 +2517,7 @@ void MAP169_VSync(void)
 {
 	Mapper169* thiz = yx_ctx();
 	if (!thiz) return;
-	yx_mouse_begin_frame(&thiz->mouse);
+	yx_mouse_begin_frame(&thiz->mouse, thiz->vcd_mode);
 }
 
 void MAP169_PPUHook(uint16 addr)
@@ -2451,7 +2534,16 @@ int MAP169_Read401x(uint16 addr, uint8* data)
 {
 	Mapper169* thiz = yx_ctx();
 	if (!thiz || !data) return 0;
-	if (yx_vcd_media_loaded(thiz) && yx_cd_read(&thiz->cd, addr, data)) return 1;
+	if (yx_vcd_media_loaded(thiz)) {
+		unsigned char cd_data = 0;
+		unsigned char mouse_data = 0;
+		int cd_used = yx_cd_read(&thiz->cd, addr, &cd_data);
+		int mouse_used = yx_mouse_vcd_read(&thiz->mouse, &mouse_data);
+		if (cd_used || mouse_used) {
+			*data = (unsigned char)((cd_used ? cd_data : 0) | (mouse_used ? mouse_data : 0));
+			return 1;
+		}
+	}
 	if (yx_mouse_read(&thiz->mouse, data)) return 1;
 	return 0;
 }
@@ -2460,7 +2552,11 @@ int MAP169_Write401x(uint16 addr, uint8 data)
 {
 	Mapper169* thiz = yx_ctx();
 	if (!thiz || (addr != 0x4016 && addr != 0x4017)) return 0;
-	if (yx_vcd_media_loaded(thiz)) return yx_cd_write(&thiz->cd, addr, data);
+	if (yx_vcd_media_loaded(thiz)) {
+		int cd_used = yx_cd_write(&thiz->cd, addr, data);
+		if (addr == 0x4016) yx_mouse_vcd_write(&thiz->mouse, data);
+		return cd_used;
+	}
 	yx_mouse_write(&thiz->mouse, data);
 	return 0;
 }
