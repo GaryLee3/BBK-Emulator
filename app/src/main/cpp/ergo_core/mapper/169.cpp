@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 #include "nes_fdc.h"
 #include "LPC_PE_SYNTH.H"
@@ -448,7 +449,201 @@ typedef struct {
 	YXCD cd;
 	YXMouse mouse;
 	YXFDC fdc;
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+	unsigned char* exe_monitor_last_page3;
+	unsigned char exe_monitor_last_type3;
+	int exe_monitor_write_count;
+	int exe_monitor_min_offset;
+	int exe_monitor_max_offset;
+	int exe_monitor_log_budget;
+	int exe_monitor_signature_logged;
+	int exe_monitor_last_signature_len;
+	int exe_monitor_expected_span_logged;
+#endif
 } Mapper169;
+
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+#define YX_CAI_EXE_SIZE 6977
+static const unsigned char YX_CAI_EXE_SIGNATURE[] = {
+	0x4C, 0x25, 0x60, 0x20, 0xD4, 0xA3, 0xD0, 0xCB,
+	0xBC, 0xD3, 0xD4, 0xD8, 0x56, 0x31, 0x2E, 0x31
+};
+
+static void yx_exe_monitor_range_reset(Mapper169* thiz)
+{
+	if (!thiz) return;
+	thiz->exe_monitor_write_count = 0;
+	thiz->exe_monitor_min_offset = 0x2000;
+	thiz->exe_monitor_max_offset = -1;
+	thiz->exe_monitor_signature_logged = 0;
+	thiz->exe_monitor_last_signature_len = 0;
+	thiz->exe_monitor_expected_span_logged = 0;
+}
+
+static void yx_exe_monitor_reset(Mapper169* thiz)
+{
+	if (!thiz) return;
+	thiz->exe_monitor_last_page3 = 0;
+	thiz->exe_monitor_last_type3 = 0xFF;
+	thiz->exe_monitor_log_budget = 120;
+	yx_exe_monitor_range_reset(thiz);
+	sysprintf("YX EXE mon reset f=%u pc=%04X media=%s",
+			nes_frame_cnt, YX_CPU_PC(), g_ergo_sys_cfg.str);
+}
+
+static void yx_exe_monitor_page_desc(Mapper169* thiz, char* out, int out_size)
+{
+	uintptr_t ptr;
+	uintptr_t begin;
+	uintptr_t end;
+	const char* source = "unknown";
+	unsigned long offset = 0;
+	if (!out || out_size <= 0) return;
+	out[0] = 0;
+	if (!thiz || !thiz->cpu_page[3]) {
+		snprintf(out, (size_t)out_size, "null");
+		return;
+	}
+	ptr = (uintptr_t)thiz->cpu_page[3];
+	begin = (uintptr_t)thiz->prg_ram;
+	end = begin + sizeof(thiz->prg_ram);
+	if (ptr >= begin && ptr < end) {
+		source = "prg_ram";
+		offset = (unsigned long)(ptr - begin);
+	} else {
+		begin = (uintptr_t)thiz->sys_ram;
+		end = begin + sizeof(thiz->sys_ram);
+		if (ptr >= begin && ptr < end) {
+			source = "sys_ram";
+			offset = (unsigned long)(ptr - begin);
+		} else {
+			begin = (uintptr_t)thiz->chr_ram;
+			end = begin + sizeof(thiz->chr_ram);
+			if (ptr >= begin && ptr < end) {
+				source = "chr_ram";
+				offset = (unsigned long)(ptr - begin);
+			} else if (thiz->bios) {
+				begin = (uintptr_t)thiz->bios;
+				end = begin + (uintptr_t)thiz->bios_size;
+				if (ptr >= begin && ptr < end) {
+					source = "bios";
+					offset = (unsigned long)(ptr - begin);
+				}
+			}
+		}
+	}
+	snprintf(out, (size_t)out_size, "%s+%05lX %s",
+			source, offset, thiz->cpu_type[3] == YX_BANK_RAM ? "RAM" : "ROM");
+}
+
+static void yx_exe_monitor_head_hex(Mapper169* thiz, char* out, int out_size)
+{
+	int pos = 0;
+	if (!out || out_size <= 0) return;
+	out[0] = 0;
+	if (!thiz || !thiz->cpu_page[3]) return;
+	for (int i = 0; i < 64 && pos + 4 < out_size; ++i) {
+		pos += snprintf(out + pos, (size_t)(out_size - pos),
+				i == 0 ? "%02X" : " %02X", thiz->cpu_page[3][i]);
+	}
+}
+
+static void yx_exe_monitor_dump(Mapper169* thiz, const char* reason)
+{
+	char page_desc[80];
+	char head_hex[256];
+	int range_start;
+	int range_end;
+	if (!thiz || thiz->exe_monitor_log_budget <= 0) return;
+	thiz->exe_monitor_log_budget--;
+	yx_exe_monitor_page_desc(thiz, page_desc, sizeof(page_desc));
+	yx_exe_monitor_head_hex(thiz, head_hex, sizeof(head_hex));
+	range_start = thiz->exe_monitor_min_offset <= 0x1FFF
+			? 0x6000 + thiz->exe_monitor_min_offset : 0;
+	range_end = thiz->exe_monitor_max_offset >= 0
+			? 0x6000 + thiz->exe_monitor_max_offset : 0;
+	sysprintf("YX EXE mon %s f=%u pc=%04X writes=%d range=$%04X-$%04X page3=%s head64=%s",
+			reason ? reason : "dump", nes_frame_cnt, YX_CPU_PC(),
+			thiz->exe_monitor_write_count, range_start, range_end, page_desc, head_hex);
+}
+
+static int yx_exe_monitor_cai_prefix_len(Mapper169* thiz)
+{
+	int count = 0;
+	if (!thiz || !thiz->cpu_page[3]) return 0;
+	while (count < (int)sizeof(YX_CAI_EXE_SIGNATURE)
+			&& thiz->cpu_page[3][count] == YX_CAI_EXE_SIGNATURE[count]) {
+		count++;
+	}
+	return count;
+}
+
+static void yx_exe_monitor_page3_changed(Mapper169* thiz, int page)
+{
+	char page_desc[80];
+	if (!thiz || page != 3) return;
+	if (thiz->exe_monitor_last_page3 == thiz->cpu_page[3]
+			&& thiz->exe_monitor_last_type3 == thiz->cpu_type[3]) {
+		return;
+	}
+	thiz->exe_monitor_last_page3 = thiz->cpu_page[3];
+	thiz->exe_monitor_last_type3 = thiz->cpu_type[3];
+	yx_exe_monitor_range_reset(thiz);
+	if (thiz->exe_monitor_log_budget <= 0) return;
+	thiz->exe_monitor_log_budget--;
+	yx_exe_monitor_page_desc(thiz, page_desc, sizeof(page_desc));
+	sysprintf("YX EXE mon map $6000-$7FFF f=%u pc=%04X page3=%s",
+			nes_frame_cnt, YX_CPU_PC(), page_desc);
+}
+
+static void yx_exe_monitor_write(Mapper169* thiz, unsigned short addr, unsigned char data)
+{
+	int offset;
+	int prefix_len;
+	if (!thiz || !thiz->cpu_page[3] || thiz->cpu_type[3] != YX_BANK_RAM) return;
+	if (addr < 0x6000 || addr >= 0x8000) return;
+	offset = addr & 0x1FFF;
+	if (offset < thiz->exe_monitor_min_offset) thiz->exe_monitor_min_offset = offset;
+	if (offset > thiz->exe_monitor_max_offset) thiz->exe_monitor_max_offset = offset;
+	thiz->exe_monitor_write_count++;
+	if (thiz->exe_monitor_write_count <= 16 && thiz->exe_monitor_log_budget > 0) {
+		thiz->exe_monitor_log_budget--;
+		sysprintf("YX EXE mon W f=%u pc=%04X addr=%04X data=%02X writes=%d",
+				nes_frame_cnt, YX_CPU_PC(), addr, data, thiz->exe_monitor_write_count);
+	} else if ((thiz->exe_monitor_write_count & 0x1FF) == 0) {
+		yx_exe_monitor_dump(thiz, "progress");
+	}
+	if (offset < (int)sizeof(YX_CAI_EXE_SIGNATURE)) {
+		prefix_len = yx_exe_monitor_cai_prefix_len(thiz);
+		if (prefix_len > thiz->exe_monitor_last_signature_len
+				&& (prefix_len >= 4 || prefix_len == (int)sizeof(YX_CAI_EXE_SIGNATURE))) {
+			thiz->exe_monitor_last_signature_len = prefix_len;
+			if (prefix_len == (int)sizeof(YX_CAI_EXE_SIGNATURE)
+					&& !thiz->exe_monitor_signature_logged) {
+				thiz->exe_monitor_signature_logged = 1;
+				yx_exe_monitor_dump(thiz, "CAI.EXE signature matched at $6000");
+			} else if (thiz->exe_monitor_log_budget > 0) {
+				thiz->exe_monitor_log_budget--;
+				sysprintf("YX EXE mon CAI.EXE prefix f=%u pc=%04X len=%d/%d",
+						nes_frame_cnt, YX_CPU_PC(), prefix_len,
+						(int)sizeof(YX_CAI_EXE_SIGNATURE));
+			}
+		}
+	}
+	if (!thiz->exe_monitor_expected_span_logged
+			&& thiz->exe_monitor_signature_logged
+			&& thiz->exe_monitor_min_offset == 0
+			&& thiz->exe_monitor_max_offset >= YX_CAI_EXE_SIZE - 1) {
+		thiz->exe_monitor_expected_span_logged = 1;
+		yx_exe_monitor_dump(thiz, "CAI.EXE expected 6977-byte span reached");
+	}
+}
+
+#else
+#define yx_exe_monitor_reset(thiz) do {} while (0)
+#define yx_exe_monitor_page3_changed(thiz, page) do {} while (0)
+#define yx_exe_monitor_write(thiz, addr, data) do {} while (0)
+#endif
 
 static const unsigned char YX_CD_CMDS[][3] = {
 	{0x00, 1, 0x01},
@@ -574,6 +769,7 @@ static void yx_set_cpu_page(Mapper169* thiz, int page, unsigned char* mem, unsig
 	if (page < 0 || page >= 8) return;
 	thiz->cpu_page[page] = mem;
 	thiz->cpu_type[page] = type;
+	yx_exe_monitor_page3_changed(thiz, page);
 	switch (page) {
 		case 2: set_CPU_bank2_mem(mem); break;
 		case 3: set_CPU_bank3_mem(mem); break;
@@ -1246,7 +1442,7 @@ static void yx_fdc_end_command(YXFDC* fdc, int raise_irq, int count,
 	fdc->result_index = 0;
 	fdc->result_data_count = count;
 	fdc->phase = YX_FDC_PHASE_RESULT;
-	fdc->main_status = FDC_MS_BUSYRW;
+	fdc->main_status = FDC_MS_RQM | FDC_MS_DATA_IN;
 }
 
 static int yx_fdc_drive_ready(YXFDC* fdc)
@@ -1257,25 +1453,23 @@ static int yx_fdc_drive_ready(YXFDC* fdc)
 
 static void yx_fdc_finish_sector_result(YXFDC* fdc)
 {
-	int done_c = fdc->cylinder;
-	int done_h = fdc->head;
-	int done_r = fdc->record;
-	int c = done_c;
-	int h = done_h;
-	int r = done_r;
+	int c = fdc->cylinder;
+	int h = fdc->head;
+	int r = fdc->record;
 	int n = fdc->number;
 	yx_fdc_advance_chrn(fdc, &c, &h, &r);
 	YX_FDC_TRACE("YX FDC sector done f=%u pc=%04X cmd=%02X C=%d H=%d R=%d N=%d nextC=%d nextH=%d nextR=%d",
 			nes_frame_cnt, YX_CPU_PC(), fdc->active_cmd & 0xFF,
-			done_c, done_h, done_r, n, c, h, r);
+			fdc->cylinder, fdc->head, fdc->record, n, c, h, r);
 	fdc->cylinder = c;
 	fdc->head = h;
 	fdc->record = r;
 	fdc->number = n;
 	fdc->drive_cylinder = c;
-	yx_fdc_end_command(fdc, 1, 7, 0, 0,
-			(unsigned char)c, (unsigned char)h, (unsigned char)r,
-			(unsigned char)n, (unsigned char)r);
+	/* Match the YuXing/fanoble BIOS-compatible READ DATA result layout. */
+	yx_fdc_end_command(fdc, 1, 7, 0, 0, (unsigned char)c,
+			(unsigned char)h, (unsigned char)r, (unsigned char)n,
+			(unsigned char)r);
 }
 
 static int yx_fdc_next_sector(YXFDC* fdc)
@@ -1328,7 +1522,7 @@ static void yx_fdc_queue_result(YXFDC* fdc)
 		return;
 	}
 	fdc->latch = fdc->results[fdc->result_index++];
-	fdc->main_status = FDC_MS_BUSYRW | FDC_MS_RQM | FDC_MS_DATA_IN;
+	fdc->main_status = FDC_MS_RQM | FDC_MS_DATA_IN;
 }
 
 static void yx_fdc_queue_read_byte(YXFDC* fdc)
@@ -1341,7 +1535,7 @@ static void yx_fdc_queue_read_byte(YXFDC* fdc)
 	if (fdc->data_remaining <= 0 && !yx_fdc_next_sector(fdc)) return;
 	fdc->latch = fdc->data_ptr ? *fdc->data_ptr++ : 0;
 	fdc->data_remaining--;
-	fdc->main_status = FDC_MS_BUSYRW | FDC_MS_EXECUTION | FDC_MS_RQM | FDC_MS_DATA_IN;
+	fdc->main_status = FDC_MS_RQM | FDC_MS_DATA_IN;
 	fdc->sra |= YX_FDC_SRA_IRQ;
 }
 
@@ -1426,8 +1620,9 @@ static void yx_fdc_execute_command(YXFDC* fdc)
 		case FDC_CC_READ_DATA:
 			fdc->phase = YX_FDC_PHASE_READ;
 			fdc->data_mode = YX_FDC_MODE_READ;
-			fdc->main_status = FDC_MS_BUSYRW;
-			yx_fdc_queue_read_byte(fdc);
+			if (yx_fdc_next_sector(fdc)) {
+				fdc->main_status = FDC_MS_RQM | FDC_MS_DATA_IN;
+			}
 			break;
 		case FDC_CC_RECALIBRATE:
 			fdc->cylinder = 0;
@@ -1504,6 +1699,7 @@ static void yx_fdc_run(YXFDC* fdc)
 
 static unsigned char yx_fdc_read_status(YXFDC* fdc)
 {
+	int trace_status;
 	yx_fdc_run(fdc);
 	if (++fdc->status_poll_count > 20) {
 		fdc->main_status = FDC_MS_RQM;
@@ -1514,9 +1710,15 @@ static unsigned char yx_fdc_read_status(YXFDC* fdc)
 		yx_fdc_clear_command(fdc);
 		fdc->status_poll_count = 0;
 	}
-	YX_BOOT_TRACE("YX boot FDC R4304 f=%u pc=%04X st=%02X phase=%d cmd=%02X poll=%d",
-			nes_frame_cnt, YX_CPU_PC(), fdc->main_status, fdc->phase,
-			fdc->active_cmd & 0xFF, fdc->status_poll_count);
+	trace_status = fdc->phase != YX_FDC_PHASE_READ
+			|| fdc->data_remaining >= fdc->sector_size - 8
+			|| fdc->data_remaining < 8
+			|| fdc->status_poll_count > 1;
+	if (trace_status) {
+		YX_BOOT_TRACE("YX boot FDC R4304 f=%u pc=%04X st=%02X phase=%d cmd=%02X poll=%d",
+				nes_frame_cnt, YX_CPU_PC(), fdc->main_status, fdc->phase,
+				fdc->active_cmd & 0xFF, fdc->status_poll_count);
+	}
 	return fdc->main_status;
 }
 
@@ -1525,6 +1727,41 @@ static unsigned char yx_fdc_read_data(YXFDC* fdc)
 	unsigned char data = 0x00;
 	int trace_byte;
 	fdc->status_poll_count = 0;
+	if (fdc->phase == YX_FDC_PHASE_READ && (fdc->active_cmd & FDC_CC_MASK) == FDC_CC_READ_DATA) {
+		if (fdc->data_remaining <= 0 && !fdc->data_ptr && !yx_fdc_next_sector(fdc)) {
+			return 0;
+		}
+		if (fdc->data_remaining > 0 && fdc->data_ptr) {
+			data = *fdc->data_ptr++;
+			fdc->data_remaining--;
+			if (fdc->data_remaining <= 0) {
+				yx_fdc_finish_sector_result(fdc);
+			} else {
+				fdc->main_status = FDC_MS_RQM | FDC_MS_DATA_IN;
+			}
+		}
+		trace_byte = fdc->phase != YX_FDC_PHASE_READ
+				|| fdc->data_remaining >= fdc->sector_size - 8
+				|| fdc->data_remaining < 8;
+		if (trace_byte) {
+			YX_BOOT_TRACE("YX boot FDC R4305 f=%u pc=%04X data=%02X phase=%d cmd=%02X left=%d ri=%d/%d",
+					nes_frame_cnt, YX_CPU_PC(), data, fdc->phase, fdc->active_cmd & 0xFF,
+					fdc->data_remaining, fdc->result_index, fdc->result_count);
+		}
+		return data;
+	}
+	if (fdc->phase == YX_FDC_PHASE_RESULT && fdc->result_index < fdc->result_count) {
+		data = fdc->results[fdc->result_index++];
+		if (fdc->result_index >= fdc->result_count) {
+			yx_fdc_finish_command(fdc);
+		} else {
+			fdc->main_status = FDC_MS_RQM | FDC_MS_DATA_IN;
+		}
+		YX_BOOT_TRACE("YX boot FDC R4305 f=%u pc=%04X data=%02X phase=%d cmd=%02X left=%d ri=%d/%d",
+				nes_frame_cnt, YX_CPU_PC(), data, fdc->phase, fdc->active_cmd & 0xFF,
+				fdc->data_remaining, fdc->result_index, fdc->result_count);
+		return data;
+	}
 	yx_fdc_run(fdc);
 	if ((fdc->main_status & FDC_MS_RQM)
 			&& (fdc->main_status & FDC_MS_DATA_IN)
@@ -1904,6 +2141,7 @@ void MAP169_Reset(void)
 	yx_mouse_reset(&thiz->mouse);
 	yx_fdc_reset(&thiz->fdc);
 	FdcHardReset(&theFDC);
+	yx_exe_monitor_reset(thiz);
 	if (yx_setup_bin_mode(thiz)) return;
 	yx_set_vram8(thiz, 0);
 	yx_set_rom32(thiz, 0);
@@ -2005,6 +2243,7 @@ void MAP169_WriteLow(uint16 addr, uint8 data)
 	if (addr >= 0x6000 && addr < 0x8000 && thiz->cpu_page[3]
 			&& thiz->cpu_type[3] == YX_BANK_RAM) {
 		thiz->cpu_page[3][addr & 0x1FFF] = data;
+		yx_exe_monitor_write(thiz, addr, data);
 	}
 }
 
@@ -2026,17 +2265,16 @@ void MAP169_Write(uint16 addr, uint8 data)
 		if (thiz->yx_type == 1) {
 			thiz->reg[5] = data & 0x07;
 			yx_set_bank_cpu(thiz);
+			return;
 		} else if (thiz->cmd4800_6) {
 			thiz->reg[5] = data & thiz->pram_mask;
 			yx_set_bank_cpu(thiz);
+			return;
 		}
-	}
-	if (thiz->is_vcd && thiz->cmd5500_3 && thiz->cmd4800_6 && ((addr >> 14) & 3) == 2) {
-		thiz->reg[5] = data & thiz->pram_mask;
-		yx_set_bank_cpu(thiz);
 	}
 	if (page >= 0 && page < 8 && thiz->cpu_page[page] && thiz->cpu_type[page] == YX_BANK_RAM) {
 		thiz->cpu_page[page][addr & 0x1FFF] = data;
+		if (page == 3) yx_exe_monitor_write(thiz, addr, data);
 	}
 }
 

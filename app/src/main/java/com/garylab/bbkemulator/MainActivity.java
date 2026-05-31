@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -23,6 +24,8 @@ import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.provider.DocumentsContract;
+import android.provider.Settings;
 import android.text.method.LinkMovementMethod;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -67,6 +70,8 @@ import java.util.zip.ZipInputStream;
 public final class MainActivity extends Activity {
     private static final int REQUEST_OPEN_DISK = 1002;
     private static final int REQUEST_EXPORT_DEBUG_LOG = 1003;
+    private static final int REQUEST_MANAGE_STORAGE = 1004;
+    private static final int REQUEST_LEGACY_STORAGE = 1005;
     private static final long RENDER_DELAY_MS = 20;
     private static final long EMULATION_FRAME_NS = 20_000_000L;
     private static final float SB2K_REQUESTED_FRAME_RATE = 50f;
@@ -81,6 +86,7 @@ public final class MainActivity extends Activity {
     private static final long SB2K_AUDIO_PREROLL_POLL_MS = 5;
     private static final String TAG_AUDIO = "BBKAudio";
     private static final String APP_PUBLIC_ROOT = "6502-Emulator";
+    private static final String EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents";
     private static final String USER_DISK_ROOT = "user-disks";
     private static final String DEBUG_LOG_DIR = "debug-logs";
     private static final String DEBUG_LOG_FILE = "bbk-debug.log";
@@ -208,6 +214,7 @@ public final class MainActivity extends Activity {
     private String currentDiskPath;
     private String currentImageName;
     private File userImageRoot;
+    private boolean storagePermissionPromptShown;
     private int joypadMask;
     private int panelJoypadMask;
     private int hardwareJoypadMask;
@@ -334,6 +341,7 @@ public final class MainActivity extends Activity {
 
         showHome();
         handleLaunchIntent(getIntent());
+        promptForPublicStorageAccessIfNeeded();
     }
 
     private void showHome() {
@@ -677,6 +685,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        ensureUserImageDirectories();
         activityResumed = true;
         startEmulatorRuntime();
     }
@@ -787,6 +796,13 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQUEST_MANAGE_STORAGE) {
+            userImageRoot = null;
+            ensureUserImageDirectories();
+            appendDebugLog("manage storage returned: access=" + hasPublicStorageAccess()
+                    + " root=" + userImageRoot().getAbsolutePath());
+            return;
+        }
         if (requestCode != REQUEST_OPEN_DISK || resultCode != RESULT_OK || data == null) {
             return;
         }
@@ -800,6 +816,17 @@ public final class MainActivity extends Activity {
             appendDebugLog("import failed: " + e.getMessage());
             showDialogMessage("导入失败", e.getMessage());
         }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_LEGACY_STORAGE) return;
+        userImageRoot = null;
+        ensureUserImageDirectories();
+        boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        appendDebugLog("legacy storage permission result: granted=" + granted
+                + " root=" + userImageRoot().getAbsolutePath());
     }
 
     @Override
@@ -991,12 +1018,17 @@ public final class MainActivity extends Activity {
     }
 
     private void openExternalDiskPickerUnchecked() {
+        Uri initialUri = userImageInitialUri();
         appendDebugLog("open external disk picker: " + currentDevice.name
-                + " dir=" + userImageDir().getAbsolutePath());
+                + " dir=" + userImageDir().getAbsolutePath()
+                + " initialUri=" + initialUri);
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         intent.putExtra("android.content.extra.SHOW_ADVANCED", true);
+        if (initialUri != null) {
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri);
+        }
         startActivityForResult(intent, REQUEST_OPEN_DISK);
     }
 
@@ -1456,16 +1488,25 @@ public final class MainActivity extends Activity {
     }
 
     private void ensureUserImageDirectories() {
+        if (hasPublicStorageAccess()) {
+            File publicRoot = publicUserImageRoot();
+            if (userImageRoot == null || !publicRoot.equals(userImageRoot)) {
+                userImageRoot = null;
+            }
+        }
         File root = userImageRoot();
-        ensureDir(new File(root, BBK_PROFILE.userFolder));
-        ensureDir(new File(root, SB2K_PROFILE.userFolder));
-        ensureDir(new File(root, YUXING_VCD_PROFILE.userFolder));
+        boolean bbk = ensureDir(new File(root, BBK_PROFILE.userFolder));
+        boolean sb2k = ensureDir(new File(root, SB2K_PROFILE.userFolder));
+        boolean yx = ensureDir(new File(root, YUXING_VCD_PROFILE.userFolder));
+        appendDebugLog("ensure user image dirs: root=" + root.getAbsolutePath()
+                + " publicAccess=" + hasPublicStorageAccess()
+                + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx);
     }
 
     private File userImageRoot() {
         if (userImageRoot != null) return userImageRoot;
-        File publicRoot = new File(Environment.getExternalStorageDirectory(), APP_PUBLIC_ROOT);
-        if (ensureDir(publicRoot) && publicRoot.canWrite()) {
+        File publicRoot = publicUserImageRoot();
+        if (hasPublicStorageAccess() && ensureDir(publicRoot) && publicRoot.canWrite()) {
             userImageRoot = publicRoot;
             return userImageRoot;
         }
@@ -1478,6 +1519,54 @@ public final class MainActivity extends Activity {
         }
         ensureDir(userImageRoot);
         return userImageRoot;
+    }
+
+    private File publicUserImageRoot() {
+        return new File(Environment.getExternalStorageDirectory(), APP_PUBLIC_ROOT);
+    }
+
+    private boolean hasPublicStorageAccess() {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void promptForPublicStorageAccessIfNeeded() {
+        if (hasPublicStorageAccess() || storagePermissionPromptShown) return;
+        storagePermissionPromptShown = true;
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            new AlertDialog.Builder(this)
+                    .setTitle("需要存储目录权限")
+                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX，并让导入镜像时默认进入对应目录，需要授予“管理所有文件”权限。")
+                    .setPositiveButton("去授权", (dialog, which) -> openManageStorageSettings())
+                    .setNegativeButton("稍后", (dialog, which) ->
+                            appendDebugLog("manage storage permission postponed"))
+                    .show();
+        } else {
+            requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                    REQUEST_LEGACY_STORAGE);
+        }
+    }
+
+    private void openManageStorageSettings() {
+        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+        intent.setData(Uri.parse("package:" + getPackageName()));
+        try {
+            startActivityForResult(intent, REQUEST_MANAGE_STORAGE);
+        } catch (Exception e) {
+            Intent fallback = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+            startActivityForResult(fallback, REQUEST_MANAGE_STORAGE);
+        }
+    }
+
+    private Uri userImageInitialUri() {
+        File root = publicUserImageRoot();
+        File dir = new File(root, currentDevice.userFolder);
+        if (!hasPublicStorageAccess() || !dir.exists()) return null;
+        String docId = "primary:" + APP_PUBLIC_ROOT + "/" + currentDevice.userFolder;
+        return DocumentsContract.buildDocumentUri(EXTERNAL_STORAGE_AUTHORITY, docId);
     }
 
     private boolean ensureDir(File dir) {
