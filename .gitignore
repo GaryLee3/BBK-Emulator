@@ -25,8 +25,13 @@ Thumbs.db
 __pycache__/
 *.pyc
 
-# Local release signing material
-private/
+# Local release signing material. Keep real keys/passwords private, but track
+# the restore instructions and placeholder template for a consistent workflow.
+private/*
+!private/release-signing/
+private/release-signing/*
+!private/release-signing/README_FOR_NEW_COMPUTER_AI.md
+!private/release-signing/keystore.properties.example
 *.jks
 *.keystore
 keystore.properties

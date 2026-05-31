@@ -1,23 +1,25 @@
 # BBK Computer Android
 
-这是一个在 Android 手机上运行步步高学习机和小霸王 SB2K 学习机内容的 native emulator 工程。项目把早期 6502/NES 风格平台的 emulator core 接入 Android，提供画面、音频、软盘镜像、键盘、鼠标、手柄、磁盘保存和双机型启动界面。
+这是一个在 Android 手机上运行步步高学习机、小霸王 SB2K 学习机、裕兴98型学习机和裕兴 VCD 内容的 native emulator 工程。项目把早期 6502/NES 风格平台的 emulator core 接入 Android，提供画面、音频、软盘/光盘镜像、键盘、鼠标、手柄、磁盘保存和多机型启动界面。
 
 本文以当前 Android 项目为中心，说明现有代码实际做了什么、模块如何连接、后续维护时应注意哪些边界。
 
 ## 当前状态
 
-- 当前版本：`V1.0.1`。
-- 首页提供两个独立入口：`BBK Emulator` 和 `SB2K`。
+- 当前版本：`V1.0.2`。
+- 首页提供四个独立入口：`BBK Emulator`、`SB2K`、`裕兴98型学习机` 和 `裕兴VCD`。
 - BBK 使用 `assets/bbk-img-pack/`，内置 `bbk_bios10.nes` 和多张 `.IMG` / `.img` 镜像。
 - SB2K 使用 `assets/sb2k-img-pack/`，内置 `SB2K_BIOS.NES` 和多张 `.ima` 镜像。
+- 裕兴98型学习机使用 `assets/yuxing-98-pack/`，内置 `YX98.NES` 和 `.img` / `.ima` 镜像。
+- 裕兴 VCD 使用 `assets/yuxing-vcd-player-pack/`，内置 `YuxingVCD315.NES`；用户 `.bin` 镜像作为 VCD media 导入。
 - 首次进入机型时显示说明弹窗，不再提供 `仅启动 BIOS`、`选择内置磁盘`、`外部磁盘` 三个启动按钮。
 - `DISK` 是当前唯一镜像入口：可列出内置镜像，也可导入和管理用户从手机中选择的镜像。
 - 用户导入镜像会复制到 app-private storage，源文件删除后不影响后续使用。
 - 已移除独立 `ROM` 按钮；`.nes` 镜像仍可通过 `DISK` 导入，但禁止导入已知 BBK/SB2K BIOS 文件。
 - 当前运行镜像名显示在模拟画面窗口正上方居中位置。
-- native 层支持 machine 参数，BBK 和 SB2K 可以在同一个 APK 中切换。
+- native 层支持 machine 参数，BBK、SB2K、裕兴98和裕兴 VCD 可以在同一个 APK 中切换。
 - 切换机型或返回首页时会停止模拟线程、停止音频线程、清空输入状态，并 native unload 当前 core。
-- 支持 mapper 171、FDC、键盘矩阵、鼠标、LPC D6 speech synth。
+- 支持 mapper 169 / 171、FDC、裕兴 VCDReader、键盘矩阵、鼠标、LPC D6 speech synth。
 - BBK 音频混合 APU + LPC。
 - SB2K 音频混合 APU + LPC + DAC，并带有独立的音频预缓冲和调度路径。
 - 支持磁盘 dirty tracking、保存按钮、切盘/返回前保存提示。
@@ -26,7 +28,8 @@
 - BBK 鼠标移动和鼠标点击已拆开：拖动只发送位移，左/中/右键由虚拟鼠标按钮发送。
 - SB2K 部分 NES 游戏花屏问题已定位并修复，019、021 等镜像可进入游戏画面，游戏态标准 NES 手柄端口已恢复。
 - SB2K LPC 语音炸音问题已定位并修复：LPC 解码 EOS 与硬件播放完成状态已分离，`0x4302` 不再在 PCM 尚未播放完时过早返回结束状态。
-- Debug 版本保留日志导出入口和 SB2K 诊断盘，便于后续继续分析兼容性问题。
+- 裕兴98快速调盘、裕兴 VCD DZ.BIN、FILE0001.BIN 等场景已通过用户实机验证。
+- Debug 版本保留日志导出入口、SB2K 诊断盘、裕兴 Mapper169/VCDReader 诊断日志，便于后续继续分析兼容性问题。
 
 ## 支持机型
 
@@ -34,15 +37,17 @@
 | --- | ---: | --- | --- | --- | --- |
 | BBK Emulator | `0` | `assets/bbk-img-pack/` | `bbk_bios10.nes` | `.IMG`, `.img` | 步步高软驱一号相关软件 |
 | SB2K | `1` | `assets/sb2k-img-pack/` | `SB2K_BIOS.NES` | `.ima` | 小霸王 SB2K 学习机相关软件 |
+| 裕兴98型学习机 | `2` | `assets/yuxing-98-pack/` | `YX98.NES` | `.img`, `.ima` | 裕兴98/F 软盘学习机软件 |
+| 裕兴VCD | `3` | `assets/yuxing-vcd-player-pack/` | `YuxingVCD315.NES` | `.bin` | 裕兴 VCD 光盘镜像，BIN 作为 VCD media 导入 |
 
-两个入口共用 Android UI 框架、JNI bridge 和大部分 emulator core，但机型参数、BIOS、资产目录、音频策略、键盘布局、SB2K 扩展外设逻辑是分开的。维护时不要把 BBK 和 SB2K 的输入映射混为一谈。
+四个入口共用 Android UI 框架、JNI bridge 和大部分 emulator core，但机型参数、BIOS、资产目录、音频策略、键盘布局、Mapper 分支和外设逻辑是分开的。维护时不要把 BBK、SB2K、裕兴98和裕兴 VCD 的输入映射、镜像路由或 BIOS 资产混为一谈。
 
 ## 版本号规划
 
 当前发版版本：
 
-- `versionName`: `1.0.1`
-- `versionCode`: `10001`
+- `versionName`: `1.0.2`
+- `versionCode`: `10002`
 
 后续发版建议采用语义化显示版本和递增整数版本码：
 
@@ -79,16 +84,18 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
 - VNES PPU core
 - NES APU core
 - mapper framework
-- mapper 0 / 171
+- mapper 0 / 169 / 171
 - FDC soft-disk image layer
+- YuXing VCD media reader
 - LPC D6 speech synth
 - native PCM ring buffers
 
 ### 数据格式
 
-- `.nes`：iNES ROM。BBK 和 SB2K 的 BIOS 都以 ROM 形式加载。
+- `.nes`：iNES ROM。BBK、SB2K、裕兴98和裕兴 VCD 的 BIOS 都以 ROM 形式加载。
 - `.IMG` / `.img` / `.IMA`：软盘镜像，由 BIOS 和软件通过 FDC 访问。
 - `.imz`：压缩软盘镜像，Android 层会解压首个文件为 `.img` 后再加载。
+- `.bin`：裕兴 VCD 光盘镜像。裕兴 VCD 入口导入 `.bin` 时保持 `YuxingVCD315.NES` BIOS，BIN 作为 VCD media 传给 native，不作为普通 ROM 直接启动。
 - PCM：48 kHz、mono、signed 16-bit。
 - framebuffer：native 侧生成 ARGB8888，Java 侧写入 `Bitmap`。
 
@@ -155,9 +162,14 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
 │           │   ├── bbk-img-pack/
 │           │   │   ├── bbk_bios10.nes
 │           │   │   └── *.IMG / *.img
-│           │   └── sb2k-img-pack/
-│           │       ├── SB2K_BIOS.NES
-│           │       └── *.ima
+│           │   ├── sb2k-img-pack/
+│           │   │   ├── SB2K_BIOS.NES
+│           │   │   └── *.ima
+│           │   ├── yuxing-98-pack/
+│           │   │   ├── YX98.NES
+│           │   │   └── *.img / *.ima
+│           │   └── yuxing-vcd-player-pack/
+│           │       └── YuxingVCD315.NES
 │           ├── cpp/
 │           │   ├── CMakeLists.txt
 │           │   ├── native_bridge.cpp
@@ -170,6 +182,7 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
 │           │       ├── nes_fdc.c
 │           │       ├── nes_mapper.c
 │           │       ├── nes_joy.c
+│           │       ├── mapper/169.cpp
 │           │       ├── mapper/171.cpp
 │           │       ├── mapper/171_sb2k.inc
 │           │       ├── LPC_D6_SYNTH.C
@@ -182,7 +195,9 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
     ├── porting_plan.md
     ├── sb2k-flower-screen-postmortem.md
     ├── sb2k-flower-screen-postmortem.docx
-    └── sb2k-flower-screen-postmortem.pdf
+    ├── sb2k-flower-screen-postmortem.pdf
+    ├── YX98-快速调盘重启问题技术复盘.docx
+    └── 裕兴VCD-DZ灰屏问题技术复盘.docx
 ```
 
 ## 启动流程
@@ -192,7 +207,7 @@ Android 端不直接解析软盘里的应用，也不把学习机软件转换成
 ```text
 MainActivity
   -> showHome()
-  -> 选择 BBK Emulator 或 SB2K
+  -> 选择 BBK Emulator / SB2K / 裕兴98型学习机 / 裕兴VCD
   -> showDeviceEmulator(profile, true)
   -> showLauncher()
   -> 点击 DISK
@@ -222,10 +237,12 @@ nativeUnload()
 
 ### 首页
 
-首页显示两个入口：
+首页显示四个入口：
 
 - `BBK Emulator`
 - `SB2K`
+- `裕兴98型学习机`
+- `裕兴VCD`
 
 点击入口后进入统一的 emulator UI，但底层会切换 `DeviceProfile`。
 
@@ -247,7 +264,7 @@ nativeUnload()
 
 应用固定竖屏，使用 `WindowInsets` 和 `DisplayCutout` 处理挖孔、摄像头、底部导航条和圆角屏。模拟画面通过 `EmulatorView` 显示，底部输入面板通过 `GamepadView` 绘制。
 
-BBK 使用 handler 每 20 ms 刷新画面和指示灯。SB2K 使用 `Choreographer` 只在 native frame serial 变化时刷新画面，并降低指示灯/dirty 状态查询频率。
+BBK、裕兴98和裕兴 VCD 使用 handler 每 20 ms 刷新画面和指示灯。SB2K 使用 `Choreographer` 只在 native frame serial 变化时刷新画面，并降低指示灯/dirty 状态查询频率。
 
 ## 软盘和文件
 
@@ -258,6 +275,8 @@ BBK 使用 handler 每 20 ms 刷新画面和指示灯。SB2K 使用 `Choreograph
 ```text
 BBK:  app/src/main/assets/bbk-img-pack/
 SB2K: app/src/main/assets/sb2k-img-pack/
+YX98: app/src/main/assets/yuxing-98-pack/
+VCD:  app/src/main/assets/yuxing-vcd-player-pack/
 ```
 
 只列出以下格式：
@@ -266,7 +285,10 @@ SB2K: app/src/main/assets/sb2k-img-pack/
 .img
 .ima
 .imz
+.bin
 ```
+
+裕兴 VCD 入口只接受 `.bin` 用户镜像；其他机型接受 `.nes`、`.img`、`.ima`、`.imz`。
 
 选择内置镜像后，Java 层会把 BIOS 和磁盘复制到 app-private storage：
 
@@ -284,12 +306,13 @@ native core 只接收普通文件路径，不直接读取 APK asset。
 files/user-disks/<assetDir>/
 ```
 
-其中 `<assetDir>` 对应当前机型，例如 `bbk-img-pack` 或 `sb2k-img-pack`。复制完成后再把路径传给 native。这样可以避开 scoped storage 对 native 文件访问的限制，也能保证用户删除手机上的源文件后，已经导入的镜像仍可继续使用。
+其中 `<assetDir>` 对应当前机型，例如 `bbk-img-pack`、`sb2k-img-pack`、`yuxing-98-pack` 或 `yuxing-vcd-player-pack`。复制完成后再把路径传给 native。这样可以避开 scoped storage 对 native 文件访问的限制，也能保证用户删除手机上的源文件后，已经导入的镜像仍可继续使用。
 
 导入规则：
 
 - 支持 `.nes`、`.img`、`.ima`、`.imz`。
 - `.nes` 如果是 iNES ROM，会按 ROM 路径加载；`.img` / `.ima` / `.imz` 会按磁盘镜像加载并配合当前机型 BIOS。
+- 裕兴 VCD 入口仅支持 `.bin`；导入后固定使用 `YuxingVCD315.NES` 启动，`.bin` 作为 VCD media 交给 Mapper169/VCDReader。
 - 用户导入文件名如果与内置镜像或已导入镜像冲突，会弹窗提示并拒绝导入，要求用户先改名。
 - 已知 BBK/SB2K BIOS 文件不允许作为用户镜像导入。
 - `管理已导入镜像...` 可删除用户导入的镜像，不影响 APK 内置镜像。
@@ -387,6 +410,23 @@ app/src/main/cpp/ergo_core/mapper/171_sb2k.inc
 - 磁盘访问状态。
 
 `171_sb2k.inc` 是 SB2K 独立分支。SB2K 的键盘扫描、鼠标协议和 DAC 逻辑不要和 BBK 的 `nes_joy.c` 鼠标逻辑混合处理。
+
+### Mapper 169
+
+关键文件：
+
+```text
+app/src/main/cpp/ergo_core/mapper/169.cpp
+```
+
+`169.cpp` 是裕兴98和裕兴 VCD 的核心兼容层。它负责：
+
+- 裕兴98软驱/FDC 读写、快速调盘和 `$6000-$7FFF` 程序装载监视。
+- 裕兴键盘、鼠标、Mapper169 PRG/CHR/VRAM bank 切换。
+- 裕兴 VCD `YuxingVCD315.NES` BIOS 状态、`0x5002` VCD 模式判断和 `.bin` media 读取。
+- VCDReader 的 `4016/4017/4207` 命令、数据和键盘握手。
+
+裕兴 VCD 的 `.bin` 导入要保持 BIOS+media 路径：Android 层传入 `romPath=YuxingVCD315.NES`、`diskPath=<用户BIN>`，native 层由 Mapper169 加载 VCD media。不要把普通用户导入的 DZ.BIN 这类文件直接当 CDV ROM 启动，否则会偏离 PC 版在 VCD BIOS 下的导入行为。
 
 ### FDC
 
@@ -523,6 +563,7 @@ Debug 版本保留低噪声诊断能力：
 - native `sysprintf()` 关键日志会写入 Debug 日志。
 - `nativeDebugStats()` 会输出 `apu/lpc/dac` ring buffer、AudioTrack underrun、`lpc_fifo{eos,end}` 和 `sb2k_lpc` 状态端口统计，用于继续诊断 LPC、DAC、APU 混音和外设状态问题。
 - Debug assets 保留 SB2K 诊断盘，用于定位 PPU、CHR、IRQ、PRG bank、RAM boot 等问题。
+- 裕兴 VCD Debug 日志会记录 VCDReader `cmd15/cmdA5`、`4016/4017` 和 PPU 状态，便于继续定位灰屏、黑屏或光盘 media 握手问题；这些日志不进入 Release。
 
 已完成的 SB2K 花屏专项复盘见：
 
@@ -533,6 +574,11 @@ Debug 版本保留低噪声诊断能力：
 已完成的 SB2K LPC 语音专项复盘见：
 
 - [SB2K LPC 语音炸音问题专项技术复盘 Word](docs/SB2K-LPC语音炸音问题专项技术复盘.docx)
+
+已完成的裕兴专项复盘见：
+
+- [YX98 快速调盘重启问题技术复盘 Word](docs/YX98-快速调盘重启问题技术复盘.docx)
+- [裕兴 VCD DZ 灰屏问题技术复盘 Word](docs/裕兴VCD-DZ灰屏问题技术复盘.docx)
 
 ## 构建和安装
 
@@ -555,6 +601,7 @@ APK 输出：
 
 ```text
 app/build/outputs/apk/debug/app-debug.apk
+app/build/outputs/apk/release/app-release.apk
 ```
 
 安装：
@@ -575,12 +622,37 @@ adb shell am start -n com.garylab.bbkemulator/.MainActivity
 adb logcat -d -t 200 --pid=$(adb shell pidof -s com.garylab.bbkemulator)
 ```
 
+### Release 签名
+
+Release 签名配置由 `app/build.gradle` 读取：
+
+```text
+private/release-signing/keystore.properties
+```
+
+本仓库只跟踪恢复说明和模板：
+
+```text
+private/release-signing/README_FOR_NEW_COMPUTER_AI.md
+private/release-signing/keystore.properties.example
+```
+
+真实 `bbk-release.jks` 和真实 `keystore.properties` 必须保持本地私有，不提交到 Git。新机器上使用用户保存的 `bbk-release-signing-transfer-YYYYMMDD.zip` 在仓库根目录解压，保持 `private/release-signing/` 相对路径不变，然后运行 `./gradlew assembleRelease`。构建完成后建议执行：
+
+```bash
+JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' \
+  /Users/liguangyu/Library/Android/sdk/build-tools/36.0.0/apksigner verify --verbose \
+  app/build/outputs/apk/release/app-release.apk
+```
+
 ## 开发注意事项
 
 - 不要让 UI thread 驱动模拟速度。`nativeStepFrame()` 应留在模拟线程。
 - 不要直接把 APK asset 路径传给 native。先复制到 app-private storage。
 - 不要用 Android TTS 替代 LPC 语音。项目需要复刻原软件的 LPC 数据和时序。
 - 不要混用 BBK 和 SB2K 输入方案。Java 键盘布局、native mapper 分支、鼠标协议都要按机型区分。
+- 不要混用裕兴98和裕兴 VCD 资产或变量命名。裕兴98使用 `YX98.NES`、`yuxing-98-pack`、`YX` 目录；裕兴 VCD 使用 `YuxingVCD315.NES`、`yuxing-vcd-player-pack`、`YX-VCD` 目录。
+- 裕兴 VCD 用户 `.bin` 导入应走 BIOS+media，不要默认 direct CDV ROM。特殊 direct/spbin 场景如果未来需要支持，应新增明确入口或白名单。
 - 切换机型前必须停模拟线程、停音频线程、清输入、native unload。
 - APU、LPC、DAC 最终应共享一个 Android 输出时钟，避免多 AudioTrack 不同步。
 - SB2K LPC 结束位必须以“播放缓冲排空”为准，不能直接把解码器 EOS 暴露给 `0x4302` 状态端口。
@@ -595,23 +667,30 @@ adb logcat -d -t 200 --pid=$(adb shell pidof -s com.garylab.bbkemulator)
 - APK 能安装并进入首页。
 - BBK 入口能打开说明弹窗并进入模拟器界面。
 - SB2K 入口能打开说明弹窗并进入模拟器界面。
+- 裕兴98型学习机入口能打开说明弹窗并进入模拟器界面。
+- 裕兴 VCD 入口能进入 `YuxingVCD315.NES` BIOS 欢迎界面等待。
 - 说明弹窗不再显示 `选择内置磁盘`、`外部磁盘`、`仅启动 BIOS` 三个按钮。
 - BBK 内置磁盘列表来自 `bbk-img-pack`。
 - SB2K 内置磁盘列表来自 `sb2k-img-pack`。
+- 裕兴98内置镜像列表来自 `yuxing-98-pack`。
+- 裕兴 VCD 用户导入目录为 `/sdcard/6502-Emulator/YX-VCD`，只接受 `.bin`。
 - `DISK` 菜单首位显示 `导入手机镜像...` 和 `管理已导入镜像...`。
 - 导入镜像保存到 `files/user-disks/<assetDir>/`，源文件删除后仍可加载。
 - 同名镜像冲突会拒绝导入并提示用户改名。
 - 已知 BBK/SB2K BIOS 不允许作为用户镜像导入。
+- 裕兴98快速调盘可运行已验证镜像，不回到启动动画。
+- 裕兴 VCD 导入 DZ.BIN、FILE0001.BIN 后可运行。
 - `.imz` 能解压并加载。
-- 切换 BBK/SB2K 不残留上一台机器画面或音频。
+- 切换 BBK/SB2K/裕兴98/裕兴 VCD 不残留上一台机器画面或音频。
 - 当前镜像名显示在模拟画面窗口正上方。
 - 磁盘 dirty 后保存按钮可见，保存后 dirty 清除。
 - BBK 鼠标移动不会自动左键点击。
 - 虚拟鼠标按钮能发送左/中/右键。
-- BBK 和 SB2K 虚拟键盘都能独立显示正确布局。
+- BBK、SB2K、裕兴98和裕兴 VCD 虚拟键盘都能独立显示正确布局。
 - SB2K 019、021 等 NES 游戏镜像可进入游戏画面。
 - SB2K 游戏态虚拟手柄和 USB/蓝牙手柄可用。
 - Debug 版本日志入口可打开并导出日志。
+- Release APK 使用本地 `private/release-signing` 签名材料打包，并通过 `apksigner verify`。
 - APU 背景音乐连续。
 - LPC 语音场景有输出。
 - SB2K 连续 LPC 语音场景无中段炸音，Debug 日志中 `lpc_fifo` 的 `end` 不应早于 speech PCM ring buffer 排空。
@@ -620,7 +699,7 @@ adb logcat -d -t 200 --pid=$(adb shell pidof -s com.garylab.bbkemulator)
 
 ## 后续方向
 
-- 为 BBK 和 SB2K 分别建立镜像兼容性表。
+- 为 BBK、SB2K、裕兴98和裕兴 VCD 分别建立镜像兼容性表。
 - 持续补充 SB2K NES 游戏兼容性记录，优先覆盖 019、021 之外的游戏镜像。
 - 继续完善 SB2K LPC/DAC 听感和 underrun 数据记录。
 - 评估把 Java mixer 迁移到 native mixer、AAudio 或 Oboe。

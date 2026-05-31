@@ -153,22 +153,33 @@ int g_next_handle = 1;
 
 constexpr int kFrameWidth = NES_DW;
 constexpr int kFrameHeight = NES_DH;
-constexpr int kScanLineNmi = 291;
-constexpr int kScanLineTotal = 312;
-constexpr int kHDrawCycles = 1028;
-constexpr int kHBlankCycles = 338;
-constexpr int kScanlineEndCycles = 2;
 constexpr int kFetchCycles = 8;
 constexpr int kAudioSourceApu = 0;
 constexpr int kAudioSourceSpeech = 1;
 constexpr int kAudioSourceDac = 2;
 constexpr int kAudioCapacity = APU_SAMPLE_RATE * 2;
+constexpr int kMachineBbk = 0;
+constexpr int kMachineYuxing98 = 2;
+constexpr int kMachineYuxingVcdPlayer = 3;
+
+struct VideoTiming {
+    const char* name;
+    int scan_line_nmi;
+    int scan_line_total;
+    int h_draw_cycles;
+    int h_blank_cycles;
+    int scanline_end_cycles;
+};
+
+constexpr VideoTiming kDendyTiming = {"dendy", 291, 312, 1028, 338, 2};
+constexpr VideoTiming kNtscTiming = {"ntsc", 241, 262, 1024, 340, 4};
 
 std::mutex g_core_mutex;
 bool g_core_loaded = false;
 bool g_mapper_initialized = false;
 std::string g_last_error = "No ROM loaded.";
 uint32_t g_frame_argb[kFrameWidth * kFrameHeight] = {};
+VideoTiming g_video_timing = kDendyTiming;
 
 struct AudioRing {
     std::mutex mutex;
@@ -206,6 +217,16 @@ AudioRing* audio_ring_for_source(int source) {
     if (source == kAudioSourceSpeech) return &g_speech_audio;
     if (source == kAudioSourceDac) return &g_dac_audio;
     return nullptr;
+}
+
+bool is_yuxing_vcd_direct_bin_machine() {
+    return bbk_android_machine_type == kMachineYuxingVcdPlayer;
+}
+
+bool should_report_mouse_request() {
+    return bbk_android_machine_type == kMachineBbk
+            || bbk_android_machine_type == kMachineYuxing98
+            || bbk_android_machine_type == kMachineYuxingVcdPlayer;
 }
 
 void audio_flush(AudioRing& ring) {
@@ -347,7 +368,27 @@ void prepare_frame() {
     VPPU_SetScreenPtr(VPPU_FB, nullptr);
 }
 
+void set_video_timing(bool direct_yuxing_cdv_bin) {
+    g_video_timing = direct_yuxing_cdv_bin ? kNtscTiming : kDendyTiming;
+}
+
 #if defined(BBK_ANDROID) && !defined(NDEBUG)
+void trace_video_timing(bool direct_yuxing_cdv_bin) {
+    char line[192];
+    std::snprintf(
+            line,
+            sizeof(line),
+            "YX video timing=%s direct_cdv=%d total=%d nmi=%d hdraw=%d hblank=%d end=%d\n",
+            g_video_timing.name,
+            direct_yuxing_cdv_bin ? 1 : 0,
+            g_video_timing.scan_line_total,
+            g_video_timing.scan_line_nmi,
+            g_video_timing.h_draw_cycles,
+            g_video_timing.h_blank_cycles,
+            g_video_timing.scanline_end_cycles);
+    bbk_android_debug_log_write(line);
+}
+
 void trace_frame_top_rows() {
     static long long trace_frame = 0;
     trace_frame++;
@@ -392,7 +433,37 @@ void trace_frame_top_rows() {
             row0_row1_equal ? 1 : 0,
             row1_row2_equal ? 1 : 0);
     bbk_android_debug_log_write(line);
+
+    if (bbk_android_machine_type == kMachineYuxingVcdPlayer) {
+        BYTE reg2000 = 0;
+        BYTE reg2001 = 0;
+        BYTE reg2002 = 0;
+        BYTE reg2003 = 0;
+        WORD loopy_v = 0;
+        WORD loopy_t = 0;
+        WORD loopy_x = 0;
+        VPPU_GetStdDebugState(&reg2000, &reg2001, &reg2002, &reg2003,
+                &loopy_v, &loopy_t, &loopy_x);
+        char ppu_line[192];
+        std::snprintf(
+                ppu_line,
+                sizeof(ppu_line),
+                "FRAME ppu_state: machine=%d frame=%lld p2000=%02X p2001=%02X p2002=%02X p2003=%02X v=%04X t=%04X x=%04X bg=%02X\n",
+                bbk_android_machine_type,
+                trace_frame,
+                reg2000,
+                reg2001,
+                reg2002,
+                reg2003,
+                loopy_v,
+                loopy_t,
+                loopy_x,
+                VPPU_GetBGCOLOR());
+        bbk_android_debug_log_write(ppu_line);
+    }
 }
+#else
+void trace_video_timing(bool) {}
 #endif
 
 void commit_frame() {
@@ -633,18 +704,19 @@ int emulation_cpu(int clocks_to_run) {
 }
 
 void emulate_frame(bool draw) {
+    const VideoTiming timing = g_video_timing;
     for (int scanline = 0;; ++scanline) {
         NES_scanline = scanline;
         VPPU_SetRenderScanline(scanline);
 
         if (scanline == 0) {
-            emulation_cpu(kHDrawCycles);
+            emulation_cpu(timing.h_draw_cycles);
             VPPU_FrameStart();
             VPPU_ScanlineNext();
             NES_Mapper->HSync(scanline);
             emulation_cpu(kFetchCycles * 32);
             VPPU_ScanlineStart();
-            emulation_cpu(kFetchCycles * 10 + kScanlineEndCycles);
+            emulation_cpu(kFetchCycles * 10 + timing.scanline_end_cycles);
         } else if (scanline < 240) {
             if (draw || VPPU_IsSprite0(scanline)) {
                 VPPU_Scanline(scanline, TRUE, FALSE);
@@ -652,34 +724,34 @@ void emulate_frame(bool draw) {
                 VPPU_DummyScanline(scanline);
             }
 
-            emulation_cpu(kHDrawCycles);
+            emulation_cpu(timing.h_draw_cycles);
             VPPU_ScanlineNext();
             NES_Mapper->HSync(scanline);
             emulation_cpu(kFetchCycles * 32);
             VPPU_ScanlineStart();
-            emulation_cpu(kFetchCycles * 10 + kScanlineEndCycles);
+            emulation_cpu(kFetchCycles * 10 + timing.scanline_end_cycles);
         } else if (scanline == 240) {
             NES_Mapper->VSync();
-            emulation_cpu(kHDrawCycles);
+            emulation_cpu(timing.h_draw_cycles);
             NES_Mapper->HSync(scanline);
-            emulation_cpu(kHBlankCycles);
-        } else if (scanline <= kScanLineTotal - 1) {
-            if (scanline == kScanLineTotal - 1) {
+            emulation_cpu(timing.h_blank_cycles);
+        } else if (scanline <= timing.scan_line_total - 1) {
+            if (scanline == timing.scan_line_total - 1) {
                 VPPU_VBlankEnd();
             }
 
-            if (scanline == kScanLineNmi) {
+            if (scanline == timing.scan_line_nmi) {
                 VPPU_VBlankStart();
                 if (VPPU_IsNMIEnabled()) {
                     cpu6502_nmi();
                 }
             }
 
-            emulation_cpu(kHDrawCycles);
+            emulation_cpu(timing.h_draw_cycles);
             NES_Mapper->HSync(scanline);
-            emulation_cpu(kHBlankCycles);
+            emulation_cpu(timing.h_blank_cycles);
 
-            if (scanline == kScanLineTotal - 1) {
+            if (scanline == timing.scan_line_total - 1) {
                 break;
             }
         }
@@ -820,6 +892,8 @@ static u8 nes_load_for_ram_internal(unsigned char* data, int data_len, bool keep
     if (!keep_yuxing_cdv_mode) clear_yuxing_cdv_mode();
     unload_core_locked();
     audio_clear_all();
+    set_video_timing(keep_yuxing_cdv_mode);
+    trace_video_timing(keep_yuxing_cdv_mode);
     nes_frame_cnt = 0;
     yx_trace_reset_boot_budgets();
     yx_apu_trace_reset_boot_budget();
@@ -866,7 +940,7 @@ u8 nes_load_for_fat(const char* path) {
     if (!read_file(path, &data, &size)) return 2;
 
     u8 res;
-    if (bbk_android_machine_type == 2 && has_suffix_ci(path, ".bin")) {
+    if (is_yuxing_vcd_direct_bin_machine() && has_suffix_ci(path, ".bin")) {
         uint8_t* rom_data = nullptr;
         size_t rom_size = 0;
         clear_yuxing_cdv_mode();
@@ -979,7 +1053,7 @@ void bbk_android_set_mouse(int buttons, int dx, int dy) {
 }
 
 void bbk_android_note_mouse_requested(void) {
-    if (bbk_android_machine_type == 0 || bbk_android_machine_type == 2) {
+    if (should_report_mouse_request()) {
         g_mouse_requested.store(1);
     }
 }

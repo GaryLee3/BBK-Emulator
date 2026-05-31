@@ -92,7 +92,7 @@ static unsigned short yx_trace_cpu_pc(void)
 static void yx_trace_apu_write(uint16 addr, uint8 data)
 {
 	yx_trace_refresh_budget();
-	if (bbk_android_machine_type != 2 || MapperNo != 169
+	if ((bbk_android_machine_type != 2 && bbk_android_machine_type != 3) || MapperNo != 169
 			|| nes_frame_cnt >= 240 || yx_apu_trace_budget <= 0) return;
 	if (addr == 0x400C || addr == 0x400E || addr == 0x400F
 			|| addr == 0x4010 || addr == 0x4011 || addr == 0x4012
@@ -105,7 +105,7 @@ static void yx_trace_apu_write(uint16 addr, uint8 data)
 
 static void yx_trace_apu_filter(uint16 addr, uint8 old_data, uint8 new_data, int skipped)
 {
-	if (bbk_android_machine_type != 2 || MapperNo != 169
+	if ((bbk_android_machine_type != 2 && bbk_android_machine_type != 3) || MapperNo != 169
 			|| nes_frame_cnt >= 240 || yx_apu_trace_budget <= 0) return;
 	yx_apu_trace_budget--;
 	sysprintf("YX boot APU noise filter f=%u pc=%04X addr=%04X old=%02X new=%02X skip=%d",
@@ -115,7 +115,7 @@ static void yx_trace_apu_filter(uint16 addr, uint8 old_data, uint8 new_data, int
 static void yx_trace_401x_io(const char* op, uint16 addr, uint8 data, int mapper_handled)
 {
 	yx_trace_refresh_budget();
-	if (bbk_android_machine_type != 2 || MapperNo != 169
+	if ((bbk_android_machine_type != 2 && bbk_android_machine_type != 3) || MapperNo != 169
 			|| nes_frame_cnt >= 240 || yx_401x_trace_budget <= 0) return;
 	yx_401x_trace_budget--;
 	sysprintf("YX boot 401x %s f=%u pc=%04X addr=%04X data=%02X mapper=%d",

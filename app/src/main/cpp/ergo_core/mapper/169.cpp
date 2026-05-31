@@ -15,6 +15,8 @@ static int yx_misc_trace_budget;
 static int yx_fdc_trace_budget;
 static int yx_mouse_trace_budget;
 static int yx_state_trace_budget;
+static int yx_cd_trace_budget;
+static int yx_bin_trace_budget;
 extern unsigned char nes_frame_cnt;
 extern R6502 R;
 #define YX_TRACE(...) do { if (yx_misc_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
@@ -22,14 +24,18 @@ extern R6502 R;
 #define YX_BOOT_TRACE(...) do { if (yx_fdc_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
 #define YX_MOUSE_TRACE(...) do { if (yx_mouse_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
 #define YX_STATE_TRACE(...) do { if (yx_state_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define YX_CD_TRACE(...) do { if (yx_cd_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define YX_BIN_TRACE(...) do { if (yx_bin_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
 #define YX_CPU_PC() (R.PC)
-#define YX_TRACE_RESET() do { yx_misc_trace_budget = 256; yx_fdc_trace_budget = 2200; yx_mouse_trace_budget = 480; yx_state_trace_budget = 96; } while (0)
+#define YX_TRACE_RESET() do { yx_misc_trace_budget = 256; yx_fdc_trace_budget = 2200; yx_mouse_trace_budget = 480; yx_state_trace_budget = 96; yx_cd_trace_budget = 320; yx_bin_trace_budget = 320; } while (0)
 #else
 #define YX_TRACE(...) do {} while (0)
 #define YX_FDC_TRACE(...) do {} while (0)
 #define YX_BOOT_TRACE(...) do {} while (0)
 #define YX_MOUSE_TRACE(...) do {} while (0)
 #define YX_STATE_TRACE(...) do {} while (0)
+#define YX_CD_TRACE(...) do {} while (0)
+#define YX_BIN_TRACE(...) do {} while (0)
 #define YX_CPU_PC() 0
 #define YX_TRACE_RESET() do {} while (0)
 #endif
@@ -40,6 +46,7 @@ extern R6502 R;
 #define YX_CD_MAX_SIZE  (8 * 1024 * 1024)
 #define YX_BANK_ROM 0
 #define YX_BANK_RAM 1
+#define YX_MACHINE_VCD_PLAYER 3
 #define YX_USAGE_VCD_COMPUTER 0xF0
 #define YX_USAGE_VCD_MENU_EXIT 0xF1
 #define YX_USAGE_VCD_HELP 0xF2
@@ -443,6 +450,9 @@ typedef struct {
 	int disk_access_pulse;
 	int kbd_led;
 	int is_vcd;
+	int vcd_mode;
+	int cd_loaded;
+	unsigned char reg5002;
 	int bin_mode;
 	unsigned char* bios;
 	int bios_size;
@@ -844,6 +854,21 @@ static int yx_split_4scr(Mapper169* thiz)
 	return thiz && (thiz->reg[1] & 0x80) && (thiz->reg[2] & 0x80);
 }
 
+static int yx_is_vcd_player_machine(void)
+{
+	return bbk_android_machine_type == YX_MACHINE_VCD_PLAYER;
+}
+
+static int yx_is_vcd_bios(Mapper169* thiz)
+{
+	return thiz && yx_is_vcd_player_machine() && thiz->yx_type == 6;
+}
+
+static int yx_vcd_media_loaded(Mapper169* thiz)
+{
+	return thiz && thiz->cd_loaded && thiz->cd.buf;
+}
+
 static void yx_configure_memory_type(Mapper169* thiz)
 {
 	thiz->yx_type = 0;
@@ -950,6 +975,24 @@ static int yx_setup_bin_mode(Mapper169* thiz)
 	thiz->pram_mask = (unsigned char)(prg_16k_count - 1);
 	thiz->cram_mask = (unsigned char)((chr_8k_count > 0 ? chr_8k_count : 0x20) - 1);
 	yx_update_cram1_mask(thiz);
+	if (prg_size >= 6) {
+		unsigned int nmi_vector = (unsigned int)thiz->prg_ram[prg_size - 6]
+				| ((unsigned int)thiz->prg_ram[prg_size - 5] << 8);
+		unsigned int reset_vector = (unsigned int)thiz->prg_ram[prg_size - 4]
+				| ((unsigned int)thiz->prg_ram[prg_size - 3] << 8);
+		unsigned int irq_vector = (unsigned int)thiz->prg_ram[prg_size - 2]
+				| ((unsigned int)thiz->prg_ram[prg_size - 1] << 8);
+		YX_BIN_TRACE("YX BIN setup f=%u pc=%04X h=%02X %02X %02X %02X prg=%d chr=%d trainer=%d mode=%02X nmi=%04X reset=%04X irq=%04X",
+				nes_frame_cnt, YX_CPU_PC(), yuxing_cdv_header[0], yuxing_cdv_header[1],
+				yuxing_cdv_header[2], yuxing_cdv_header[3], prg_size, chr_size,
+				yuxing_cdv_trainer_size, yuxing_cdv_header[3], nmi_vector, reset_vector,
+				irq_vector);
+	} else {
+		YX_BIN_TRACE("YX BIN setup f=%u pc=%04X h=%02X %02X %02X %02X prg=%d chr=%d trainer=%d mode=%02X",
+				nes_frame_cnt, YX_CPU_PC(), yuxing_cdv_header[0], yuxing_cdv_header[1],
+				yuxing_cdv_header[2], yuxing_cdv_header[3], prg_size, chr_size,
+				yuxing_cdv_trainer_size, yuxing_cdv_header[3]);
+	}
 
 	yx_set_sysram8(thiz, 3, 0);
 	yx_set_vram8(thiz, 0);
@@ -969,6 +1012,9 @@ static int yx_setup_bin_mode(Mapper169* thiz)
 			yx_set_ram8(thiz, 5, thiz->mmc3_prg1);
 			yx_set_ram8(thiz, 6, yx_last_8k_bank(thiz, 1));
 			yx_set_ram8(thiz, 7, yx_last_8k_bank(thiz, 0));
+			YX_BIN_TRACE("YX BIN mode1 mmc3 f=%u pc=%04X last8=%02X pram=%02X cram=%02X",
+					nes_frame_cnt, YX_CPU_PC(), yx_last_8k_bank(thiz, 0),
+					thiz->pram_mask, thiz->cram_mask);
 			break;
 		case 2:
 		case 3:
@@ -978,10 +1024,15 @@ static int yx_setup_bin_mode(Mapper169* thiz)
 			thiz->cmd5500_3 = 0x04;
 			yx_set_ram16(thiz, 4, 0);
 			yx_set_ram16(thiz, 6, thiz->pram_mask);
+			YX_BIN_TRACE("YX BIN mode2 f=%u pc=%04X bank4=00 bank6=%02X reg4800=%02X reg5500=%02X",
+					nes_frame_cnt, YX_CPU_PC(), thiz->pram_mask,
+					thiz->cmd4800_6, thiz->cmd5500_3);
 			break;
 		default:
 			yx_set_ram16(thiz, 4, 0);
 			yx_set_ram16(thiz, 6, thiz->pram_mask);
+			YX_BIN_TRACE("YX BIN mode0 f=%u pc=%04X bank4=00 bank6=%02X",
+					nes_frame_cnt, YX_CPU_PC(), thiz->pram_mask);
 			break;
 	}
 	return 1;
@@ -1125,6 +1176,9 @@ static void yx_cd_update_status(YXCD* cd)
 				cd->success = 0;
 				if (cd->buf_seek + 0x800 > cd->file_size) cd->buf_seek = 0;
 				cd->buf_pos = cd->buf_seek;
+				YX_CD_TRACE("YX CD cmd15 f=%u pc=%04X pos=%d seek=%d base=%d size=%d",
+						nes_frame_cnt, YX_CPU_PC(), cd->buf_pos, cd->buf_seek,
+						cd->buf_base, cd->file_size);
 				break;
 			case 0xA5:
 				if (cd->base_sector[2] == 0xFF) {
@@ -1143,7 +1197,11 @@ static void yx_cd_update_status(YXCD* cd)
 					cd->buf_pos = sec * 0x800 + cd->buf_base;
 					if (cd->buf_pos < 0) cd->buf_pos = 0;
 				}
-				if (cd->buf_pos >= cd->file_size) cd->buf_pos = 0;
+				YX_CD_TRACE("YX CD cmdA5 f=%u pc=%04X cmd=%02X %02X %02X %02X %02X %02X pos=%d base=%d seek=%d size=%d oob=%d",
+						nes_frame_cnt, YX_CPU_PC(), cd->cmd[0], cd->cmd[1],
+						cd->cmd[2], cd->cmd[3], cd->cmd[4], cd->cmd[5],
+						cd->buf_pos, cd->buf_base, cd->buf_seek,
+						cd->file_size, cd->buf_pos >= cd->file_size);
 				cd->buf_seek = cd->buf_pos;
 				break;
 			default:
@@ -1163,7 +1221,10 @@ static int yx_cd_read(YXCD* cd, unsigned short addr, unsigned char* data)
 				*data = yx_cd_key_read(cd);
 				return 1;
 			}
-			if (!cd->cd_read) return 0;
+			if (!cd->cd_read) {
+				*data = 0;
+				return 1;
+			}
 			*data = (cd->read4016 & 1) ? 0 : 0x0F;
 			cd->reading = 0;
 			return 1;
@@ -1177,7 +1238,10 @@ static int yx_cd_read(YXCD* cd, unsigned short addr, unsigned char* data)
 				cd->key_byte_index = 0;
 				return 1;
 			}
-			if (!cd->cd_read) return 0;
+			if (!cd->cd_read) {
+				*data = 0;
+				return 1;
+			}
 			*data = cd->reg4016[cd->port4016];
 			cd->can_read_data = 1;
 			return 1;
@@ -1185,6 +1249,9 @@ static int yx_cd_read(YXCD* cd, unsigned short addr, unsigned char* data)
 			if (!cd->can_read_data || !cd->cd_read) return 0;
 			cd->can_read_data = 0;
 			if (cd->buf_pos < 0 || cd->buf_pos >= cd->file_size) {
+				YX_CD_TRACE("YX CD read oob f=%u pc=%04X pos=%d size=%d complete=%d",
+						nes_frame_cnt, YX_CPU_PC(), cd->buf_pos,
+						cd->file_size, cd->read_complete);
 				*data = 0;
 				cd->read_complete = 1;
 				return 1;
@@ -2136,6 +2203,8 @@ void MAP169_Reset(void)
 	thiz->disk_access = 0;
 	thiz->disk_access_pulse = 0;
 	thiz->kbd_led = 0;
+	thiz->vcd_mode = 0;
+	thiz->reg5002 = 0x02;
 	thiz->bin_mode = 0;
 	yx_cd_reset(&thiz->cd);
 	yx_mouse_reset(&thiz->mouse);
@@ -2143,6 +2212,10 @@ void MAP169_Reset(void)
 	FdcHardReset(&theFDC);
 	yx_exe_monitor_reset(thiz);
 	if (yx_setup_bin_mode(thiz)) return;
+	if (yx_is_vcd_bios(thiz)) {
+		thiz->vcd_mode = 1;
+		thiz->reg5002 = 0x00;
+	}
 	yx_set_vram8(thiz, 0);
 	yx_set_rom32(thiz, 0);
 	yx_set_ram8(thiz, 3, 0x3C);
@@ -2155,12 +2228,13 @@ uint8 MAP169_ReadLow(uint16 addr)
 	Mapper169* thiz = yx_ctx();
 	unsigned char data = 0;
 	if (!thiz) return 0;
-	if (thiz->is_vcd && addr == 0x4207 && !thiz->cd.read_complete
+	if (yx_vcd_media_loaded(thiz) && addr == 0x4207 && !thiz->cd.read_complete
 			&& yx_cd_read(&thiz->cd, addr, &data)) {
 		yx_note_disk_access(thiz);
 		return data;
 	}
-	if (thiz->is_vcd && addr != 0x4207 && yx_cd_read(&thiz->cd, addr, &data)) return data;
+	if (yx_vcd_media_loaded(thiz) && addr != 0x4207
+			&& yx_cd_read(&thiz->cd, addr, &data)) return data;
 	if (yx_keyboard_read(thiz, addr, &data)) return data;
 	switch (addr) {
 		case 0x4304:
@@ -2172,9 +2246,10 @@ uint8 MAP169_ReadLow(uint16 addr)
 		case 0x4701:
 			return (yx_lpc_atomic_load_int(&yx_lpc_count) < YX_LPC_SEGMENT_COUNT) ? 0x00 : 0x80;
 		case 0x5002:
-			data = thiz->is_vcd ? 0x00 : 0xFF;
-			YX_STATE_TRACE("YX boot state R5002 f=%u pc=%04X data=%02X is_vcd=%d yx_type=%d",
-					nes_frame_cnt, YX_CPU_PC(), data, thiz->is_vcd, thiz->yx_type);
+			data = thiz->vcd_mode ? thiz->reg5002 : 0xFF;
+			YX_STATE_TRACE("YX boot state R5002 f=%u pc=%04X data=%02X vcd=%d cd=%d yx_type=%d",
+					nes_frame_cnt, YX_CPU_PC(), data, thiz->vcd_mode,
+					thiz->cd_loaded, thiz->yx_type);
 			return data;
 		default:
 			break;
@@ -2189,7 +2264,7 @@ void MAP169_WriteLow(uint16 addr, uint8 data)
 {
 	Mapper169* thiz = yx_ctx();
 	if (!thiz) return;
-	if (thiz->is_vcd && yx_cd_write(&thiz->cd, addr, data)) return;
+	if (yx_vcd_media_loaded(thiz) && yx_cd_write(&thiz->cd, addr, data)) return;
 	if (yx_keyboard_write(thiz, addr, data)) return;
 	switch (addr) {
 		case 0x4200:
@@ -2260,6 +2335,12 @@ void MAP169_Write(uint16 addr, uint8 data)
 	Mapper169* thiz = yx_ctx();
 	int page = addr >> 13;
 	if (!thiz) return;
+	if (thiz->bin_mode) {
+		YX_BIN_TRACE("YX BIN write f=%u pc=%04X addr=%04X data=%02X page=%d type=%d reg4800=%02X reg5500=%02X bank=%02X mmc3=%d",
+				nes_frame_cnt, YX_CPU_PC(), addr, data, page,
+				(page >= 0 && page < 8) ? thiz->cpu_type[page] : -1,
+				thiz->reg[1], thiz->reg[2], thiz->reg[5], thiz->mmc3_mode);
+	}
 	if (thiz->mmc3_mode && yx_mmc3_write(thiz, addr, data)) return;
 	if (thiz->cmd5500_3) {
 		if (thiz->yx_type == 1) {
@@ -2275,6 +2356,9 @@ void MAP169_Write(uint16 addr, uint8 data)
 	if (page >= 0 && page < 8 && thiz->cpu_page[page] && thiz->cpu_type[page] == YX_BANK_RAM) {
 		thiz->cpu_page[page][addr & 0x1FFF] = data;
 		if (page == 3) yx_exe_monitor_write(thiz, addr, data);
+	}
+	if (thiz->bin_mode && !thiz->mmc3_mode) {
+		yx_set_bank_cpu(thiz);
 	}
 }
 
@@ -2367,7 +2451,7 @@ int MAP169_Read401x(uint16 addr, uint8* data)
 {
 	Mapper169* thiz = yx_ctx();
 	if (!thiz || !data) return 0;
-	if (thiz->is_vcd && yx_cd_read(&thiz->cd, addr, data)) return 1;
+	if (yx_vcd_media_loaded(thiz) && yx_cd_read(&thiz->cd, addr, data)) return 1;
 	if (yx_mouse_read(&thiz->mouse, data)) return 1;
 	return 0;
 }
@@ -2375,11 +2459,10 @@ int MAP169_Read401x(uint16 addr, uint8* data)
 int MAP169_Write401x(uint16 addr, uint8 data)
 {
 	Mapper169* thiz = yx_ctx();
-	int handled = 0;
 	if (!thiz || (addr != 0x4016 && addr != 0x4017)) return 0;
-	if (thiz->is_vcd) handled = yx_cd_write(&thiz->cd, addr, data);
+	if (yx_vcd_media_loaded(thiz)) return yx_cd_write(&thiz->cd, addr, data);
 	yx_mouse_write(&thiz->mouse, data);
-	return handled;
+	return 0;
 }
 
 int MAP169_Get(int index)
@@ -2425,6 +2508,7 @@ void* MAP169_New(void)
 			return 0;
 		}
 		thiz->is_vcd = 1;
+		thiz->cd_loaded = 1;
 	}
 	return thiz;
 }

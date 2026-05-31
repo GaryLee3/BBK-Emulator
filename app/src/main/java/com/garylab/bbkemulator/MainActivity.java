@@ -78,7 +78,8 @@ public final class MainActivity extends Activity {
     private static final float YUXING_REQUESTED_FRAME_RATE = 50f;
     private static final int MACHINE_BBK = 0;
     private static final int MACHINE_SB2K = 1;
-    private static final int MACHINE_YUXING_VCD = 2;
+    private static final int MACHINE_YUXING_98 = 2;
+    private static final int MACHINE_YUXING_VCD_PLAYER = 3;
     private static final int AUDIO_SOURCE_APU = 0;
     private static final int AUDIO_SOURCE_LPC = 1;
     private static final int AUDIO_SOURCE_DAC = 2;
@@ -115,17 +116,28 @@ public final class MainActivity extends Activity {
             "小霸王 SB2K 学习机",
             "SB2K 是小霸王学习机系列中具有独立硬件特征的一台机器，"
                     + "本入口复用同一套模拟器操作界面，并切换到底层 SB2K BIOS、软驱镜像与机器核心。");
-    private static final DeviceProfile YUXING_VCD_PROFILE = new DeviceProfile(
-            MACHINE_YUXING_VCD,
+    private static final DeviceProfile YUXING_98_PROFILE = new DeviceProfile(
+            MACHINE_YUXING_98,
             "裕兴98型学习机",
-            "yuxing-vcd-pack",
+            "yuxing-98-pack",
             "YX98.NES",
             "YX",
-            R.drawable.yuxing_vcd_icon,
+            R.drawable.yuxing_98_icon,
             "裕兴 98 型学习机",
             "裕兴 98 型学习机是裕兴学习电脑路线中的软盘机型，"
                     + "在 6502/VT 系平台上扩展了键盘、鼠标与软驱读取能力。"
                     + "本入口使用独立裕兴机器核心，面向软盘镜像，不影响 BBK 与 SB2K。");
+    private static final DeviceProfile YUXING_VCD_PLAYER_PROFILE = new DeviceProfile(
+            MACHINE_YUXING_VCD_PLAYER,
+            "裕兴VCD",
+            "yuxing-vcd-player-pack",
+            "YuxingVCD315.NES",
+            "YX-VCD",
+            R.drawable.yuxing_vcd_player_icon,
+            "裕兴 VCD",
+            "裕兴 VCD 是独立的光盘镜像入口，"
+                    + "使用 YuxingVCD315 BIOS 与 VCD/BIN 读取链路，面向 .bin 镜像。"
+                    + "本入口与 BBK、SB2K、裕兴 98 型学习机解耦。");
 
     private static final int JOY_A = 1;
     private static final int JOY_B = 1 << 1;
@@ -167,7 +179,7 @@ public final class MainActivity extends Activity {
             "权限说明\n"
                     + "本应用用于本地运行6502学生电脑模拟器，不包含付费、内购和广告逻辑，也不会主动上传用户镜像、日志或个人文件。\n\n"
                     + "镜像文件\n"
-                    + "应用启动时会尝试在手机存储中创建6502-Emulator目录，并为BBK、SB2K、YX分别建立导入文件夹。若系统限制公共目录写入，应用会自动使用自身可写目录作为兜底，不额外申请高危的“管理所有文件”权限。\n\n"
+                    + "应用启动时会尝试在手机存储中创建6502-Emulator目录，并为BBK、SB2K、YX、YX-VCD分别建立导入文件夹。若系统限制公共目录写入，应用会自动使用自身可写目录作为兜底，不额外申请高危的“管理所有文件”权限。\n\n"
                     + "文件选择器\n"
                     + "点击导入手机镜像时，系统文件选择器只用于读取你主动选择的镜像文件，并复制到当前机型对应目录。应用不会扫描通讯录、照片、定位、短信等无关数据。\n\n"
                     + "Debug日志\n"
@@ -396,13 +408,15 @@ public final class MainActivity extends Activity {
         secondRowParams.topMargin = dp(18);
         root.addView(secondRow, secondRowParams);
 
-        LinearLayout yuxingItem = makeHomeIcon(YUXING_VCD_PROFILE.name, YUXING_VCD_PROFILE.iconResId);
-        yuxingItem.setOnClickListener(v -> showDeviceEmulator(YUXING_VCD_PROFILE, true));
+        LinearLayout yuxingItem = makeHomeIcon(YUXING_98_PROFILE.name, YUXING_98_PROFILE.iconResId);
+        yuxingItem.setOnClickListener(v -> showDeviceEmulator(YUXING_98_PROFILE, true));
         secondRow.addView(yuxingItem, new LinearLayout.LayoutParams(dp(128), dp(184)));
-        View yuxingColumnSpacer = new View(this);
-        LinearLayout.LayoutParams yuxingSpacerParams = new LinearLayout.LayoutParams(dp(128), dp(184));
-        yuxingSpacerParams.leftMargin = dp(16);
-        secondRow.addView(yuxingColumnSpacer, yuxingSpacerParams);
+        LinearLayout yuxingVcdItem = makeHomeIcon(
+                YUXING_VCD_PLAYER_PROFILE.name, YUXING_VCD_PLAYER_PROFILE.iconResId);
+        yuxingVcdItem.setOnClickListener(v -> showDeviceEmulator(YUXING_VCD_PLAYER_PROFILE, true));
+        LinearLayout.LayoutParams yuxingVcdParams = new LinearLayout.LayoutParams(dp(128), dp(184));
+        yuxingVcdParams.leftMargin = dp(16);
+        secondRow.addView(yuxingVcdItem, yuxingVcdParams);
 
         View homeSpacer = new View(this);
         root.addView(homeSpacer, new LinearLayout.LayoutParams(
@@ -650,14 +664,35 @@ public final class MainActivity extends Activity {
                 currentDiskPath = null;
                 currentImageName = null;
             }
-            if (profile.machine == MACHINE_SB2K || profile.machine == MACHINE_YUXING_VCD) {
+            if (profile.machine == MACHINE_SB2K || isYuxingDevice(profile)) {
                 inputMode = MODE_KEYBOARD;
                 if (modeButton != null) modeButton.setMode(inputMode);
                 if (gamepadView != null) gamepadView.setMode(inputMode);
             }
         }
+        boolean bootVcdBios = showLauncherIfNeeded
+                && profile.machine == MACHINE_YUXING_VCD_PLAYER
+                && currentRomPath == null
+                && prepareYuxingVcdBiosSelection();
         setPreferredRefreshRate(profile.machine == MACHINE_SB2K ? preferredSb2kRefreshRate() : 0f);
         showBbkEmulator(showLauncherIfNeeded);
+        if (bootVcdBios) {
+            loadCurrentSelection();
+        }
+    }
+
+    private boolean prepareYuxingVcdBiosSelection() {
+        try {
+            currentRomPath = copyAssetToPrivateFile(YUXING_VCD_PLAYER_PROFILE.biosAsset).getAbsolutePath();
+            currentDiskPath = null;
+            currentImageName = "VCD BIOS";
+            appendDebugLog("vcd boot bios waiting: rom=" + currentRomPath);
+            return true;
+        } catch (Exception e) {
+            appendDebugLog("vcd boot bios failed: " + e.getMessage());
+            showMessage(e.getMessage());
+            return false;
+        }
     }
 
     private void clearInputState() {
@@ -764,8 +799,18 @@ public final class MainActivity extends Activity {
 
     private float requestedFrameRateForDevice(DeviceProfile profile) {
         if (profile.machine == MACHINE_SB2K) return SB2K_REQUESTED_FRAME_RATE;
-        if (profile.machine == MACHINE_YUXING_VCD) return YUXING_REQUESTED_FRAME_RATE;
+        if (isYuxingDevice(profile)) return YUXING_REQUESTED_FRAME_RATE;
         return 0f;
+    }
+
+    private boolean isYuxingDevice(DeviceProfile profile) {
+        return profile != null
+                && (profile.machine == MACHINE_YUXING_98
+                || profile.machine == MACHINE_YUXING_VCD_PLAYER);
+    }
+
+    private boolean isYuxingVcdPlayer() {
+        return currentDevice != null && currentDevice.machine == MACHINE_YUXING_VCD_PLAYER;
     }
 
     private void applyRequestedFrameRate(View root, float frameRate) {
@@ -1082,7 +1127,14 @@ public final class MainActivity extends Activity {
     private void loadUserImage(File file) {
         try {
             appendDebugLog("select user image: " + file.getAbsolutePath());
-            if (isLikelyRomFile(file)) {
+            boolean directRom = isLikelyRomFile(file);
+            if (isYuxingVcdPlayer()) {
+                boolean cdvHeader = isLikelyYuxingCdvBin(file);
+                appendDebugLog("vcd bin route: biosMedia=true direct=false cdvHeader=" + cdvHeader
+                        + " size=" + file.length());
+                currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
+                currentDiskPath = file.getAbsolutePath();
+            } else if (directRom) {
                 currentRomPath = file.getAbsolutePath();
                 currentDiskPath = null;
             } else {
@@ -1441,7 +1493,8 @@ public final class MainActivity extends Activity {
 
     private DeviceProfile profileForMachine(int machine) {
         if (machine == MACHINE_SB2K) return SB2K_PROFILE;
-        if (machine == MACHINE_YUXING_VCD) return YUXING_VCD_PROFILE;
+        if (machine == MACHINE_YUXING_98) return YUXING_98_PROFILE;
+        if (machine == MACHINE_YUXING_VCD_PLAYER) return YUXING_VCD_PLAYER_PROFILE;
         return BBK_PROFILE;
     }
 
@@ -1497,10 +1550,11 @@ public final class MainActivity extends Activity {
         File root = userImageRoot();
         boolean bbk = ensureDir(new File(root, BBK_PROFILE.userFolder));
         boolean sb2k = ensureDir(new File(root, SB2K_PROFILE.userFolder));
-        boolean yx = ensureDir(new File(root, YUXING_VCD_PROFILE.userFolder));
+        boolean yx = ensureDir(new File(root, YUXING_98_PROFILE.userFolder));
+        boolean yxVcd = ensureDir(new File(root, YUXING_VCD_PLAYER_PROFILE.userFolder));
         appendDebugLog("ensure user image dirs: root=" + root.getAbsolutePath()
                 + " publicAccess=" + hasPublicStorageAccess()
-                + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx);
+                + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx + " YX-VCD=" + yxVcd);
     }
 
     private File userImageRoot() {
@@ -1539,7 +1593,7 @@ public final class MainActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             new AlertDialog.Builder(this)
                     .setTitle("需要存储目录权限")
-                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX，并让导入镜像时默认进入对应目录，需要授予“管理所有文件”权限。")
+                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD，并让导入镜像时默认进入对应目录，需要授予“管理所有文件”权限。")
                     .setPositiveButton("去授权", (dialog, which) -> openManageStorageSettings())
                     .setNegativeButton("稍后", (dialog, which) ->
                             appendDebugLog("manage storage permission postponed"))
@@ -1603,6 +1657,9 @@ public final class MainActivity extends Activity {
 
     private boolean isSupportedImageName(String name) {
         String lower = name.toLowerCase(Locale.US);
+        if (isYuxingVcdPlayer()) {
+            return lower.endsWith(".bin");
+        }
         return lower.endsWith(".nes")
                 || lower.endsWith(".img")
                 || lower.endsWith(".ima")
@@ -1610,6 +1667,9 @@ public final class MainActivity extends Activity {
     }
 
     private String supportedImageHint() {
+        if (isYuxingVcdPlayer()) {
+            return "请选择 .bin 镜像文件。";
+        }
         return "请选择 .nes / .img / .ima / .imz 镜像文件。";
     }
 
@@ -1637,26 +1697,28 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isLikelyYuxingCdvBin(File file) throws Exception {
-        if (file.length() < 0x800) return false;
-        try (InputStream in = new java.io.FileInputStream(file)) {
-            byte[] header = new byte[4];
+        String lower = file.getName().toLowerCase(Locale.US);
+        if (!lower.endsWith(".bin") || file.length() < 0x800L) return false;
+        byte[] header = new byte[4];
+        try (InputStream in = new FileInputStream(file)) {
             int read = in.read(header);
             if (read != 4) return false;
-            int prgPages = (header[0] & 0xFF) + 1;
-            int chrHeader = header[1] & 0xFF;
-            int chrPages = chrHeader == 0xFF ? 0 : chrHeader << 1;
-            int trainerFlag = header[2] & 0xFF;
-            int mode = header[3] & 0xFF;
-            long offset = 0x800L + (trainerFlag == 1 ? 0x2000L : 0L);
-            long required = offset + prgPages * 0x4000L + chrPages * 0x2000L;
-            return mode <= 0x0F && required == file.length();
         }
+        int prgPages = (header[0] & 0xFF) + 1;
+        int chrMarker = header[1] & 0xFF;
+        int chrPages = chrMarker == 0xFF ? 0 : chrMarker << 1;
+        int trainerSize = (header[2] & 0xFF) == 1 ? 0x2000 : 0;
+        int mode = header[3] & 0xFF;
+        long expectedSize = 0x800L + trainerSize
+                + (long) prgPages * 0x4000L
+                + (long) chrPages * 0x2000L;
+        return mode <= 0x0F && expectedSize == file.length();
     }
 
     private boolean matchesKnownBios(File file) throws Exception {
         return matchesAsset(file, BBK_PROFILE)
                 || matchesAsset(file, SB2K_PROFILE)
-                || matchesAsset(file, YUXING_VCD_PROFILE);
+                || matchesAsset(file, YUXING_98_PROFILE);
     }
 
     private boolean matchesAsset(File file, DeviceProfile profile) throws Exception {
@@ -1866,7 +1928,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (!nativeMouseRequested()) return;
-        if (currentDevice.machine == MACHINE_YUXING_VCD
+        if (isYuxingDevice(currentDevice)
                 && SystemClock.uptimeMillis() - emulationLoadUptimeMs
                 < YUXING_AUTO_MOUSE_BOOT_GRACE_MS) {
             return;
@@ -1895,7 +1957,7 @@ public final class MainActivity extends Activity {
 
     private boolean currentDeviceSupportsAutoMouse() {
         return currentDevice.machine == MACHINE_BBK
-                || currentDevice.machine == MACHINE_YUXING_VCD;
+                || isYuxingDevice(currentDevice);
     }
 
     private void releasePanelKeys() {
@@ -2027,7 +2089,7 @@ public final class MainActivity extends Activity {
         if (keyCode >= KeyEvent.KEYCODE_F1 && keyCode <= KeyEvent.KEYCODE_F12) {
             return 0x3A + keyCode - KeyEvent.KEYCODE_F1;
         }
-        if (currentDevice != null && currentDevice.machine == MACHINE_YUXING_VCD) {
+        if (isYuxingDevice(currentDevice)) {
             switch (keyCode) {
                 case KeyEvent.KEYCODE_MENU:
                     return YUXING_KEY_COMPUTER;
@@ -2152,7 +2214,7 @@ public final class MainActivity extends Activity {
     }
 
     private KeySpec[] keyboardSpecs() {
-        if (currentDevice.machine == MACHINE_YUXING_VCD) return YUXING_KEYS;
+        if (isYuxingDevice(currentDevice)) return YUXING_KEYS;
         return currentDevice.machine == MACHINE_SB2K ? SB2K_KEYS : BBK_KEYS;
     }
 
@@ -3213,7 +3275,7 @@ public final class MainActivity extends Activity {
         }
 
         private KeyboardRow[] keyboardRows() {
-            if (currentDevice.machine == MACHINE_YUXING_VCD) return YUXING_KEY_ROWS;
+            if (isYuxingDevice(currentDevice)) return YUXING_KEY_ROWS;
             return currentDevice.machine == MACHINE_SB2K ? SB2K_KEY_ROWS : BBK_KEY_ROWS;
         }
 
