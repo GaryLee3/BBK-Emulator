@@ -52,12 +52,22 @@ extern int sb2k_std_joy_enabled;
 
 #ifdef BBK_ANDROID
 extern void bbk_android_note_mouse_requested(void);
+extern void bbk_android_printer_control(unsigned char data);
+extern void bbk_android_printer_sb2k_out_control(unsigned char data);
+extern unsigned char bbk_android_printer_sb2k_joy_status(void);
 #define JOY_NOTE_MOUSE_REQUESTED() do { bbk_android_note_mouse_requested(); } while (0)
+#define JOY_PRINTER_CONTROL(data) do { bbk_android_printer_control(data); } while (0)
+#define JOY_SB2K_PRINTER_CONTROL(data) do { bbk_android_printer_sb2k_out_control(data); } while (0)
+#define JOY_SB2K_PRINTER_STATUS() bbk_android_printer_sb2k_joy_status()
 #else
 #define JOY_NOTE_MOUSE_REQUESTED() do {} while (0)
+#define JOY_PRINTER_CONTROL(data) do {} while (0)
+#define JOY_SB2K_PRINTER_CONTROL(data) do {} while (0)
+#define JOY_SB2K_PRINTER_STATUS() 0
 #endif
 
 #define KEY_SCODE(c) (key_bitmap[(c) / 8] & 1 << ((c) % 8))
+#define JOY_IS_SB2K_MACHINE() (bbk_android_machine_type == 1 && MapperVariant == 1)
 #define JOY_IS_SB2K_COMPUTER() (bbk_android_machine_type == 1 && MapperVariant == 1 && !sb2k_std_joy_enabled)
 
 #if defined(BBK_ANDROID) && !defined(NDEBUG)
@@ -97,6 +107,9 @@ void Joy_Reset()
 
 void Joy_Write4016(unsigned char data)
 {
+	if (JOY_IS_SB2K_MACHINE()) {
+		JOY_SB2K_PRINTER_CONTROL(data);
+	}
 	if (JOY_IS_SB2K_COMPUTER()) {
 		return;
 	}
@@ -278,7 +291,7 @@ unsigned char Joy_Read4017(void)
 	nRead$4016Count = 0;
 
 	if (JOY_IS_SB2K_COMPUTER()) {
-		return 0;
+		return JOY_SB2K_PRINTER_STATUS();
 	}
 
 	if (bMouseActived) {
@@ -663,6 +676,10 @@ unsigned char Joy_Read4017(void)
 			break;
 	}
 #endif
+
+	if (JOY_IS_SB2K_MACHINE()) {
+		data = (unsigned char)((data & 0xF3) | JOY_SB2K_PRINTER_STATUS());
+	}
 
 	return data;
 }

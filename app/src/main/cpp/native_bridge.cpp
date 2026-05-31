@@ -24,6 +24,8 @@ extern "C" int bbk_android_save_disk_image();
 extern "C" int bbk_android_mouse_requested();
 extern "C" const char* bbk_android_last_error();
 extern "C" void bbk_android_set_debug_log_path(const char* path);
+extern "C" int bbk_android_read_printer_events(unsigned char* target, int max_bytes);
+extern "C" int bbk_android_swap_disk_image(const char* disk_path);
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeStatus(JNIEnv* env, jclass) {
@@ -160,6 +162,31 @@ Java_com_garylab_bbkemulator_MainActivity_nativeSaveDiskImage(JNIEnv*, jclass) {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeMouseRequested(JNIEnv*, jclass) {
     return bbk_android_mouse_requested() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeReadPrinterEvents(
+        JNIEnv* env, jclass, jbyteArray target, jint maxBytes) {
+    if (!target || maxBytes <= 0) return 0;
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    if (maxBytes > capacity) maxBytes = capacity;
+
+    jbyte* data = env->GetByteArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_android_read_printer_events(
+            reinterpret_cast<unsigned char*>(data), maxBytes);
+    env->ReleaseByteArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeSwapDiskImage(
+        JNIEnv* env, jclass, jstring diskPath) {
+    const char* disk = diskPath ? env->GetStringUTFChars(diskPath, nullptr) : nullptr;
+    const int result = bbk_android_swap_disk_image(disk);
+    if (diskPath && disk) env->ReleaseStringUTFChars(diskPath, disk);
+    return result ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

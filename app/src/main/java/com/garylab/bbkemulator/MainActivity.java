@@ -13,9 +13,11 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.pdf.PdfDocument;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
@@ -27,10 +29,6 @@ import android.provider.OpenableColumns;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.method.LinkMovementMethod;
-import android.text.SpannableString;
-import android.text.Spanned;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.StyleSpan;
 import android.text.util.Linkify;
 import android.util.Log;
 import android.view.Choreographer;
@@ -40,6 +38,7 @@ import android.view.InputDevice;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -53,10 +52,12 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -91,7 +92,13 @@ public final class MainActivity extends Activity {
     private static final String USER_DISK_ROOT = "user-disks";
     private static final String DEBUG_LOG_DIR = "debug-logs";
     private static final String DEBUG_LOG_FILE = "bbk-debug.log";
+    private static final String SCREENSHOT_DIR = "screenshot";
+    private static final String SCREEN_RECORDING_DIR = "screen recording";
+    private static final String PRINT_DIR = "Print";
     private static final long DEBUG_LOG_MAX_BYTES = 4L * 1024L * 1024L;
+    private static final int PRINTER_EVENT_DATA = 1;
+    private static final long PRINTER_IDLE_FINISH_MS = 6000L;
+    private static final Charset PRINTER_TEXT_CHARSET = printerTextCharset();
     private static final String IMPORT_ENTRY = "导入手机镜像...";
     private static final String MANAGE_ENTRY = "管理已导入镜像...";
 
@@ -174,7 +181,11 @@ public final class MainActivity extends Activity {
                     + "写在最后\n"
                     + "不为别的，只希望和我有同款童年的朋友，能在当今最常用的设备上，重新找回当年简单的快乐。也希望大家一起守住这份干净的热爱，不辜负初代开发者的匠心，也不辜负我们的年少时光。\n\n"
                     + "如果你也喜欢本应用，欢迎点点关注！\n"
-                    + "B站： https://b23.tv/aCwsuCc";
+                    + "作者：GaryLee\n"
+                    + "B站： https://b23.tv/aCwsuCc\n"
+                    + "特别致谢：钳工\n"
+                    + "鸣谢：BaNuI、重庆仔、轻舞飘扬、VB 步步高、富安华科电子、STAR、"
+                    + "汤圆、花生壳、天の邪鬼、惊风";
     private static final String PRIVACY_TEXT =
             "权限说明\n"
                     + "本应用用于本地运行6502学生电脑模拟器，不包含付费、内购和广告逻辑，也不会主动上传用户镜像、日志或个人文件。\n\n"
@@ -182,12 +193,22 @@ public final class MainActivity extends Activity {
                     + "应用启动时会尝试在手机存储中创建6502-Emulator目录，并为BBK、SB2K、YX、YX-VCD分别建立导入文件夹。若系统限制公共目录写入，应用会自动使用自身可写目录作为兜底，不额外申请高危的“管理所有文件”权限。\n\n"
                     + "文件选择器\n"
                     + "点击导入手机镜像时，系统文件选择器只用于读取你主动选择的镜像文件，并复制到当前机型对应目录。应用不会扫描通讯录、照片、定位、短信等无关数据。\n\n"
+                    + "截图与录屏\n"
+                    + "截图、录屏和并口打印PDF只会在你主动触发时保存到本机6502-Emulator目录，不会自动上传。\n\n"
                     + "Debug日志\n"
                     + "Debug版本提供日志入口，用于开发调试和导出本地日志；Release版本不显示Debug入口。日志只保存在本机，除非你主动点击导出。\n\n"
                     + "当前版本不申请相机、麦克风、通讯录、定位、短信等隐私权限。";
 
     static {
         System.loadLibrary("bbk_native");
+    }
+
+    private static Charset printerTextCharset() {
+        try {
+            return Charset.forName("GBK");
+        } catch (Exception e) {
+            return StandardCharsets.UTF_8;
+        }
     }
 
     private static native String nativeStatus();
@@ -211,6 +232,8 @@ public final class MainActivity extends Activity {
     private static native boolean nativeDiskDirty();
     private static native boolean nativeSaveDiskImage();
     private static native boolean nativeMouseRequested();
+    private static native int nativeReadPrinterEvents(byte[] target, int maxBytes);
+    private static native boolean nativeSwapDiskImage(String diskPath);
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private EmulatorView emulatorView;
@@ -218,13 +241,19 @@ public final class MainActivity extends Activity {
     private InputModeButton modeButton;
     private DiskLedView diskLedView;
     private DiskSaveButton diskSaveButton;
+    private CaptureButton captureButton;
+    private PrinterButton printerButton;
     private TextView currentImageLabel;
     private LinearLayout topBar;
     private AudioOutput audioOutput;
+    private ScreenRecorder screenRecorder;
+    private VirtualPrinter virtualPrinter;
+    private final byte[] printerEventBuffer = new byte[4096];
     private DeviceProfile currentDevice = BBK_PROFILE;
     private String currentRomPath;
     private String currentDiskPath;
     private String currentImageName;
+    private boolean currentDiskReadOnly;
     private File userImageRoot;
     private boolean storagePermissionPromptShown;
     private int joypadMask;
@@ -272,23 +301,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static final class DiskChoice {
-        static final int BUNDLED = 0;
-        static final int USER = 1;
-        static final int IMPORT = 2;
-        static final int MANAGE = 3;
-
-        final int type;
-        final String name;
-        final File file;
-
-        DiskChoice(int type, String name, File file) {
-            this.type = type;
-            this.name = name;
-            this.file = file;
-        }
-    }
-
     private final Runnable frameTick = new Runnable() {
         @Override
         public void run() {
@@ -301,6 +313,7 @@ public final class MainActivity extends Activity {
                 diskLedView.setActive(nativeDiskAccess());
                 diskSaveButton.setDirty(nativeDiskDirty());
                 autoSwitchToMouseModeIfRequested();
+                pollVirtualPrinter();
             } else {
                 diskLedView.setActive(false);
                 diskSaveButton.setDirty(false);
@@ -333,6 +346,7 @@ public final class MainActivity extends Activity {
                     nextSb2kIndicatorMs = now + 100;
                 }
                 autoSwitchToMouseModeIfRequested();
+                pollVirtualPrinter();
             } else {
                 diskLedView.setActive(false);
                 diskSaveButton.setDirty(false);
@@ -358,12 +372,15 @@ public final class MainActivity extends Activity {
 
     private void showHome() {
         stopEmulatorRuntime();
+        stopScreenRecording(false);
+        finishVirtualPrinter(false);
         clearInputState();
         nativeUnload();
         appendDebugLog("showHome");
         currentRomPath = null;
         currentDiskPath = null;
         currentImageName = null;
+        currentDiskReadOnly = false;
         setPreferredRefreshRate(0f);
         emulatorUiActive = false;
         autoMouseSwitchDone = false;
@@ -373,6 +390,8 @@ public final class MainActivity extends Activity {
         modeButton = null;
         diskLedView = null;
         diskSaveButton = null;
+        captureButton = null;
+        printerButton = null;
         currentImageLabel = null;
         topBar = null;
 
@@ -590,6 +609,12 @@ public final class MainActivity extends Activity {
         diskSaveButton = new DiskSaveButton(this);
         diskSaveButton.setDirty(false);
         diskSaveButton.setOnClickListener(v -> confirmSaveDiskImage());
+        captureButton = new CaptureButton(this);
+        captureButton.setRecording(false);
+        captureButton.setOnClickListener(v -> handleCaptureButtonClick());
+        printerButton = new PrinterButton(this);
+        printerButton.setPrinting(false);
+        printerButton.setVisibility(View.GONE);
 
         currentImageLabel = new TextView(this);
         currentImageLabel.setTextColor(0xFFDCE6F1);
@@ -617,6 +642,12 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(dp(34), dp(32));
         saveParams.leftMargin = dp(4);
         bar.addView(diskSaveButton, saveParams);
+        LinearLayout.LayoutParams captureParams = new LinearLayout.LayoutParams(dp(34), dp(32));
+        captureParams.leftMargin = dp(4);
+        bar.addView(captureButton, captureParams);
+        LinearLayout.LayoutParams printerParams = new LinearLayout.LayoutParams(dp(34), dp(32));
+        printerParams.leftMargin = dp(4);
+        bar.addView(printerButton, printerParams);
         View spacer = new View(this);
         bar.addView(spacer, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -656,6 +687,7 @@ public final class MainActivity extends Activity {
         appendDebugLog("showDeviceEmulator: " + profile.name + " launcher=" + showLauncherIfNeeded);
         if (currentDevice != profile) {
             stopEmulatorRuntime();
+            finishVirtualPrinter(false);
             clearInputState();
             nativeUnload();
             currentDevice = profile;
@@ -663,6 +695,7 @@ public final class MainActivity extends Activity {
                 currentRomPath = null;
                 currentDiskPath = null;
                 currentImageName = null;
+                currentDiskReadOnly = false;
             }
             if (profile.machine == MACHINE_SB2K || isYuxingDevice(profile)) {
                 inputMode = MODE_KEYBOARD;
@@ -686,6 +719,7 @@ public final class MainActivity extends Activity {
             currentRomPath = copyAssetToPrivateFile(YUXING_VCD_PLAYER_PROFILE.biosAsset).getAbsolutePath();
             currentDiskPath = null;
             currentImageName = "VCD BIOS";
+            currentDiskReadOnly = false;
             appendDebugLog("vcd boot bios waiting: rom=" + currentRomPath);
             return true;
         } catch (Exception e) {
@@ -728,6 +762,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         activityResumed = false;
+        stopScreenRecording(false);
         stopEmulatorRuntime();
         super.onPause();
     }
@@ -982,17 +1017,6 @@ public final class MainActivity extends Activity {
         retroParams.bottomMargin = dp(4);
         content.addView(retroView, retroParams);
 
-        TextView credits = new TextView(this);
-        credits.setText("作者：GaryLee\n"
-                + "特别致谢：钳工\n"
-                + "鸣谢：BaNuI、重庆仔、轻舞飘扬、VB 步步高、富安华科电子、STAR、"
-                + "汤圆、花生壳、天の邪鬼、惊风");
-        credits.setTextSize(12);
-        credits.setTextColor(0xFFB8C0CC);
-        credits.setLineSpacing(dp(2), 1.0f);
-        credits.setPadding(0, dp(12), 0, dp(2));
-        content.addView(credits);
-
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
 
@@ -1014,52 +1038,223 @@ public final class MainActivity extends Activity {
     }
 
     private void openDiskPicker() {
-        confirmDiskSafe(this::showDiskPicker);
+        showDiskPicker();
     }
 
     private void showDiskPicker() {
         try {
-            ArrayList<DiskChoice> choices = new ArrayList<>();
-            ArrayList<CharSequence> labels = new ArrayList<>();
-            choices.add(new DiskChoice(DiskChoice.IMPORT, IMPORT_ENTRY, null));
-            labels.add(highlightMenuItem("＋ " + IMPORT_ENTRY, 0xFF4AE283));
-            choices.add(new DiskChoice(DiskChoice.MANAGE, MANAGE_ENTRY, null));
-            labels.add(highlightMenuItem("◆ " + MANAGE_ENTRY, 0xFF55A7FF));
-
             ArrayList<String> bundled = bundledImageNames();
-            for (String name : bundled) {
-                choices.add(new DiskChoice(DiskChoice.BUNDLED, name, null));
-                labels.add("内置  " + name);
-            }
-
             ArrayList<File> userImages = userImageFiles();
-            for (File file : userImages) {
-                choices.add(new DiskChoice(DiskChoice.USER, file.getName(), file));
-                labels.add("我的  " + file.getName());
+            final AlertDialog[] dialogHolder = new AlertDialog[1];
+
+            LinearLayout content = new LinearLayout(this);
+            content.setOrientation(LinearLayout.VERTICAL);
+            content.setPadding(0, dp(4), 0, dp(4));
+
+            if (canHotSwapDisk()) {
+                addDiskActionRow(content, "运行中换盘", "不重启机器，只替换当前软盘",
+                        0xFFFFC857, () -> dismissDiskDialogAndRun(dialogHolder, this::showHotSwapDiskPicker));
+            }
+            addDiskActionRow(content, "导入手机镜像", "从手机选择并复制到当前机型目录",
+                    0xFF4AE283, () -> dismissDiskDialogAndRun(dialogHolder,
+                            () -> confirmDiskSafe(this::openExternalDiskPickerUnchecked)));
+            addDiskActionRow(content, "管理已导入镜像", "删除不再需要的我的镜像",
+                    0xFF55A7FF, () -> dismissDiskDialogAndRun(dialogHolder, this::showUserImageManager));
+
+            addDiskSectionHeader(content, "内置镜像", bundled.size() + " 个，只读", 0xFFFFC857);
+            for (String name : bundled) {
+                addDiskChoiceRow(content, name,
+                        () -> dismissDiskDialogAndRun(dialogHolder,
+                                () -> confirmDiskSafe(() -> loadBundledDisk(name))));
             }
 
-            CharSequence[] items = labels.toArray(new CharSequence[0]);
-            new AlertDialog.Builder(this)
+            addDiskSectionHeader(content, "我的镜像", userImages.size() + " 个，可保存", 0xFF55A7FF);
+            if (userImages.isEmpty()) {
+                addDiskEmptyRow(content, "还没有导入镜像");
+            } else {
+                for (File file : userImages) {
+                    addDiskChoiceRow(content, userImageLabel(file),
+                            () -> dismissDiskDialogAndRun(dialogHolder,
+                                    () -> confirmDiskSafe(() -> loadUserImage(file))));
+                }
+            }
+
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(content);
+
+            AlertDialog dialog = new AlertDialog.Builder(this)
                     .setTitle(currentDevice.name + " 镜像库")
-                    .setItems(items, (dialog, which) -> {
-                        DiskChoice choice = choices.get(which);
-                        if (choice.type == DiskChoice.BUNDLED) loadBundledDisk(choice.name);
-                        if (choice.type == DiskChoice.USER) loadUserImage(choice.file);
-                        if (choice.type == DiskChoice.IMPORT) openExternalDiskPickerUnchecked();
-                        if (choice.type == DiskChoice.MANAGE) showUserImageManager();
-                    })
-                    .show();
+                    .setView(scroll)
+                    .create();
+            dialogHolder[0] = dialog;
+            dialog.show();
         } catch (Exception e) {
             showMessage(e.getMessage());
             openExternalDiskPickerUnchecked();
         }
     }
 
-    private CharSequence highlightMenuItem(String text, int color) {
-        SpannableString item = new SpannableString(text);
-        item.setSpan(new ForegroundColorSpan(color), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        item.setSpan(new StyleSpan(Typeface.BOLD), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return item;
+    private void showHotSwapDiskPicker() {
+        if (!canHotSwapDisk()) {
+            showDialogMessage("运行中换盘", "请先载入 BBK 或 SB2K 的软盘镜像。");
+            return;
+        }
+        try {
+            ArrayList<String> bundled = bundledImageNames();
+            ArrayList<File> userImages = hotSwapUserDiskFiles();
+            final AlertDialog[] dialogHolder = new AlertDialog[1];
+
+            LinearLayout content = new LinearLayout(this);
+            content.setOrientation(LinearLayout.VERTICAL);
+            content.setPadding(0, dp(4), 0, dp(4));
+
+            addDiskSectionHeader(content, "内置镜像", bundled.size() + " 个，只读", 0xFFFFC857);
+            if (bundled.isEmpty()) {
+                addDiskEmptyRow(content, "没有可换入的内置软盘");
+            } else {
+                for (String name : bundled) {
+                    addDiskChoiceRow(content, name,
+                            () -> dismissDiskDialogAndRun(dialogHolder,
+                                    () -> confirmHotSwapDiskSafe(() -> hotSwapBundledDisk(name))));
+                }
+            }
+
+            addDiskSectionHeader(content, "我的镜像", userImages.size() + " 个，可保存", 0xFF55A7FF);
+            if (userImages.isEmpty()) {
+                addDiskEmptyRow(content, "还没有可换入的软盘镜像");
+            } else {
+                for (File file : userImages) {
+                    addDiskChoiceRow(content, userImageLabel(file),
+                            () -> dismissDiskDialogAndRun(dialogHolder,
+                                    () -> confirmHotSwapDiskSafe(() -> hotSwapUserDisk(file))));
+                }
+            }
+
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(content);
+
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle("运行中换盘")
+                    .setView(scroll)
+                    .create();
+            dialogHolder[0] = dialog;
+            dialog.show();
+        } catch (Exception e) {
+            appendDebugLog("hot swap picker failed: " + e.getMessage());
+            showMessage(e.getMessage());
+        }
+    }
+
+    private void addDiskActionRow(LinearLayout parent, String title, String detail,
+                                  int color, Runnable action) {
+        LinearLayout row = makeDiskRow(action);
+        TextView titleView = makeDiskRowTitle(title, color, true);
+        TextView detailView = makeDiskRowDetail(detail);
+        row.addView(titleView);
+        row.addView(detailView);
+        parent.addView(row);
+        addDivider(parent);
+    }
+
+    private void addDiskChoiceRow(LinearLayout parent, String title, Runnable action) {
+        LinearLayout row = makeDiskRow(action);
+        row.addView(makeDiskRowTitle(title, 0xFFEAF0F4, false));
+        parent.addView(row);
+        addDivider(parent);
+    }
+
+    private LinearLayout makeDiskRow(Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(18), dp(10), dp(18), dp(10));
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setOnClickListener(v -> action.run());
+        return row;
+    }
+
+    private TextView makeDiskRowTitle(String text, int color, boolean bold) {
+        TextView title = new TextView(this);
+        title.setText(text);
+        title.setTextColor(color);
+        title.setTextSize(15);
+        title.setSingleLine(true);
+        title.setIncludeFontPadding(false);
+        if (bold) title.setTypeface(Typeface.DEFAULT_BOLD);
+        return title;
+    }
+
+    private TextView makeDiskRowDetail(String text) {
+        TextView detail = new TextView(this);
+        detail.setText(text);
+        detail.setTextColor(0xFF8794A3);
+        detail.setTextSize(11);
+        detail.setSingleLine(true);
+        detail.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(4);
+        detail.setLayoutParams(params);
+        return detail;
+    }
+
+    private void addDiskSectionHeader(LinearLayout parent, String title, String detail, int color) {
+        addSectionDivider(parent, color);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(18), dp(12), dp(18), dp(8));
+
+        TextView titleView = new TextView(this);
+        titleView.setText(title);
+        titleView.setTextColor(color);
+        titleView.setTextSize(15);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setIncludeFontPadding(false);
+        header.addView(titleView);
+
+        TextView detailView = new TextView(this);
+        detailView.setText("  " + detail);
+        detailView.setTextColor(0xFF9AA8B8);
+        detailView.setTextSize(12);
+        detailView.setIncludeFontPadding(false);
+        header.addView(detailView);
+
+        parent.addView(header);
+    }
+
+    private void addDiskEmptyRow(LinearLayout parent, String text) {
+        TextView empty = new TextView(this);
+        empty.setText(text);
+        empty.setTextColor(0xFF778392);
+        empty.setTextSize(13);
+        empty.setIncludeFontPadding(false);
+        empty.setPadding(dp(18), dp(10), dp(18), dp(14));
+        parent.addView(empty);
+    }
+
+    private void addDivider(LinearLayout parent) {
+        View divider = new View(this);
+        divider.setBackgroundColor(0x1F9AA8B8);
+        parent.addView(divider, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+    }
+
+    private void addSectionDivider(LinearLayout parent, int color) {
+        View divider = new View(this);
+        divider.setBackgroundColor(color);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(2, dp(2)));
+        params.setMargins(dp(18), dp(14), dp(18), 0);
+        parent.addView(divider, params);
+    }
+
+    private void dismissDiskDialogAndRun(AlertDialog[] dialogHolder, Runnable action) {
+        if (dialogHolder[0] != null) {
+            dialogHolder[0].dismiss();
+        }
+        action.run();
     }
 
     private void openExternalDiskPickerUnchecked() {
@@ -1083,6 +1278,7 @@ public final class MainActivity extends Activity {
             stopEmulatorRuntime();
         }
         clearInputState();
+        finishVirtualPrinter(false);
         autoMouseSwitchDone = false;
         userSelectedInputMode = false;
         emulationLoadUptimeMs = SystemClock.uptimeMillis();
@@ -1117,6 +1313,7 @@ public final class MainActivity extends Activity {
             currentRomPath = copyAssetToPrivateFile(currentDevice.biosAsset).getAbsolutePath();
             currentDiskPath = selected.getAbsolutePath();
             currentImageName = diskName;
+            currentDiskReadOnly = true;
             loadCurrentSelection();
         } catch (Exception e) {
             appendDebugLog("load bundled failed: " + e.getMessage());
@@ -1142,10 +1339,113 @@ public final class MainActivity extends Activity {
                 currentDiskPath = file.getAbsolutePath();
             }
             currentImageName = file.getName();
+            currentDiskReadOnly = false;
             loadCurrentSelection();
         } catch (Exception e) {
             appendDebugLog("load user image failed: " + e.getMessage());
             showMessage(e.getMessage());
+        }
+    }
+
+    private boolean canHotSwapDisk() {
+        return nativeIsLoaded()
+                && currentDiskPath != null
+                && currentDevice != null
+                && (currentDevice.machine == MACHINE_BBK || currentDevice.machine == MACHINE_SB2K);
+    }
+
+    private ArrayList<File> hotSwapUserDiskFiles() {
+        ArrayList<File> files = new ArrayList<>();
+        for (File file : userImageFiles()) {
+            if (isDiskSwapFileName(file.getName())) {
+                files.add(file);
+            }
+        }
+        return files;
+    }
+
+    private void confirmHotSwapDiskSafe(Runnable action) {
+        if (!canHotSwapDisk()) {
+            showDialogMessage("运行中换盘", "请先载入 BBK 或 SB2K 的软盘镜像。");
+            return;
+        }
+        if (!nativeDiskDirty()) {
+            action.run();
+            return;
+        }
+        if (currentDiskReadOnly) {
+            new AlertDialog.Builder(this)
+                    .setTitle("内置镜像只读")
+                    .setMessage("当前修改只在本次运行有效，无法写回内置镜像。请确认程序已经提示换盘，再放弃修改并换入新盘。")
+                    .setPositiveButton("放弃并换盘", (dialog, which) -> {
+                        diskSaveButton.setDirty(false);
+                        action.run();
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("换盘前保存")
+                .setMessage("当前软盘镜像已有修改。请确认程序已经提示换盘，再选择是否保存后换盘。")
+                .setPositiveButton("保存后换盘", (dialog, which) -> {
+                    if (nativeSaveDiskImage()) {
+                        diskSaveButton.setDirty(false);
+                        action.run();
+                    } else {
+                        showMessage(nativeLastError());
+                    }
+                })
+                .setNegativeButton("不保存换盘", (dialog, which) -> {
+                    diskSaveButton.setDirty(false);
+                    action.run();
+                })
+                .setNeutralButton("取消", null)
+                .show();
+    }
+
+    private void hotSwapBundledDisk(String diskName) {
+        try {
+            appendDebugLog("hot swap bundled disk: " + currentDevice.name + "/" + diskName);
+            File selected = copyAssetToPrivateFile(diskName);
+            hotSwapDisk(selected.getAbsolutePath(), diskName, true);
+        } catch (Exception e) {
+            appendDebugLog("hot swap bundled failed: " + e.getMessage());
+            showMessage(e.getMessage());
+        }
+    }
+
+    private void hotSwapUserDisk(File file) {
+        try {
+            appendDebugLog("hot swap user disk: " + file.getAbsolutePath());
+            if (!isDiskSwapFileName(file.getName())) {
+                showDialogMessage("无法换盘", "运行中换盘只支持 .img / .ima 软盘镜像。");
+                return;
+            }
+            hotSwapDisk(file.getAbsolutePath(), userImageLabel(file), false);
+        } catch (Exception e) {
+            appendDebugLog("hot swap user failed: " + e.getMessage());
+            showMessage(e.getMessage());
+        }
+    }
+
+    private void hotSwapDisk(String diskPath, String imageName, boolean readOnly) {
+        if (!canHotSwapDisk()) {
+            showDialogMessage("运行中换盘", "请先载入 BBK 或 SB2K 的软盘镜像。");
+            return;
+        }
+        if (nativeSwapDiskImage(diskPath)) {
+            currentDiskPath = diskPath;
+            currentImageName = imageName;
+            currentDiskReadOnly = readOnly;
+            if (diskSaveButton != null) diskSaveButton.setDirty(nativeDiskDirty());
+            updateCurrentImageLabel();
+            appendDebugLog("hot swap success: " + imageName + " path=" + diskPath);
+            showMessage("已换入：" + imageName);
+        } else {
+            String error = nativeLastError();
+            appendDebugLog("hot swap failed: " + error);
+            showDialogMessage("换盘失败", error);
         }
     }
 
@@ -1206,18 +1506,23 @@ public final class MainActivity extends Activity {
     private ArrayList<File> userImageFiles() {
         ArrayList<File> files = new ArrayList<>();
         HashSet<String> seen = new HashSet<>();
-        addUserImageFiles(files, seen, userImageDir());
-        addUserImageFiles(files, seen, legacyUserImageDir());
-        Collections.sort(files, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        File root = userImageDir();
+        addUserImageFiles(files, seen, root);
+        Collections.sort(files, (a, b) -> userImageLabel(a).compareToIgnoreCase(userImageLabel(b)));
         return files;
     }
 
     private void addUserImageFiles(ArrayList<File> files, HashSet<String> seen, File dir) {
+        String dirKey = "dir:" + userImageKey(dir);
+        if (seen.contains(dirKey)) return;
+        seen.add(dirKey);
         File[] entries = dir.listFiles();
         if (entries != null) {
             for (File file : entries) {
-                if (file.isFile() && isSupportedImageName(file.getName())) {
-                    String key = file.getName().toLowerCase(Locale.US);
+                if (file.isDirectory()) {
+                    addUserImageFiles(files, seen, file);
+                } else if (file.isFile() && isSupportedImageName(file.getName())) {
+                    String key = "file:" + userImageKey(file);
                     if (seen.contains(key)) continue;
                     seen.add(key);
                     files.add(file);
@@ -1235,7 +1540,7 @@ public final class MainActivity extends Activity {
 
         String[] labels = new String[files.size()];
         for (int i = 0; i < files.size(); i++) {
-            labels[i] = files.get(i).getName();
+            labels[i] = userImageLabel(files.get(i));
         }
         new AlertDialog.Builder(this)
                 .setTitle("删除已导入镜像")
@@ -1251,10 +1556,10 @@ public final class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle("删除镜像")
-                .setMessage("确定删除“" + file.getName() + "”吗？")
+                .setMessage("确定删除“" + userImageLabel(file) + "”吗？")
                 .setPositiveButton("删除", (dialog, which) -> {
                     if (file.delete()) {
-                        showMessage("已删除 " + file.getName());
+                        showMessage("已删除 " + userImageLabel(file));
                     } else {
                         showMessage("删除失败");
                     }
@@ -1266,6 +1571,18 @@ public final class MainActivity extends Activity {
     private void confirmDiskSafe(Runnable action) {
         if (!nativeIsLoaded() || !nativeDiskDirty()) {
             action.run();
+            return;
+        }
+        if (currentDiskReadOnly) {
+            new AlertDialog.Builder(this)
+                    .setTitle("内置镜像只读")
+                    .setMessage("当前修改只在本次运行有效，无法写回内置镜像。是否继续并放弃这些修改？")
+                    .setPositiveButton("放弃并继续", (dialog, which) -> {
+                        diskSaveButton.setDirty(false);
+                        action.run();
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
             return;
         }
         new AlertDialog.Builder(this)
@@ -1300,6 +1617,11 @@ public final class MainActivity extends Activity {
     private void confirmSaveDiskImage() {
         if (!nativeIsLoaded() || !nativeDiskDirty()) {
             showMessage("当前镜像没有待保存修改。");
+            return;
+        }
+        if (currentDiskReadOnly) {
+            showDialogMessage("内置镜像只读",
+                    "内置镜像不能写回应用内置文件。请先通过“导入手机镜像”导入到我的镜像，再保存修改。");
             return;
         }
         new AlertDialog.Builder(this)
@@ -1466,11 +1788,199 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void handleCaptureButtonClick() {
+        if (screenRecorder != null && screenRecorder.isRecording()) {
+            stopScreenRecording(true);
+            return;
+        }
+        showCaptureMenu();
+    }
+
+    private void showCaptureMenu() {
+        String[] items = {"截图", "开始录屏"};
+        new AlertDialog.Builder(this)
+                .setTitle("画面保存")
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) captureScreenshot();
+                    if (which == 1) startScreenRecording();
+                })
+                .show();
+    }
+
+    private void captureScreenshot() {
+        try {
+            File dir = mediaOutputDir(SCREENSHOT_DIR);
+            Bitmap bitmap = readCurrentFrameBitmap();
+            File outFile = new File(dir, "screenshot-"
+                    + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                    + ".png");
+            try (FileOutputStream out = new FileOutputStream(outFile)) {
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    throw new IllegalStateException("截图编码失败。");
+                }
+            } finally {
+                bitmap.recycle();
+            }
+            appendDebugLog("screenshot saved: " + outFile.getAbsolutePath());
+            showMessage("截图已保存：" + outFile.getName());
+        } catch (Exception e) {
+            appendDebugLog("screenshot failed: " + e.getMessage());
+            showDialogMessage("截图失败", e.getMessage());
+        }
+    }
+
+    private void startScreenRecording() {
+        try {
+            if (!nativeIsLoaded()) {
+                showMessage("请先载入镜像。");
+                return;
+            }
+            if (screenRecorder != null && screenRecorder.isRecording()) {
+                return;
+            }
+            File dir = mediaOutputDir(SCREEN_RECORDING_DIR);
+            File outFile = new File(dir, "recording-"
+                    + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                    + ".mp4");
+            ScreenRecorder recorder = new ScreenRecorder(this, outFile);
+            recorder.start();
+            screenRecorder = recorder;
+            if (captureButton != null) captureButton.setRecording(true);
+            appendDebugLog("screen recording started: " + outFile.getAbsolutePath());
+            showMessage("开始录屏");
+        } catch (Exception e) {
+            screenRecorder = null;
+            if (captureButton != null) captureButton.setRecording(false);
+            appendDebugLog("screen recording start failed: " + e.getMessage());
+            showDialogMessage("录屏失败", e.getMessage());
+        }
+    }
+
+    private void stopScreenRecording(boolean showToast) {
+        ScreenRecorder recorder = screenRecorder;
+        if (recorder == null) return;
+        screenRecorder = null;
+        File file = recorder.stop();
+        if (captureButton != null) captureButton.setRecording(false);
+        appendDebugLog("screen recording stopped: " + (file != null ? file.getAbsolutePath() : "failed"));
+        if (showToast) {
+            if (file != null && file.exists() && file.length() > 0) {
+                showMessage("录屏已保存：" + file.getName());
+            } else {
+                showMessage("录屏已停止，但文件不可用。");
+            }
+        }
+    }
+
+    private boolean supportsVirtualPrinter() {
+        return currentDevice.machine == MACHINE_BBK || currentDevice.machine == MACHINE_SB2K;
+    }
+
+    private void pollVirtualPrinter() {
+        if (!supportsVirtualPrinter()) {
+            return;
+        }
+
+        while (true) {
+            int read = nativeReadPrinterEvents(printerEventBuffer, printerEventBuffer.length);
+            if (read <= 0) {
+                break;
+            }
+            if (virtualPrinter == null) {
+                virtualPrinter = new VirtualPrinter();
+            }
+            virtualPrinter.acceptEvents(printerEventBuffer, read);
+            if (virtualPrinter.isFinishRequested()) {
+                finishVirtualPrinter(true);
+                return;
+            }
+            if (read < printerEventBuffer.length) {
+                break;
+            }
+        }
+
+        if (virtualPrinter != null) {
+            setPrinterButtonActive(virtualPrinter.isActive());
+            if (virtualPrinter.shouldFinishForIdle(SystemClock.uptimeMillis())) {
+                finishVirtualPrinter(true);
+            }
+        } else {
+            setPrinterButtonActive(false);
+        }
+    }
+
+    private void finishVirtualPrinter(boolean showToast) {
+        VirtualPrinter printer = virtualPrinter;
+        if (printer == null) {
+            setPrinterButtonActive(false);
+            return;
+        }
+        virtualPrinter = null;
+        setPrinterButtonActive(false);
+        try {
+            File file = printer.finish();
+            if (file != null) {
+                appendDebugLog("printer saved: " + file.getAbsolutePath());
+                if (showToast) showMessage("打印已保存：" + file.getName());
+            }
+        } catch (Exception e) {
+            appendDebugLog("printer failed: " + e.getMessage());
+            if (showToast) showDialogMessage("打印失败", e.getMessage());
+        }
+    }
+
+    private void setPrinterButtonActive(boolean active) {
+        if (printerButton == null) return;
+        printerButton.setPrinting(active);
+        int visibility = active ? View.VISIBLE : View.GONE;
+        if (printerButton.getVisibility() != visibility) {
+            printerButton.setVisibility(visibility);
+        }
+    }
+
+    private File mediaOutputDir(String name) throws Exception {
+        if (!hasPublicStorageAccess()) {
+            promptForPublicStorageAccessIfNeeded();
+            throw new IllegalStateException("需要授予存储目录权限后才能保存到 /sdcard/"
+                    + APP_PUBLIC_ROOT + "/" + name + "。");
+        }
+        File dir = new File(publicUserImageRoot(), name);
+        if (!ensureDir(dir) || !dir.canWrite()) {
+            throw new IllegalStateException("无法写入 /sdcard/" + APP_PUBLIC_ROOT + "/" + name + "。");
+        }
+        return dir;
+    }
+
+    private Bitmap readCurrentFrameBitmap() throws Exception {
+        if (!nativeIsLoaded()) {
+            throw new IllegalStateException("请先载入镜像。");
+        }
+        int width = nativeFrameWidth();
+        int height = nativeFrameHeight();
+        int[] pixels = new int[width * height];
+        boolean read = false;
+        for (int i = 0; i < 6; i++) {
+            if (nativeReadFrame(pixels)) {
+                read = true;
+                break;
+            }
+            SystemClock.sleep(8);
+        }
+        if (!read) {
+            throw new IllegalStateException("当前画面正忙，请稍后重试。");
+        }
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+        return bitmap;
+    }
+
     private void updateCurrentImageLabel() {
         if (currentImageLabel == null) return;
         String name = currentImageName;
         if (name == null || name.isEmpty()) {
             name = "请选择镜像";
+        } else if (currentDiskReadOnly && currentDiskPath != null) {
+            name = name + "（内置只读）";
         }
         currentImageLabel.setText(name);
     }
@@ -1484,6 +1994,7 @@ public final class MainActivity extends Activity {
         currentRomPath = romPath;
         currentDiskPath = diskPath;
         currentImageName = diskPath != null ? new File(diskPath).getName() : new File(romPath).getName();
+        currentDiskReadOnly = false;
         int machine = intent.getIntExtra("machine", MACHINE_BBK);
         appendDebugLog("handle launch intent: machine=" + machine
                 + " rom=" + romPath + " disk=" + diskPath);
@@ -1552,9 +2063,13 @@ public final class MainActivity extends Activity {
         boolean sb2k = ensureDir(new File(root, SB2K_PROFILE.userFolder));
         boolean yx = ensureDir(new File(root, YUXING_98_PROFILE.userFolder));
         boolean yxVcd = ensureDir(new File(root, YUXING_VCD_PLAYER_PROFILE.userFolder));
+        boolean screenshot = ensureDir(new File(root, SCREENSHOT_DIR));
+        boolean recording = ensureDir(new File(root, SCREEN_RECORDING_DIR));
+        boolean print = ensureDir(new File(root, PRINT_DIR));
         appendDebugLog("ensure user image dirs: root=" + root.getAbsolutePath()
                 + " publicAccess=" + hasPublicStorageAccess()
-                + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx + " YX-VCD=" + yxVcd);
+                + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx + " YX-VCD=" + yxVcd
+                + " screenshot=" + screenshot + " recording=" + recording + " print=" + print);
     }
 
     private File userImageRoot() {
@@ -1593,7 +2108,7 @@ public final class MainActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             new AlertDialog.Builder(this)
                     .setTitle("需要存储目录权限")
-                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD，并让导入镜像时默认进入对应目录，需要授予“管理所有文件”权限。")
+                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD、screenshot、screen recording、Print，并让导入镜像和画面、打印文件保存进入对应目录，需要授予“管理所有文件”权限。")
                     .setPositiveButton("去授权", (dialog, which) -> openManageStorageSettings())
                     .setNegativeButton("稍后", (dialog, which) ->
                             appendDebugLog("manage storage permission postponed"))
@@ -1638,13 +2153,20 @@ public final class MainActivity extends Activity {
         return dir;
     }
 
-    private File legacyUserImageDir() {
-        return new File(new File(getFilesDir(), USER_DISK_ROOT), currentDevice.assetDir);
+    private boolean userImageFileExists(String name) {
+        return new File(userImageDir(), name).exists();
     }
 
-    private boolean userImageFileExists(String name) {
-        return new File(userImageDir(), name).exists()
-                || new File(legacyUserImageDir(), name).exists();
+    private String userImageKey(File file) {
+        try {
+            return file.getCanonicalPath().toLowerCase(Locale.US);
+        } catch (Exception ignored) {
+            return file.getAbsolutePath().toLowerCase(Locale.US);
+        }
+    }
+
+    private String userImageLabel(File file) {
+        return file.getName();
     }
 
     private String userTargetName(String sourceName) {
@@ -1664,6 +2186,12 @@ public final class MainActivity extends Activity {
                 || lower.endsWith(".img")
                 || lower.endsWith(".ima")
                 || lower.endsWith(".imz");
+    }
+
+    private boolean isDiskSwapFileName(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".img")
+                || lower.endsWith(".ima");
     }
 
     private String supportedImageHint() {
@@ -2331,7 +2859,7 @@ public final class MainActivity extends Activity {
                 writeFully(audioTrack, mixBuffer, AUDIO_CHUNK_SAMPLES);
 
                 long now = SystemClock.uptimeMillis();
-                if (now >= nextStatsAt) {
+                if (activity.isDebugBuild() && now >= nextStatsAt) {
                     String stats = nativeDebugStats();
                     if (android.os.Build.VERSION.SDK_INT >= 24) {
                         stats += " trackUnderrun=" + audioTrack.getUnderrunCount();
@@ -2412,6 +2940,129 @@ public final class MainActivity extends Activity {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setBufferSizeInBytes(bufferBytes)
                     .build();
+        }
+    }
+
+    private static final class ScreenRecorder {
+        private static final int FRAME_RATE = 50;
+        private static final int BIT_RATE = 2_000_000;
+        private final MainActivity activity;
+        private final File outputFile;
+        private final int sourceWidth = nativeFrameWidth();
+        private final int sourceHeight = nativeFrameHeight();
+        private final int outputWidth = sourceWidth * 2;
+        private final int outputHeight = sourceHeight * 2;
+        private final int[] pixels = new int[sourceWidth * sourceHeight];
+        private final Bitmap bitmap = Bitmap.createBitmap(sourceWidth, sourceHeight, Bitmap.Config.ARGB_8888);
+        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final RectF dest = new RectF();
+        private MediaRecorder mediaRecorder;
+        private Surface surface;
+        private Thread thread;
+        private volatile boolean recording;
+
+        ScreenRecorder(MainActivity activity, File outputFile) {
+            this.activity = activity;
+            this.outputFile = outputFile;
+            paint.setFilterBitmap(false);
+        }
+
+        void start() throws Exception {
+            MediaRecorder recorder;
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                recorder = new MediaRecorder(activity.getApplicationContext());
+            } else {
+                recorder = new MediaRecorder();
+            }
+            try {
+                recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                recorder.setVideoSize(outputWidth, outputHeight);
+                recorder.setVideoFrameRate(FRAME_RATE);
+                recorder.setVideoEncodingBitRate(BIT_RATE);
+                recorder.setOutputFile(outputFile.getAbsolutePath());
+                recorder.prepare();
+                surface = recorder.getSurface();
+                mediaRecorder = recorder;
+                recording = true;
+                recorder.start();
+                thread = new Thread(this::renderLoop, "BBKScreenRecorder");
+                thread.start();
+            } catch (Exception e) {
+                recorder.release();
+                bitmap.recycle();
+                throw e;
+            }
+        }
+
+        boolean isRecording() {
+            return recording;
+        }
+
+        File stop() {
+            recording = false;
+            if (thread != null) {
+                try {
+                    thread.join(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                thread = null;
+            }
+            boolean stopped = false;
+            if (mediaRecorder != null) {
+                try {
+                    mediaRecorder.stop();
+                    stopped = true;
+                } catch (RuntimeException e) {
+                    Log.w("BBKScreenRecorder", "stop failed", e);
+                }
+                mediaRecorder.release();
+                mediaRecorder = null;
+            }
+            surface = null;
+            bitmap.recycle();
+            return stopped ? outputFile : null;
+        }
+
+        private void renderLoop() {
+            long nextFrame = System.nanoTime();
+            while (recording) {
+                drawFrame();
+                nextFrame += 1_000_000_000L / FRAME_RATE;
+                long sleepNs = nextFrame - System.nanoTime();
+                if (sleepNs > 0) {
+                    sleepForNanos(sleepNs);
+                } else {
+                    nextFrame = System.nanoTime();
+                }
+            }
+        }
+
+        private void drawFrame() {
+            if (nativeReadFrame(pixels)) {
+                bitmap.setPixels(pixels, 0, sourceWidth, 0, 0, sourceWidth, sourceHeight);
+            }
+            Surface target = surface;
+            if (target == null || !target.isValid()) return;
+            Canvas canvas = null;
+            try {
+                canvas = target.lockCanvas(null);
+                canvas.drawColor(Color.BLACK);
+                dest.set(0, 0, outputWidth, outputHeight);
+                canvas.drawBitmap(bitmap, null, dest, paint);
+            } catch (Exception e) {
+                Log.w("BBKScreenRecorder", "draw failed", e);
+            } finally {
+                if (canvas != null) {
+                    try {
+                        target.unlockCanvasAndPost(canvas);
+                    } catch (Exception e) {
+                        Log.w("BBKScreenRecorder", "post failed", e);
+                    }
+                }
+            }
         }
     }
 
@@ -2741,6 +3392,863 @@ public final class MainActivity extends Activity {
                     label.right - label.width() * 0.18f, label.top + label.height() * 0.46f, fill);
             canvas.drawRect(label.left + label.width() * 0.18f, label.top + label.height() * 0.58f,
                     label.right - label.width() * 0.28f, label.top + label.height() * 0.70f, fill);
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
+    private static final class CaptureButton extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private boolean recording;
+
+        CaptureButton(Activity activity) {
+            super(activity);
+            setClickable(true);
+            setFocusable(true);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(dpF(1.3f));
+            stroke.setColor(0xFF92A4B8);
+        }
+
+        void setRecording(boolean recording) {
+            if (this.recording == recording) return;
+            this.recording = recording;
+            invalidate();
+        }
+
+        boolean isRecording() {
+            return recording;
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            RectF body = new RectF(w * 0.14f, h * 0.22f, w * 0.68f, h * 0.78f);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(isPressed() ? 0xFFDEE7F2 : 0xFF22303D);
+            canvas.drawRoundRect(body, dpF(3), dpF(3), fill);
+            canvas.drawRoundRect(body, dpF(3), dpF(3), stroke);
+
+            if (recording) {
+                fill.setColor(isPressed() ? 0xFFFFD6D6 : 0xFFFF4A4A);
+                RectF stop = new RectF(w * 0.34f, h * 0.32f, w * 0.66f, h * 0.64f);
+                canvas.drawRoundRect(stop, dpF(1.5f), dpF(1.5f), fill);
+                return;
+            }
+
+            fill.setColor(isPressed() ? 0xFF7F93AA : 0xFFDCE7F0);
+            canvas.drawCircle(w * 0.39f, h * 0.50f, Math.min(w, h) * 0.13f, fill);
+            path.reset();
+            path.moveTo(w * 0.68f, h * 0.39f);
+            path.lineTo(w * 0.88f, h * 0.29f);
+            path.lineTo(w * 0.88f, h * 0.71f);
+            path.lineTo(w * 0.68f, h * 0.61f);
+            path.close();
+            canvas.drawPath(path, fill);
+            canvas.drawPath(path, stroke);
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
+    private final class VirtualPrinter {
+        private final int STATE_IDLE = 0;
+        private final int STATE_ESC = 1;
+        private final int STATE_PARAM = 2;
+        private final int STATE_DATA = 3;
+        private final int STATE_FS = 4;
+        private final int STATE_SKIP = 5;
+        private final int PDF_PAGE_WIDTH = 595;
+        private final int PDF_PAGE_HEIGHT = 842;
+        private final float LEFT_MARGIN = 36f;
+        private final float TOP_MARGIN = 46f;
+        private final float RIGHT_MARGIN = 36f;
+        private final float BOTTOM_MARGIN = 42f;
+        private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream(128);
+        private final int[] params = new int[8];
+        private PdfDocument document;
+        private PdfDocument.Page page;
+        private Canvas pageCanvas;
+        private int pageNumber;
+        private int state = STATE_IDLE;
+        private int escCommand;
+        private int fsCommand;
+        private int paramRemaining;
+        private int paramCount;
+        private int dataRemaining;
+        private int skipRemaining;
+        private boolean initialized;
+        private boolean finishRequested;
+        private boolean hasContent;
+        private boolean graphicsMode;
+        private boolean mode24p;
+        private boolean dbcsMode;
+        private boolean doubleWidth;
+        private boolean doubleHeight;
+        private boolean underline;
+        private boolean bold;
+        private boolean elite;
+        private boolean condensed;
+        private int graphicsT;
+        private int dpiX;
+        private int dpiY;
+        private int lineSpaceRaw;
+        private int commandLogBudget = 120;
+        private int receivedBytes;
+        private float x;
+        private float y;
+        private long lastDataMs = SystemClock.uptimeMillis();
+
+        VirtualPrinter() {
+            dotPaint.setColor(Color.BLACK);
+            dotPaint.setStyle(Paint.Style.FILL);
+            textPaint.setColor(Color.BLACK);
+            textPaint.setTextSize(10.5f);
+            textPaint.setTypeface(Typeface.MONOSPACE);
+            resetPrinterSettings();
+        }
+
+        void acceptEvents(byte[] buffer, int count) {
+            long now = SystemClock.uptimeMillis();
+            for (int i = 0; i + 1 < count; i += 2) {
+                int type = buffer[i] & 0xFF;
+                int value = buffer[i + 1] & 0xFF;
+                if (type == PRINTER_EVENT_DATA) {
+                    noteData(now);
+                    writeData(value);
+                }
+            }
+        }
+
+        void noteData(long now) {
+            initialized = true;
+            receivedBytes++;
+            lastDataMs = now;
+        }
+
+        boolean isActive() {
+            return receivedBytes > 0 || document != null;
+        }
+
+        boolean isFinishRequested() {
+            return finishRequested;
+        }
+
+        boolean shouldFinishForIdle(long now) {
+            return receivedBytes > 0 && now - lastDataMs >= PRINTER_IDLE_FINISH_MS;
+        }
+
+        File finish() throws Exception {
+            finishRequested = false;
+            flushText();
+            if (state == STATE_DATA && dataRemaining > 0) {
+                appendDebugLog("printer finishing partial graphics: remain=" + dataRemaining
+                        + " bytes=" + receivedBytes);
+                state = STATE_IDLE;
+                dataRemaining = 0;
+                graphicsT = 0;
+                graphicsMode = false;
+            } else if (state != STATE_IDLE) {
+                appendDebugLog("printer finishing incomplete command: state=" + state
+                        + " bytes=" + receivedBytes);
+                state = STATE_IDLE;
+                paramRemaining = 0;
+                skipRemaining = 0;
+            }
+            if (receivedBytes <= 0) {
+                closeDocument();
+                return null;
+            }
+            if (document == null) {
+                ensureCanvas();
+            }
+            if (!hasContent) {
+                appendDebugLog("printer saved blank PDF: bytes=" + receivedBytes);
+            }
+
+            finishPage();
+            File dir = mediaOutputDir(PRINT_DIR);
+            File outFile = new File(dir, "BBK_Print_"
+                    + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                    + ".pdf");
+            try (FileOutputStream out = new FileOutputStream(outFile)) {
+                document.writeTo(out);
+            } finally {
+                closeDocument();
+            }
+            return outFile;
+        }
+
+        private void writeData(int value) {
+            if (state == STATE_DATA) {
+                drawGraphicsByte(value);
+                return;
+            }
+            if (state == STATE_SKIP) {
+                skipRemaining--;
+                if (skipRemaining <= 0) {
+                    state = STATE_IDLE;
+                }
+                return;
+            }
+            if (state == STATE_PARAM) {
+                params[paramCount++] = value;
+                paramRemaining--;
+                if (paramRemaining <= 0) {
+                    if (fsCommand != 0) {
+                        executeFsCommand();
+                    } else {
+                        executeEscCommand();
+                    }
+                }
+                return;
+            }
+            if (state == STATE_ESC) {
+                handleEscCommand(value);
+                return;
+            }
+            if (state == STATE_FS) {
+                handleFsCommand(value);
+                return;
+            }
+
+            switch (value) {
+                case 0x0A:
+                    flushText();
+                    advanceY(lineAdvance(lineSpaceRaw));
+                    break;
+                case 0x0C:
+                    flushText();
+                    initialized = true;
+                    finishRequested = true;
+                    break;
+                case 0x0D:
+                    flushText();
+                    x = LEFT_MARGIN;
+                    break;
+                case 0x1B:
+                    flushText();
+                    state = STATE_ESC;
+                    break;
+                case 0x1C:
+                    flushText();
+                    state = STATE_FS;
+                    break;
+                case 0x0E:
+                    doubleWidth = true;
+                    break;
+                case 0x0F:
+                    condensed = true;
+                    break;
+                case 0x12:
+                    condensed = false;
+                    break;
+                case 0x14:
+                    doubleWidth = false;
+                    break;
+                default:
+                    if (value >= 0x20 || value >= 0x80) {
+                        writeTextByte(value);
+                    }
+                    break;
+            }
+        }
+
+        private void handleEscCommand(int value) {
+            escCommand = value;
+            fsCommand = 0;
+            paramCount = 0;
+            switch (value) {
+                case 0x3C:
+                    x = LEFT_MARGIN;
+                    state = STATE_IDLE;
+                    break;
+                case 0x40:
+                    resetPrinterSettings();
+                    initialized = true;
+                    state = STATE_IDLE;
+                    break;
+                case 0x30:
+                    lineSpaceRaw = 27;
+                    state = STATE_IDLE;
+                    break;
+                case 0x32:
+                    lineSpaceRaw = 30;
+                    state = STATE_IDLE;
+                    break;
+                case 0x45:
+                case 0x47:
+                    bold = true;
+                    state = STATE_IDLE;
+                    break;
+                case 0x46:
+                case 0x48:
+                    bold = false;
+                    state = STATE_IDLE;
+                    break;
+                case 0x50:
+                    elite = false;
+                    condensed = false;
+                    state = STATE_IDLE;
+                    break;
+                case 0x4D:
+                    elite = true;
+                    condensed = false;
+                    state = STATE_IDLE;
+                    break;
+                case 0x67:
+                    elite = false;
+                    condensed = true;
+                    state = STATE_IDLE;
+                    break;
+                case 0x33:
+                case 0x41:
+                case 0x4A:
+                case 0x4E:
+                case 0x55:
+                case 0x57:
+                case 0x2D:
+                case 0x21:
+                case 0x6C:
+                case 0x51:
+                case 0x70:
+                case 0x78:
+                case 0x53:
+                    paramRemaining = 1;
+                    state = STATE_PARAM;
+                    break;
+                case 0x24:
+                case 0x5C:
+                case 0x4B:
+                case 0x4C:
+                case 0x59:
+                case 0x5A:
+                    paramRemaining = 2;
+                    state = STATE_PARAM;
+                    break;
+                case 0x43:
+                    paramRemaining = 1;
+                    state = STATE_PARAM;
+                    break;
+                case 0x2A:
+                    paramRemaining = 3;
+                    state = STATE_PARAM;
+                    break;
+                case 0x28:
+                    skipRemaining = 3;
+                    state = STATE_SKIP;
+                    break;
+                default:
+                    state = STATE_IDLE;
+                    break;
+            }
+        }
+
+        private void executeEscCommand() {
+            state = STATE_IDLE;
+            tracePrinterCommand("ESC " + Integer.toHexString(escCommand)
+                    + " params=" + paramCount);
+            switch (escCommand) {
+                case 0x2A:
+                    applyDotDensity(params[0]);
+                    dataRemaining = (params[2] << 8) | params[1];
+                    if (mode24p) dataRemaining *= 3;
+                    graphicsMode = false;
+                    graphicsT = 0;
+                    beginPrintIfNeeded();
+                    tracePrinterCommand("ESC * mode=" + params[0]
+                            + " bytes=" + dataRemaining
+                            + " dpi=" + dpiX + "x" + dpiY);
+                    state = dataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                    break;
+                case 0x33:
+                    lineSpaceRaw = Math.max(1, params[0]);
+                    break;
+                case 0x41:
+                    lineSpaceRaw = Math.max(1, Math.round(params[0] * 216f / 60f));
+                    break;
+                case 0x4A:
+                    flushText();
+                    advanceY(lineAdvance(params[0]));
+                    break;
+                case 0x24:
+                    flushText();
+                    x = LEFT_MARGIN + (((params[1] << 8) | params[0]) * 72f / 60f);
+                    break;
+                case 0x5C: {
+                    flushText();
+                    int rel = (short) ((params[1] << 8) | params[0]);
+                    x += rel * 72f / 120f;
+                    if (x < LEFT_MARGIN) x = LEFT_MARGIN;
+                    break;
+                }
+                case 0x4C:
+                    dpiX = 120;
+                    dpiY = mode24p ? 60 : 72;
+                    dataRemaining = (params[1] << 8) | params[0];
+                    graphicsMode = true;
+                    graphicsT = 0;
+                    beginPrintIfNeeded();
+                    tracePrinterCommand("ESC " + Integer.toHexString(escCommand)
+                            + " bytes=" + dataRemaining
+                            + " dpi=" + dpiX + "x" + dpiY);
+                    state = dataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                    break;
+                case 0x4B:
+                case 0x59:
+                case 0x5A:
+                    dpiX = escCommand == 0x4B ? 60 : (escCommand == 0x59 ? 120 : 240);
+                    dpiY = 72;
+                    mode24p = false;
+                    dataRemaining = (params[1] << 8) | params[0];
+                    graphicsMode = true;
+                    graphicsT = 0;
+                    beginPrintIfNeeded();
+                    tracePrinterCommand("ESC " + Integer.toHexString(escCommand)
+                            + " bytes=" + dataRemaining
+                            + " dpi=" + dpiX + "x" + dpiY);
+                    state = dataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                    break;
+                case 0x21:
+                    condensed = (params[0] & 0x01) != 0;
+                    elite = (params[0] & 0x02) != 0;
+                    bold = (params[0] & 0x08) != 0;
+                    doubleWidth = (params[0] & 0x20) != 0;
+                    underline = (params[0] & 0x80) != 0;
+                    break;
+                case 0x55:
+                    break;
+                case 0x57:
+                    doubleWidth = params[0] != 0;
+                    break;
+                case 0x2D:
+                    underline = params[0] != 0;
+                    break;
+                case 0x6C:
+                    x = LEFT_MARGIN + params[0] * charAdvance(false);
+                    break;
+                case 0x51:
+                    break;
+                case 0x70:
+                case 0x78:
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        private void handleFsCommand(int value) {
+            fsCommand = value;
+            escCommand = 0;
+            paramCount = 0;
+            switch (value) {
+                case 0x26:
+                    dbcsMode = true;
+                    state = STATE_IDLE;
+                    break;
+                case 0x2E:
+                    dbcsMode = false;
+                    state = STATE_IDLE;
+                    break;
+                case 0x21:
+                case 0x2D:
+                case 0x43:
+                case 0x57:
+                    paramRemaining = 1;
+                    state = STATE_PARAM;
+                    break;
+                case 0x53:
+                    paramRemaining = 2;
+                    state = STATE_PARAM;
+                    break;
+                default:
+                    state = STATE_IDLE;
+                    break;
+            }
+        }
+
+        private void executeFsCommand() {
+            state = STATE_IDLE;
+            tracePrinterCommand("FS " + Integer.toHexString(fsCommand)
+                    + " params=" + paramCount);
+            switch (fsCommand) {
+                case 0x21:
+                    doubleWidth = (params[0] & 0x04) != 0;
+                    doubleHeight = (params[0] & 0x08) != 0;
+                    underline = (params[0] & 0x80) != 0;
+                    break;
+                case 0x2D:
+                    underline = params[0] != 0;
+                    break;
+                case 0x43:
+                    dbcsMode = true;
+                    break;
+                case 0x57:
+                    doubleWidth = params[0] != 0;
+                    doubleHeight = params[0] != 0;
+                    break;
+                case 0x53:
+                    break;
+                default:
+                    break;
+            }
+            fsCommand = 0;
+        }
+
+        private void tracePrinterCommand(String message) {
+            if (commandLogBudget <= 0 || !isDebugBuild()) return;
+            commandLogBudget--;
+            appendDebugLog("printer " + message);
+        }
+
+        private void applyDotDensity(int mode) {
+            switch (mode) {
+                case 0:
+                    dpiX = 60;
+                    dpiY = 72;
+                    mode24p = false;
+                    break;
+                case 1:
+                case 2:
+                    dpiX = 120;
+                    dpiY = 72;
+                    mode24p = false;
+                    break;
+                case 3:
+                    dpiX = 240;
+                    dpiY = 72;
+                    mode24p = false;
+                    break;
+                case 4:
+                    dpiX = 80;
+                    dpiY = 72;
+                    mode24p = false;
+                    break;
+                case 5:
+                    dpiX = 72;
+                    dpiY = 72;
+                    mode24p = false;
+                    break;
+                case 6:
+                    dpiX = 90;
+                    dpiY = 72;
+                    mode24p = false;
+                    break;
+                case 7:
+                    dpiX = 144;
+                    dpiY = 72;
+                    mode24p = false;
+                    break;
+                case 32:
+                    dpiX = 60;
+                    dpiY = 180;
+                    mode24p = true;
+                    break;
+                case 33:
+                    dpiX = 120;
+                    dpiY = 180;
+                    mode24p = true;
+                    break;
+                case 38:
+                    dpiX = 90;
+                    dpiY = 180;
+                    mode24p = true;
+                    break;
+                case 39:
+                    dpiX = 180;
+                    dpiY = 180;
+                    mode24p = true;
+                    break;
+                case 40:
+                    dpiX = 360;
+                    dpiY = 180;
+                    mode24p = true;
+                    break;
+                default:
+                    dpiX = 180;
+                    dpiY = 180;
+                    mode24p = true;
+                    break;
+            }
+        }
+
+        private void drawGraphicsByte(int value) {
+            beginPrintIfNeeded();
+            ensureCanvas();
+            float dotW = Math.max(0.55f, 72f / Math.max(1, dpiX));
+            float dotH = Math.max(0.55f, 72f / Math.max(1, dpiY));
+            int mask = 0x80;
+            for (int bit = 0; bit < 8; bit++) {
+                if ((value & mask) != 0) {
+                    float px = x;
+                    float py = y + (graphicsT * 8 + bit) * 72f / Math.max(1, dpiY);
+                    if (px <= PDF_PAGE_WIDTH - RIGHT_MARGIN && py <= PDF_PAGE_HEIGHT - BOTTOM_MARGIN) {
+                        pageCanvas.drawRect(px, py, px + dotW, py + dotH, dotPaint);
+                        hasContent = true;
+                    }
+                }
+                mask >>= 1;
+            }
+
+            graphicsT++;
+            if (graphicsMode || !mode24p) {
+                graphicsT = 0;
+                x += 72f / Math.max(1, dpiX);
+            } else if (graphicsT == 3) {
+                graphicsT = 0;
+                x += 72f / Math.max(1, dpiX);
+            }
+
+            dataRemaining--;
+            if (dataRemaining <= 0) {
+                state = STATE_IDLE;
+                graphicsT = 0;
+                if (graphicsMode) {
+                    graphicsMode = false;
+                } else {
+                    x = LEFT_MARGIN;
+                }
+            }
+        }
+
+        private void writeTextByte(int value) {
+            beginPrintIfNeeded();
+            textBuffer.write(value);
+            if (!dbcsMode && value < 0x80 && textBuffer.size() >= 96) {
+                flushText();
+            } else if (textBuffer.size() >= 192) {
+                flushText();
+            }
+        }
+
+        private void flushText() {
+            if (textBuffer.size() == 0) return;
+            beginPrintIfNeeded();
+            ensureCanvas();
+            String text = new String(textBuffer.toByteArray(), PRINTER_TEXT_CHARSET)
+                    .replace('\u0000', ' ');
+            textBuffer.reset();
+            if (text.isEmpty()) return;
+            for (int i = 0; i < text.length(); ) {
+                int codePoint = text.codePointAt(i);
+                i += Character.charCount(codePoint);
+                if (codePoint == '\r') {
+                    x = LEFT_MARGIN;
+                    continue;
+                }
+                if (codePoint == '\n') {
+                    x = LEFT_MARGIN;
+                    advanceY(lineAdvance(lineSpaceRaw));
+                    ensureCanvas();
+                    continue;
+                }
+                drawTextGlyph(new String(Character.toChars(codePoint)), isWideCodePoint(codePoint));
+            }
+        }
+
+        private void drawTextGlyph(String text, boolean wide) {
+            configureTextPaint(wide);
+            float advance = charAdvance(wide);
+            if (x + advance > PDF_PAGE_WIDTH - RIGHT_MARGIN) {
+                x = LEFT_MARGIN;
+                advanceY(lineAdvance(lineSpaceRaw));
+                ensureCanvas();
+            }
+            float baseline = y + textPaint.getTextSize();
+            pageCanvas.drawText(text, x, baseline, textPaint);
+            hasContent = true;
+            x += advance;
+        }
+
+        private void configureTextPaint(boolean wide) {
+            textPaint.setColor(Color.BLACK);
+            textPaint.setUnderlineText(underline);
+            textPaint.setFakeBoldText(bold);
+            textPaint.setTypeface(Typeface.MONOSPACE);
+            float size = wide ? 11.5f : 10.5f;
+            if (doubleHeight) size *= 2f;
+            textPaint.setTextSize(size);
+            textPaint.setTextScaleX(doubleWidth ? 1.85f : 1f);
+        }
+
+        private float charAdvance(boolean wide) {
+            float cpi = condensed ? 17.1f : (elite ? 12f : 10f);
+            float advance = 72f / cpi;
+            if (wide) advance *= 2f;
+            if (doubleWidth) advance *= 2f;
+            return advance;
+        }
+
+        private boolean isWideCodePoint(int codePoint) {
+            Character.UnicodeScript script = Character.UnicodeScript.of(codePoint);
+            return codePoint > 0xFF
+                    || script == Character.UnicodeScript.HAN
+                    || script == Character.UnicodeScript.HIRAGANA
+                    || script == Character.UnicodeScript.KATAKANA
+                    || script == Character.UnicodeScript.HANGUL;
+        }
+
+        private void beginPrintIfNeeded() {
+            initialized = true;
+            if (y > PDF_PAGE_HEIGHT - BOTTOM_MARGIN) {
+                y = TOP_MARGIN;
+            }
+        }
+
+        private void ensureCanvas() {
+            if (document == null) {
+                document = new PdfDocument();
+            }
+            if (page == null) {
+                startPage();
+            }
+        }
+
+        private void startPage() {
+            pageNumber++;
+            PdfDocument.PageInfo info = new PdfDocument.PageInfo.Builder(
+                    PDF_PAGE_WIDTH, PDF_PAGE_HEIGHT, pageNumber).create();
+            page = document.startPage(info);
+            pageCanvas = page.getCanvas();
+            pageCanvas.drawColor(Color.WHITE);
+        }
+
+        private void finishPage() {
+            if (document != null && page != null) {
+                document.finishPage(page);
+                page = null;
+                pageCanvas = null;
+            }
+        }
+
+        private void nextPage() {
+            if (document == null) {
+                y = TOP_MARGIN;
+                x = LEFT_MARGIN;
+                return;
+            }
+            finishPage();
+            x = LEFT_MARGIN;
+            y = TOP_MARGIN;
+            startPage();
+        }
+
+        private void advanceY(float amount) {
+            y += amount;
+            if (y + textPaint.getTextSize() > PDF_PAGE_HEIGHT - BOTTOM_MARGIN) {
+                nextPage();
+            }
+        }
+
+        private float lineAdvance(int raw) {
+            return raw * 72f / (mode24p ? 180f : 216f);
+        }
+
+        private void resetPrinterSettings() {
+            state = STATE_IDLE;
+            escCommand = 0;
+            fsCommand = 0;
+            paramRemaining = 0;
+            paramCount = 0;
+            dataRemaining = 0;
+            skipRemaining = 0;
+            finishRequested = false;
+            graphicsMode = false;
+            mode24p = false;
+            dbcsMode = false;
+            doubleWidth = false;
+            doubleHeight = false;
+            underline = false;
+            bold = false;
+            elite = false;
+            condensed = false;
+            graphicsT = 0;
+            dpiX = 120;
+            dpiY = 72;
+            lineSpaceRaw = 30;
+            x = LEFT_MARGIN;
+            y = TOP_MARGIN;
+            textBuffer.reset();
+        }
+
+        private void closeDocument() {
+            try {
+                finishPage();
+            } catch (Exception ignored) {
+            }
+            if (document != null) {
+                document.close();
+                document = null;
+            }
+            page = null;
+            pageCanvas = null;
+            initialized = false;
+        }
+    }
+
+    private static final class PrinterButton extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private boolean printing;
+
+        PrinterButton(Activity activity) {
+            super(activity);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeWidth(dpF(1.3f));
+            stroke.setColor(0xFF92A4B8);
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeWidth(dpF(1.2f));
+            line.setStrokeCap(Paint.Cap.ROUND);
+            line.setColor(0xFFDCE6F1);
+        }
+
+        void setPrinting(boolean printing) {
+            if (this.printing == printing) return;
+            this.printing = printing;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            RectF body = new RectF(w * 0.14f, h * 0.24f, w * 0.86f, h * 0.78f);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(0xFF22303D);
+            canvas.drawRoundRect(body, dpF(3), dpF(3), fill);
+            canvas.drawRoundRect(body, dpF(3), dpF(3), stroke);
+
+            RectF paper = new RectF(w * 0.28f, h * 0.12f, w * 0.72f, h * 0.42f);
+            fill.setColor(0xFFE7EEF5);
+            canvas.drawRoundRect(paper, dpF(1.5f), dpF(1.5f), fill);
+            canvas.drawRoundRect(paper, dpF(1.5f), dpF(1.5f), stroke);
+            line.setColor(0xFF52677A);
+            canvas.drawLine(paper.left + w * 0.08f, paper.top + h * 0.11f,
+                    paper.right - w * 0.08f, paper.top + h * 0.11f, line);
+            canvas.drawLine(paper.left + w * 0.08f, paper.top + h * 0.20f,
+                    paper.right - w * 0.14f, paper.top + h * 0.20f, line);
+
+            RectF slot = new RectF(w * 0.25f, h * 0.54f, w * 0.75f, h * 0.64f);
+            fill.setColor(0xFF0D141B);
+            canvas.drawRoundRect(slot, dpF(1.2f), dpF(1.2f), fill);
+
+            fill.setColor(printing ? 0xFF2EFF75 : 0xFF173C23);
+            RectF lamp = new RectF(w * 0.68f, h * 0.39f, w * 0.77f, h * 0.49f);
+            canvas.drawRoundRect(lamp, dpF(1), dpF(1), fill);
+            canvas.drawRoundRect(lamp, dpF(1), dpF(1), stroke);
+            line.setColor(0xFFDCE6F1);
         }
 
         private float dpF(float value) {

@@ -41,6 +41,13 @@ extern ergo_sys_cfg_t g_ergo_sys_cfg;
 extern unsigned char* romfile;
 extern void* MapperContext;
 extern int MapperVariant;
+#ifdef BBK_ANDROID
+extern void bbk_android_printer_data(unsigned char data);
+extern void bbk_android_printer_control(unsigned char data);
+extern unsigned char bbk_android_printer_status(void);
+extern void bbk_android_printer_sb2k_eio_control(unsigned char data);
+extern unsigned char bbk_android_printer_sb2k_eio_status(unsigned char reg4026);
+#endif
 
 // inno asic
 static int           bMapRam;  // FF01 D3
@@ -102,6 +109,18 @@ static unsigned long nSPSb2kResetWrites;
 static int nSPSb2kZeroRun;
 static int nSPSb2kLastStatus;
 
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+static unsigned long nSPSb2kDacOpens;
+static unsigned long nSPSb2kDacWrites;
+static unsigned long nSPSb2kDacOutSamples;
+static unsigned long nSPSb2kDacDppDrops;
+static unsigned long nSPSb2kDacDrainBytes;
+static unsigned long nSPSb2kDacMaxOutCount;
+static int nSPSb2kDacRate;
+static int nSPSb2kDacLastDiv;
+static int nSPSb2kDacLastByte;
+#endif
+
 static int nResetLPC;
 static int bRunLPC;
 static int reqLPC;
@@ -110,6 +129,7 @@ static int thdLPC;
 
 static int lpc_eos;
 static int lpc_status_end;
+static const int SB2K_LPC_STATUS_TAIL_MS = 90;
 
 static unsigned char* BIOS;
 
@@ -154,6 +174,75 @@ static void lpc_update_max_unsigned(unsigned long* ptr, unsigned long value)
 					__ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 	}
 }
+
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+static void sb2k_dac_debug_reset()
+{
+	__atomic_store_n(&nSPSb2kDacOpens, 0UL, __ATOMIC_RELAXED);
+	__atomic_store_n(&nSPSb2kDacWrites, 0UL, __ATOMIC_RELAXED);
+	__atomic_store_n(&nSPSb2kDacOutSamples, 0UL, __ATOMIC_RELAXED);
+	__atomic_store_n(&nSPSb2kDacDppDrops, 0UL, __ATOMIC_RELAXED);
+	__atomic_store_n(&nSPSb2kDacDrainBytes, 0UL, __ATOMIC_RELAXED);
+	__atomic_store_n(&nSPSb2kDacMaxOutCount, 0UL, __ATOMIC_RELAXED);
+	lpc_atomic_store_int(&nSPSb2kDacRate, 48000);
+	lpc_atomic_store_int(&nSPSb2kDacLastDiv, 0);
+	lpc_atomic_store_int(&nSPSb2kDacLastByte, 0);
+}
+
+static void sb2k_dac_debug_record_open(int rate, int div)
+{
+	__atomic_fetch_add(&nSPSb2kDacOpens, 1UL, __ATOMIC_RELAXED);
+	lpc_atomic_store_int(&nSPSb2kDacRate, rate);
+	lpc_atomic_store_int(&nSPSb2kDacLastDiv, div);
+}
+
+static void sb2k_dac_debug_record_write(int data)
+{
+	__atomic_fetch_add(&nSPSb2kDacWrites, 1UL, __ATOMIC_RELAXED);
+	lpc_atomic_store_int(&nSPSb2kDacLastByte, data & 0xFF);
+}
+
+static void sb2k_dac_debug_record_drop()
+{
+	__atomic_fetch_add(&nSPSb2kDacDppDrops, 1UL, __ATOMIC_RELAXED);
+}
+
+static void sb2k_dac_debug_record_output(int data, int out_count)
+{
+	__atomic_fetch_add(&nSPSb2kDacOutSamples, (unsigned long)out_count, __ATOMIC_RELAXED);
+	lpc_update_max_unsigned(&nSPSb2kDacMaxOutCount, (unsigned long)out_count);
+	lpc_atomic_store_int(&nSPSb2kDacLastByte, data & 0xFF);
+}
+
+static void sb2k_dac_debug_record_drain()
+{
+	__atomic_fetch_add(&nSPSb2kDacDrainBytes, 1UL, __ATOMIC_RELAXED);
+}
+
+static void sb2k_dac_debug_append(char* buffer, int buffer_size, int* offset)
+{
+	if (!offset || *offset >= buffer_size) return;
+	*offset += snprintf(buffer + *offset, buffer_size - *offset,
+			"sb2k_dac{open=%lu,rate=%d,div=%d,w=%lu,out=%lu,drop=%lu,drain=%lu,maxout=%lu,last=%02X} ",
+			__atomic_load_n(&nSPSb2kDacOpens, __ATOMIC_RELAXED),
+			lpc_atomic_load_int(&nSPSb2kDacRate),
+			lpc_atomic_load_int(&nSPSb2kDacLastDiv),
+			__atomic_load_n(&nSPSb2kDacWrites, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kDacOutSamples, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kDacDppDrops, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kDacDrainBytes, __ATOMIC_RELAXED),
+			__atomic_load_n(&nSPSb2kDacMaxOutCount, __ATOMIC_RELAXED),
+			lpc_atomic_load_int(&nSPSb2kDacLastByte));
+}
+#else
+static void sb2k_dac_debug_reset() {}
+static void sb2k_dac_debug_record_open(int rate, int div) { (void)rate; (void)div; }
+static void sb2k_dac_debug_record_write(int data) { (void)data; }
+static void sb2k_dac_debug_record_drop() {}
+static void sb2k_dac_debug_record_output(int data, int out_count) { (void)data; (void)out_count; }
+static void sb2k_dac_debug_record_drain() {}
+static void sb2k_dac_debug_append(char* buffer, int buffer_size, int* offset) { (void)buffer; (void)buffer_size; (void)offset; }
+#endif
 
 static void lpc_fifo_clear()
 {
@@ -254,7 +343,7 @@ static void lpc_fifo_stop()
 void MAP171_GetLpcDebugStats(char* buffer, int buffer_size)
 {
 	if (!buffer || buffer_size <= 0) return;
-	snprintf(buffer, buffer_size,
+	int offset = snprintf(buffer, buffer_size,
 			"lpc_fifo{fill=%d,hi=%lu,w=%lu,r=%lu,full_wait=%lu,empty_wait=%lu,reset=%lu,fail=%lu,eos=%d,end=%d} "
 			"sb2k_lpc{status=%lu,end_reads=%lu,data=%lu,zero=%lu,zero_run=%d,zero_max=%lu,rst=%lu,last=%02X} ",
 			lpc_atomic_load_int(&nSPCount),
@@ -275,6 +364,9 @@ void MAP171_GetLpcDebugStats(char* buffer, int buffer_size)
 			__atomic_load_n(&nSPSb2kMaxZeroRun, __ATOMIC_RELAXED),
 			__atomic_load_n(&nSPSb2kResetWrites, __ATOMIC_RELAXED),
 			lpc_atomic_load_int(&nSPSb2kLastStatus));
+	if (offset < 0) offset = 0;
+	if (offset > buffer_size) offset = buffer_size;
+	sb2k_dac_debug_append(buffer, buffer_size, &offset);
 	buffer[buffer_size - 1] = '\0';
 }
 
@@ -347,6 +439,9 @@ int LPCThreadProc(void* lpParam)
 			if (0 == sys_aux_audio_drain() &&
 				lpc_fifo_is_running() &&
 				!lpc_atomic_load_int(&nResetLPC)) {
+				if (MapperVariant == 1) {
+					sys_sleep(SB2K_LPC_STATUS_TAIL_MS);
+				}
 				lpc_set_status_end(1);
 			}
 		}
@@ -704,18 +799,12 @@ uint8 MAP171_Read(uint16 addr)
 	switch (addr) {
 		case 0xFF40:
 			return 0;
-		case 0xFF48: {
-			unsigned status = 0;
-#if 0
-			if (!nes->lpt->Error())   status |= 0x08;
-			if (nes->lpt->Select())   status |= 0x10;
-			if (nes->lpt->PaperOut()) status |= 0x20;
-			if (!nes->lpt->Ack())     status |= 0x40;
-			if (nes->lpt->BusyN())    status |= 0x80;
+		case 0xFF48:
+#ifdef BBK_ANDROID
+			return bbk_android_printer_status();
+#else
+			return 0;
 #endif
-			data = status;
-		}
-			return data;
 		case 0xFF50:
 			// PC Card
 			return 0;
@@ -1068,7 +1157,9 @@ void MAP171_Write(uint16 addr, uint8 data)
 		case 0xFF40:	// PCDaCtPortO/PCCDataPort
 			// D4 : Signal to PC's ERROR
 			// D[3:0] : Output PC data
-			//nes->lpt->Write(data);
+#ifdef BBK_ANDROID
+			bbk_android_printer_data(data);
+#endif
 			break;
 		case 0xFF48:	// PCCtrlPortI/PCCStatsPortI/PCDataPortIH
 			// D[7:4] : PC input data
@@ -1077,10 +1168,9 @@ void MAP171_Write(uint16 addr, uint8 data)
 			break;
 		case 0xFF50:	// PCDataPortIL/PCCCtrlPoutO
 			// D[3:0] : PC input data
-			//nes->lpt->StrobeN(!(data & 1));
-			//nes->lpt->LineFeedN(!(data & 2));
-			//nes->lpt->Reset(!(data & 4));
-			//nes->lpt->SelectPrinterN(!(data & 8));
+#ifdef BBK_ANDROID
+			bbk_android_printer_control(data);
+#endif
 			break;
 
 //------------------------------------------------------------------------------

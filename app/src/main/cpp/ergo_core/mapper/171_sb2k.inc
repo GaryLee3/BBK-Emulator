@@ -769,6 +769,7 @@ void MAP171_SB2K_Reset(void)
 	thiz->dac_rate = 48000;
 	thiz->dac_resample_accum = 0;
 	sb2k_dpp_init(&thiz->dac_dpp);
+	sb2k_dac_debug_reset();
 	thiz->disk_access = 0;
 	thiz->speech_end = 0;
 	thiz->speech_padding = 0;
@@ -789,7 +790,13 @@ static unsigned char MAP171_SB2K_ExRead(uint16 addr)
 		case 0x4022: data = thiz->reg4022; break;
 		case 0x4023: data = thiz->reg4023 & 1; break;
 		case 0x4024: data = thiz->reg4024; break;
-		case 0x4026: data = thiz->reg4026 | 0x38; break;
+		case 0x4026:
+#ifdef BBK_ANDROID
+			data = bbk_android_printer_sb2k_eio_status(thiz->reg4026);
+#else
+			data = (thiz->reg4026 | 0x28) & 0xEF;
+#endif
+			break;
 		case 0x4032: data = thiz->reg4032; break;
 		case 0x4033: data = thiz->reg4033; break;
 		case 0x4034: data = thiz->reg4034; break;
@@ -949,6 +956,7 @@ static void sb2k_open_dac(MapperSB2K* thiz)
 	int div = ((thiz->reg4034 & 15) + 1) * (thiz->reg4035 + 1);
 	if (div <= 0) div = 1;
 	thiz->dac_rate = sb2k_nearest_dac_rate(1662607 / div);
+	sb2k_dac_debug_record_open(thiz->dac_rate, div);
 	thiz->dac_resample_accum = 0;
 	sb2k_dpp_init(&thiz->dac_dpp);
 	thiz->dac_on = 1;
@@ -969,6 +977,7 @@ static void sb2k_push_dac_output_byte(MapperSB2K* thiz, unsigned char data)
 	out_count = thiz->dac_resample_accum / thiz->dac_rate;
 	thiz->dac_resample_accum %= thiz->dac_rate;
 	if (out_count <= 0) return;
+	sb2k_dac_debug_record_output(data, out_count);
 
 	while (out_count > 0) {
 		int chunk = out_count > (int)(sizeof(out) / sizeof(out[0]))
@@ -984,11 +993,15 @@ static void sb2k_push_dac_sample(MapperSB2K* thiz, unsigned char data)
 {
 	unsigned char out;
 
+	sb2k_dac_debug_record_write(data);
 	if (!thiz->dac_on) {
 		sb2k_open_dac(thiz);
 	}
 
-	if (sb2k_dpp_put_data(&thiz->dac_dpp, data) != 0) return;
+	if (sb2k_dpp_put_data(&thiz->dac_dpp, data) != 0) {
+		sb2k_dac_debug_record_drop();
+		return;
+	}
 
 	while (sb2k_dpp_get_data(&thiz->dac_dpp, &out) == 0) {
 		sb2k_push_dac_output_byte(thiz, out);
@@ -1000,6 +1013,7 @@ static void sb2k_close_dac(MapperSB2K* thiz)
 	unsigned char out;
 
 	while (sb2k_dpp_drain(&thiz->dac_dpp, &out) == 0) {
+		sb2k_dac_debug_record_drain();
 		sb2k_push_dac_output_byte(thiz, out);
 	}
 	thiz->dac_on = 0;
@@ -1029,6 +1043,11 @@ static void MAP171_SB2K_ExWrite(uint16 addr, uint8 data)
 		case 0x4023:
 			thiz->reg4023 = data & 1;
 			break;
+		case 0x4025:
+#ifdef BBK_ANDROID
+			bbk_android_printer_data(data);
+#endif
+			break;
 		case 0x4026:
 			if (((thiz->reg4026 ^ data) & 0x02) && (data & 0x02)) {
 				sb2k_expad_write(&thiz->expad, 1, 0);
@@ -1040,6 +1059,9 @@ static void MAP171_SB2K_ExWrite(uint16 addr, uint8 data)
 				thiz->speech_end = 0;
 			}
 			thiz->reg4026 = data & 0x7F;
+#ifdef BBK_ANDROID
+			bbk_android_printer_sb2k_eio_control(thiz->reg4026);
+#endif
 			break;
 		case 0x4027:
 			sb2k_push_dac_sample(thiz, data);
@@ -1210,6 +1232,8 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 			thiz->dac_on = 0;
 			thiz->dac_rate = 48000;
 			thiz->dac_resample_accum = 0;
+			sb2k_dpp_init(&thiz->dac_dpp);
+			sb2k_dac_debug_reset();
 			sb2k_expad_reset(&thiz->expad);
 			thiz->ram_boot_trace_frames = 90;
 			VPPU_SwitchToStdFromUMState();
