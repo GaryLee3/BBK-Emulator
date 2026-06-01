@@ -107,7 +107,7 @@ void Joy_Reset()
 
 void Joy_Write4016(unsigned char data)
 {
-	if (JOY_IS_SB2K_MACHINE()) {
+	if (JOY_IS_SB2K_COMPUTER()) {
 		JOY_SB2K_PRINTER_CONTROL(data);
 	}
 	if (JOY_IS_SB2K_COMPUTER()) {

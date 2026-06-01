@@ -97,6 +97,7 @@ public final class MainActivity extends Activity {
     private static final String PRINT_DIR = "Print";
     private static final long DEBUG_LOG_MAX_BYTES = 4L * 1024L * 1024L;
     private static final int PRINTER_EVENT_DATA = 1;
+    private static final int PRINTER_EVENT_SB2K_RESET = 2;
     private static final long PRINTER_IDLE_FINISH_MS = 6000L;
     private static final Charset PRINTER_TEXT_CHARSET = printerTextCharset();
     private static final String IMPORT_ENTRY = "导入手机镜像...";
@@ -1873,7 +1874,12 @@ public final class MainActivity extends Activity {
     }
 
     private boolean supportsVirtualPrinter() {
-        return currentDevice.machine == MACHINE_BBK || currentDevice.machine == MACHINE_SB2K;
+        return currentDevice.machine == MACHINE_BBK
+                || (isSb2kVirtualPrinterEnabled() && currentDevice.machine == MACHINE_SB2K);
+    }
+
+    private boolean isSb2kVirtualPrinterEnabled() {
+        return isDebugBuild();
     }
 
     private void pollVirtualPrinter() {
@@ -1887,7 +1893,8 @@ public final class MainActivity extends Activity {
                 break;
             }
             if (virtualPrinter == null) {
-                virtualPrinter = new VirtualPrinter();
+                virtualPrinter = new VirtualPrinter(
+                        isSb2kVirtualPrinterEnabled() && currentDevice.machine == MACHINE_SB2K);
             }
             virtualPrinter.acceptEvents(printerEventBuffer, read);
             if (virtualPrinter.isFinishRequested()) {
@@ -2491,8 +2498,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean currentDeviceSupportsAutoMouse() {
-        return currentDevice.machine == MACHINE_BBK
-                || isYuxingDevice(currentDevice);
+        return isYuxingDevice(currentDevice);
     }
 
     private void releasePanelKeys() {
@@ -3477,16 +3483,24 @@ public final class MainActivity extends Activity {
         private final int STATE_SKIP = 5;
         private final int PDF_PAGE_WIDTH = 595;
         private final int PDF_PAGE_HEIGHT = 842;
+        private final int LPT_DEFAULT_LEFT_MARGIN = 60;
+        private final int LPT_DEFAULT_TOP_MARGIN = 96;
+        private final int LPT_DEFAULT_X_SCALE = 3;
+        private final int LPT_DEFAULT_Y_SCALE = 3;
+        private final int LPT_PAGE_WIDTH = 1660;
+        private final int LPT_PAGE_HEIGHT = 2340;
         private final float LEFT_MARGIN = 36f;
         private final float TOP_MARGIN = 46f;
         private final float RIGHT_MARGIN = 36f;
         private final float BOTTOM_MARGIN = 42f;
+        private final boolean strictSb2kLpt;
         private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final ByteArrayOutputStream textBuffer = new ByteArrayOutputStream(128);
         private final ByteArrayOutputStream rawData = new ByteArrayOutputStream(8192);
         private final int[] params = new int[8];
         private final int[] scanParams = new int[3];
+        private final int[] lptParams = new int[8];
         private PdfDocument document;
         private PdfDocument.Page page;
         private Canvas pageCanvas;
@@ -3506,6 +3520,7 @@ public final class MainActivity extends Activity {
         private int scanSkipRemaining;
         private boolean scanMode24p;
         private boolean initialized;
+        private boolean printerStarted;
         private boolean finishRequested;
         private boolean hasContent;
         private boolean graphicsMode;
@@ -3533,14 +3548,44 @@ public final class MainActivity extends Activity {
         private float x;
         private float y;
         private long lastDataMs = SystemClock.uptimeMillis();
+        private boolean lptReset;
+        private boolean lptStrobe;
+        private boolean lptLineFeed;
+        private boolean lptSelectPrinter;
+        private boolean lptInitialized;
+        private boolean lptMode24p;
+        private boolean lptGraphicsMode;
+        private int lptSyncCount;
+        private int lptWidth;
+        private int lptHeight;
+        private int lptEscCommand;
+        private int lptDataRemaining;
+        private int lptDataState;
+        private int lptParamRemaining;
+        private int lptParamCount;
+        private int lptX;
+        private int lptY;
+        private int lptT;
+        private int lptScaleX;
+        private int lptScaleY;
+        private int lptLeftMargin;
+        private int lptTopMargin;
+        private int lptGraphicsDots;
+        private int lptDpiX;
+        private int lptDpiY;
+        private int lptLineSpace;
+        private int lptPageWidth;
+        private int lptPageHeight;
 
-        VirtualPrinter() {
+        VirtualPrinter(boolean strictSb2kLpt) {
+            this.strictSb2kLpt = strictSb2kLpt;
             dotPaint.setColor(Color.BLACK);
             dotPaint.setStyle(Paint.Style.FILL);
             textPaint.setColor(Color.BLACK);
             textPaint.setTextSize(10.5f);
             textPaint.setTypeface(Typeface.MONOSPACE);
             resetPrinterSettings();
+            resetStrictLptState();
         }
 
         void acceptEvents(byte[] buffer, int count) {
@@ -3552,8 +3597,27 @@ public final class MainActivity extends Activity {
                     noteData(now);
                     rawData.write(value);
                     scanData(value);
+                } else if (type == PRINTER_EVENT_SB2K_RESET && strictSb2kLpt) {
+                    if (handleStrictLptResetEvent()) {
+                        break;
+                    }
                 }
             }
+        }
+
+        private boolean handleStrictLptResetEvent() {
+            if (receivedBytes <= 0 && document == null) {
+                resetStrictLptState();
+                return false;
+            }
+            lptInitialized = false;
+            lptDataState = STATE_IDLE;
+            lptDataRemaining = 0;
+            lptParamRemaining = 0;
+            lptParamCount = 0;
+            finishRequested = true;
+            appendDebugLog("printer SB2K reset finish requested: bytes=" + receivedBytes);
+            return true;
         }
 
         void noteData(long now) {
@@ -3580,6 +3644,14 @@ public final class MainActivity extends Activity {
             if (data.length <= 0) {
                 closeDocument();
                 return null;
+            }
+            if (!strictSb2kLpt && isIgnorableProbeJob(data)) {
+                appendDebugLog("printer ignored probe job: bytes=" + data.length);
+                closeDocument();
+                return null;
+            }
+            if (strictSb2kLpt) {
+                return finishStrictLpt(data);
             }
             resetPrinterSettings();
             for (byte value : data) {
@@ -3608,6 +3680,43 @@ public final class MainActivity extends Activity {
                 appendDebugLog("printer saved blank PDF: bytes=" + receivedBytes);
             }
 
+            return writePrintOutput(data);
+        }
+
+        private boolean isIgnorableProbeJob(byte[] data) {
+            return data.length == 1 && (data[0] & 0xFF) == 0x00;
+        }
+
+        private File finishStrictLpt(byte[] data) throws Exception {
+            resetPrinterSettings();
+            resetStrictLptState();
+            for (byte value : data) {
+                writeStrictLptData(value & 0xFF);
+            }
+            if (lptDataState == STATE_DATA && lptDataRemaining > 0) {
+                appendDebugLog("printer finishing partial LPT graphics: remain=" + lptDataRemaining
+                        + " bytes=" + receivedBytes);
+                finishGraphicsBlock("partial remain=" + lptDataRemaining);
+                lptDataState = STATE_IDLE;
+                lptDataRemaining = 0;
+                lptT = 0;
+                lptGraphicsMode = false;
+            } else if (lptDataState != STATE_IDLE) {
+                appendDebugLog("printer finishing incomplete LPT command: state=" + lptDataState
+                        + " bytes=" + receivedBytes);
+                lptDataState = STATE_IDLE;
+                lptParamRemaining = 0;
+            }
+            if (document == null) {
+                ensureCanvas();
+            }
+            if (!hasContent) {
+                appendDebugLog("printer saved blank PDF: bytes=" + receivedBytes);
+            }
+            return writePrintOutput(data);
+        }
+
+        private File writePrintOutput(byte[] data) throws Exception {
             finishPage();
             File dir = mediaOutputDir(PRINT_DIR);
             String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
@@ -3687,7 +3796,7 @@ public final class MainActivity extends Activity {
                     scanState = STATE_PARAM;
                     break;
                 case 0x43:
-                    scanParamRemaining = 1;
+                    scanParamRemaining = 2;
                     scanState = STATE_PARAM;
                     break;
                 case 0x28:
@@ -3719,6 +3828,302 @@ public final class MainActivity extends Activity {
                 default:
                     break;
             }
+        }
+
+        private void writeStrictLptData(int value) {
+            lptSyncCount = 0;
+
+            switch (lptDataState) {
+                case STATE_DATA:
+                    if (lptDataRemaining > 0) {
+                        lptDataRemaining--;
+                        drawStrictLptBits(value);
+                        if (lptDataRemaining == 0) {
+                            finishGraphicsBlock("complete");
+                            lptDataState = STATE_IDLE;
+                            if (lptGraphicsMode) {
+                                lptGraphicsMode = false;
+                                lptScaleY = LPT_DEFAULT_Y_SCALE;
+                            } else {
+                                lptX = 0;
+                            }
+                        }
+                    }
+                    break;
+                case STATE_IDLE:
+                    switch (value) {
+                        case 0x0A:
+                            lptY += strictLptLineAdvance(lptLineSpace);
+                            break;
+                        case 0x0C:
+                            lptInitialized = false;
+                            lptPrinterStop();
+                            finishRequested = true;
+                            break;
+                        case 0x0D:
+                            lptX = 0;
+                            break;
+                        case 0x1B:
+                            lptDataState = STATE_ESC;
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
+                case STATE_ESC:
+                    handleStrictLptEscCommand(value);
+                    break;
+                case STATE_PARAM:
+                    lptDataRemaining--;
+                    lptParamRemaining = lptDataRemaining;
+                    if (lptParamCount < lptParams.length) {
+                        lptParams[lptParamCount] = value;
+                    }
+                    lptParamCount++;
+                    if (lptDataRemaining <= 0) {
+                        executeStrictLptEscCommand();
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        private void handleStrictLptEscCommand(int value) {
+            lptEscCommand = value;
+            lptParamCount = 0;
+            switch (value) {
+                case 0x3C:
+                    lptX = 0;
+                    lptDataState = STATE_IDLE;
+                    break;
+                case 0x40:
+                    if (!lptInitialized) {
+                        lptInitialized = true;
+                        lptDataRemaining = 0;
+                        lptDataState = STATE_IDLE;
+                        resetStrictLptPrintConfig();
+                        lptY = 0;
+                        lptLineSpace = 30;
+                        lptPrinterStart();
+                    }
+                    lptX = 0;
+                    break;
+                case 0x33:
+                case 0x4A:
+                case 0x4E:
+                    lptDataRemaining = 1;
+                    lptParamRemaining = 1;
+                    lptDataState = STATE_PARAM;
+                    break;
+                case 0x43:
+                case 0x4C:
+                    lptDataRemaining = 2;
+                    lptParamRemaining = 2;
+                    lptDataState = STATE_PARAM;
+                    break;
+                case 0x2A:
+                    lptDataRemaining = 3;
+                    lptParamRemaining = 3;
+                    lptDataState = STATE_PARAM;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        private void executeStrictLptEscCommand() {
+            lptDataState = STATE_IDLE;
+            tracePrinterCommand("LPT ESC " + Integer.toHexString(lptEscCommand)
+                    + " params=" + lptParamCount);
+            switch (lptEscCommand) {
+                case 0x2A:
+                    applyStrictLptDotDensity(lptParams[0]);
+                    lptDataRemaining = (lptParams[2] << 8) | lptParams[1];
+                    if (lptMode24p) lptDataRemaining *= 3;
+                    lptT = 0;
+                    beginGraphicsBlock("LPT ESC *", lptParams[0], lptDataRemaining);
+                    tracePrinterCommand("LPT ESC * mode=" + lptParams[0]
+                            + " bytes=" + lptDataRemaining
+                            + " dpi=" + lptDpiX + "x" + lptDpiY);
+                    lptDataState = lptDataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                    break;
+                case 0x33:
+                    lptLineSpace = lptParams[0];
+                    break;
+                case 0x43:
+                    break;
+                case 0x4A:
+                    lptY += strictLptLineAdvance(lptParams[0]);
+                    break;
+                case 0x4C:
+                    if (lptMode24p) {
+                        lptDpiX = 120;
+                        lptDpiY = 60;
+                    } else {
+                        lptDpiX = 120;
+                        lptDpiY = 72;
+                    }
+                    lptScaleY = LPT_DEFAULT_Y_SCALE * 2;
+                    lptDataRemaining = (lptParams[1] << 8) | lptParams[0];
+                    lptT = 0;
+                    lptGraphicsMode = true;
+                    lptGraphicsDots = 8;
+                    beginGraphicsBlock("LPT ESC L", -1, lptDataRemaining);
+                    tracePrinterCommand("LPT ESC L bytes=" + lptDataRemaining
+                            + " dpi=" + lptDpiX + "x" + lptDpiY);
+                    lptDataState = lptDataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                    break;
+                case 0x4E:
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        private void applyStrictLptDotDensity(int mode) {
+            switch (mode) {
+                case 0:
+                    lptDpiX = 60;
+                    lptDpiY = 72;
+                    lptMode24p = false;
+                    break;
+                case 1:
+                case 2:
+                    lptDpiX = 120;
+                    lptDpiY = 72;
+                    lptMode24p = false;
+                    break;
+                case 3:
+                    lptDpiX = 240;
+                    lptDpiY = 72;
+                    lptMode24p = false;
+                    break;
+                case 4:
+                    lptDpiX = 80;
+                    lptDpiY = 72;
+                    lptMode24p = false;
+                    break;
+                case 5:
+                    lptDpiX = 72;
+                    lptDpiY = 72;
+                    lptMode24p = false;
+                    break;
+                case 6:
+                    lptDpiX = 90;
+                    lptDpiY = 72;
+                    lptMode24p = false;
+                    break;
+                case 7:
+                    lptDpiX = 144;
+                    lptDpiY = 72;
+                    lptMode24p = false;
+                    break;
+                case 32:
+                    lptDpiX = 60;
+                    lptDpiY = 180;
+                    lptMode24p = true;
+                    break;
+                case 33:
+                    lptDpiX = 120;
+                    lptDpiY = 180;
+                    lptMode24p = true;
+                    break;
+                case 38:
+                    lptDpiX = 90;
+                    lptDpiY = 180;
+                    lptMode24p = true;
+                    break;
+                case 39:
+                    lptDpiX = 180;
+                    lptDpiY = 180;
+                    lptMode24p = true;
+                    break;
+                case 40:
+                    lptDpiX = 360;
+                    lptDpiY = 180;
+                    lptMode24p = true;
+                    break;
+                default:
+                    lptDpiX = 180;
+                    lptDpiY = 180;
+                    lptMode24p = true;
+                    break;
+            }
+        }
+
+        private int strictLptLineAdvance(int raw) {
+            return raw * lptDpiY / (lptMode24p ? 180 : 216);
+        }
+
+        private void drawStrictLptBits(int value) {
+            if (!lptInitialized) return;
+            ensureCanvas();
+            graphicsBlockBytes++;
+            int byteValue = value & 0xFF;
+            if (byteValue != 0) graphicsBlockNonZero++;
+            graphicsBlockDots += Integer.bitCount(byteValue);
+
+            int mask = 0x80;
+            for (int bit = 0; bit < 8; bit++) {
+                if ((value & mask) != 0) {
+                    int px = lptX;
+                    int py = lptY + lptT * 8 + bit;
+                    int left = (px + lptLeftMargin) * lptScaleX;
+                    int top = (py + lptTopMargin) * lptScaleY;
+                    int right = left + lptScaleX;
+                    int bottom = top + lptScaleY;
+                    drawStrictLptRect(left, top, right, bottom);
+                }
+                mask >>= 1;
+            }
+
+            lptT++;
+            if (lptGraphicsMode || !lptMode24p) {
+                lptT = 0;
+                lptX++;
+            } else if (lptT == 3) {
+                lptT = 0;
+                lptX++;
+            }
+        }
+
+        private void drawStrictLptRect(int left, int top, int right, int bottom) {
+            int maxRight = lptPageWidth * LPT_DEFAULT_X_SCALE;
+            int maxBottom = lptPageHeight * LPT_DEFAULT_Y_SCALE;
+            if (right <= 0 || bottom <= 0 || left >= maxRight || top >= maxBottom) return;
+            if (left < 0) left = 0;
+            if (top < 0) top = 0;
+            if (right > maxRight) right = maxRight;
+            if (bottom > maxBottom) bottom = maxBottom;
+            float pdfLeft = strictLptPdfX(left);
+            float pdfTop = strictLptPdfY(top);
+            float pdfRight = strictLptPdfX(right);
+            float pdfBottom = strictLptPdfY(bottom);
+            pageCanvas.drawRect(pdfLeft, pdfTop, pdfRight, pdfBottom, dotPaint);
+            hasContent = true;
+        }
+
+        private float strictLptPdfX(int value) {
+            return value * (float) PDF_PAGE_WIDTH / (LPT_PAGE_WIDTH * LPT_DEFAULT_X_SCALE);
+        }
+
+        private float strictLptPdfY(int value) {
+            return value * (float) PDF_PAGE_HEIGHT / (LPT_PAGE_HEIGHT * LPT_DEFAULT_Y_SCALE);
+        }
+
+        private void lptPrinterStart() {
+            lptLeftMargin = LPT_DEFAULT_LEFT_MARGIN;
+            lptTopMargin = LPT_DEFAULT_TOP_MARGIN;
+            lptScaleX = LPT_DEFAULT_X_SCALE;
+            lptScaleY = LPT_DEFAULT_Y_SCALE;
+            lptPageWidth = LPT_PAGE_WIDTH;
+            lptPageHeight = LPT_PAGE_HEIGHT;
+            ensureCanvas();
+        }
+
+        private void lptPrinterStop() {
+            finishPage();
         }
 
         private void writeData(int value) {
@@ -3806,7 +4211,12 @@ public final class MainActivity extends Activity {
                     state = STATE_IDLE;
                     break;
                 case 0x40:
-                    resetPrinterSettings();
+                    if (!printerStarted) {
+                        resetPrinterSettings();
+                        printerStarted = true;
+                    } else {
+                        x = LEFT_MARGIN;
+                    }
                     initialized = true;
                     state = STATE_IDLE;
                     break;
@@ -3869,7 +4279,7 @@ public final class MainActivity extends Activity {
                     state = STATE_PARAM;
                     break;
                 case 0x43:
-                    paramRemaining = 1;
+                    paramRemaining = 2;
                     state = STATE_PARAM;
                     break;
                 case 0x2A:
@@ -4335,6 +4745,7 @@ public final class MainActivity extends Activity {
             dataRemaining = 0;
             skipRemaining = 0;
             finishRequested = false;
+            printerStarted = false;
             graphicsMode = false;
             mode24p = false;
             dbcsMode = false;
@@ -4358,6 +4769,41 @@ public final class MainActivity extends Activity {
             x = LEFT_MARGIN;
             y = TOP_MARGIN;
             textBuffer.reset();
+        }
+
+        private void resetStrictLptState() {
+            lptReset = false;
+            lptStrobe = false;
+            lptLineFeed = false;
+            lptSelectPrinter = false;
+            lptInitialized = false;
+            lptSyncCount = 0;
+            lptWidth = 0;
+            lptHeight = 0;
+            lptEscCommand = 0;
+            lptDataRemaining = 0;
+            lptDataState = STATE_IDLE;
+            lptParamRemaining = 0;
+            lptParamCount = 0;
+            resetStrictLptPrintConfig();
+        }
+
+        private void resetStrictLptPrintConfig() {
+            lptX = 0;
+            lptY = 0;
+            lptT = 0;
+            lptScaleX = LPT_DEFAULT_X_SCALE;
+            lptScaleY = LPT_DEFAULT_Y_SCALE;
+            lptLeftMargin = 0;
+            lptTopMargin = 0;
+            lptMode24p = false;
+            lptGraphicsMode = false;
+            lptGraphicsDots = 0;
+            lptDpiX = 0;
+            lptDpiY = 0;
+            lptLineSpace = 0;
+            lptPageWidth = LPT_PAGE_WIDTH;
+            lptPageHeight = LPT_PAGE_HEIGHT;
         }
 
         private void closeDocument() {

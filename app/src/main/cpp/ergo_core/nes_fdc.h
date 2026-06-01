@@ -34,6 +34,7 @@ typedef struct tagFDC FDC;
 	// to do
 	int FdcEject(FDC* thiz);// { return 0; }
 	int FdcSetWriteProtect(FDC* thiz, int bWP);// { return 0; }
+	void FdcMarkDiskChanged(FDC* thiz);
 
 	int FdcCheckIRQ(FDC* thiz);// { return bFdcIrq; }
 
@@ -70,6 +71,7 @@ struct tagFDC {
 	int		bFdcIrq;
 	int		bFdcHwReset;
 	int		bFdcSoftReset;
+	int		bDiskChanged;
 
 	int		bFdcDataBytes;
 
