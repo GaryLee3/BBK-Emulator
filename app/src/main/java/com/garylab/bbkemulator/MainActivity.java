@@ -11,6 +11,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.pdf.PdfDocument;
@@ -99,6 +100,7 @@ public final class MainActivity extends Activity {
     private static final int PRINTER_EVENT_DATA = 1;
     private static final int PRINTER_EVENT_SB2K_RESET = 2;
     private static final long PRINTER_IDLE_FINISH_MS = 6000L;
+    private static final long PRINTER_PREVIEW_REFRESH_MS = 64L;
     private static final Charset PRINTER_TEXT_CHARSET = printerTextCharset();
     private static final String IMPORT_ENTRY = "导入手机镜像...";
     private static final String MANAGE_ENTRY = "管理已导入镜像...";
@@ -1920,27 +1922,91 @@ public final class MainActivity extends Activity {
         VirtualPrinter printer = virtualPrinter;
         if (printer == null) {
             setPrinterButtonActive(false);
+            clearPrinterPreview();
             return;
         }
         virtualPrinter = null;
         setPrinterButtonActive(false);
+        Bitmap preview = showToast ? printer.createPreviewSnapshot() : null;
         Thread finisher = new Thread(() -> {
             try {
                 File file = printer.finish();
                 if (file != null) {
                     appendDebugLog("printer saved: " + file.getAbsolutePath());
                     if (showToast) {
-                        handler.post(() -> showMessage("打印已保存：" + file.getName()));
+                        handler.post(() -> showPrintPreviewDialog(file, preview));
+                    } else if (preview != null) {
+                        preview.recycle();
                     }
+                } else if (preview != null) {
+                    preview.recycle();
                 }
             } catch (Exception e) {
+                if (preview != null) preview.recycle();
                 appendDebugLog("printer failed: " + e.getMessage());
                 if (showToast) {
                     handler.post(() -> showDialogMessage("打印失败", e.getMessage()));
                 }
+            } finally {
+                handler.post(this::clearPrinterPreview);
             }
         }, "BBKPrinterFinish");
         finisher.start();
+    }
+
+    private void publishPrinterPreview(Bitmap paper, float focusY, boolean active) {
+        if (emulatorView != null) {
+            emulatorView.setPrinterPreview(paper, focusY, active);
+        }
+    }
+
+    private void clearPrinterPreview() {
+        if (emulatorView != null) {
+            emulatorView.clearPrinterPreview();
+        }
+    }
+
+    private void showPrintPreviewDialog(File file, Bitmap preview) {
+        if (preview == null || preview.isRecycled()) {
+            showMessage("打印已保存：" + file.getName());
+            return;
+        }
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(4), dp(6), dp(4), 0);
+
+        TextView label = new TextView(this);
+        label.setText("已保存：" + file.getName());
+        label.setTextColor(0xFF263442);
+        label.setTextSize(13);
+        label.setGravity(Gravity.CENTER);
+        label.setPadding(0, 0, 0, dp(8));
+        panel.addView(label, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        ImageView image = new ImageView(this);
+        image.setImageBitmap(preview);
+        image.setAdjustViewBounds(true);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setBackgroundColor(0xFFF4F6F8);
+        image.setPadding(dp(6), dp(6), dp(6), dp(6));
+        image.setMaxHeight(dp(520));
+        panel.addView(image, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("打印完成")
+                .setView(panel)
+                .setPositiveButton("知道了", null)
+                .create();
+        dialog.setOnDismissListener(d -> {
+            image.setImageDrawable(null);
+            if (!preview.isRecycled()) preview.recycle();
+        });
+        dialog.show();
     }
 
     private void setPrinterButtonActive(boolean active) {
@@ -3087,12 +3153,22 @@ public final class MainActivity extends Activity {
         private final int[] pixels = new int[width * height];
         private final Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Paint previewFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint previewStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF dest = new RectF();
+        private final Rect previewSrc = new Rect();
+        private final RectF previewDest = new RectF();
+        private Bitmap printerPreviewBitmap;
+        private float printerPreviewFocusY;
+        private boolean printerPreviewActive;
         private long lastFrameSerial = -1;
 
         EmulatorView(Activity activity) {
             super(activity);
             paint.setFilterBitmap(false);
+            previewStroke.setStyle(Paint.Style.STROKE);
+            previewStroke.setStrokeWidth(dpF(1));
+            previewStroke.setColor(0x8898A8B9);
         }
 
         void refreshFromNative() {
@@ -3116,6 +3192,20 @@ public final class MainActivity extends Activity {
             }
         }
 
+        void setPrinterPreview(Bitmap bitmap, float focusY, boolean active) {
+            printerPreviewBitmap = bitmap;
+            printerPreviewFocusY = focusY;
+            printerPreviewActive = active && bitmap != null && !bitmap.isRecycled();
+            invalidate();
+        }
+
+        void clearPrinterPreview() {
+            printerPreviewBitmap = null;
+            printerPreviewActive = false;
+            printerPreviewFocusY = 0f;
+            invalidate();
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
@@ -3128,6 +3218,56 @@ public final class MainActivity extends Activity {
             float top = (getHeight() - drawHeight) * 0.5f;
             dest.set(left, top, left + drawWidth, top + drawHeight);
             canvas.drawBitmap(bitmap, null, dest, paint);
+            drawPrinterPreview(canvas);
+        }
+
+        private void drawPrinterPreview(Canvas canvas) {
+            Bitmap paper = printerPreviewBitmap;
+            if (!printerPreviewActive || paper == null || paper.isRecycled()) return;
+
+            float gapTop = dest.bottom;
+            float gapBottom = getHeight();
+            float gapHeight = gapBottom - gapTop;
+            if (gapHeight < dpF(24)) return;
+
+            float sideMargin = Math.max(dpF(10), getWidth() * 0.08f);
+            float windowLeft = Math.max(sideMargin, dest.left + sideMargin * 0.35f);
+            float windowRight = Math.min(getWidth() - sideMargin, dest.right - sideMargin * 0.35f);
+            if (windowRight - windowLeft < dpF(120)) return;
+
+            float padY = Math.min(dpF(6), gapHeight * 0.18f);
+            float windowTop = gapTop + padY;
+            float windowBottom = gapBottom - padY;
+            if (windowBottom - windowTop < dpF(18)) return;
+
+            previewDest.set(windowLeft, windowTop, windowRight, windowBottom);
+            previewFill.setStyle(Paint.Style.FILL);
+            previewFill.setColor(0xEE05080A);
+            canvas.drawRect(windowLeft, windowTop - dpF(2), windowRight, windowBottom + dpF(2), previewFill);
+
+            float scale = previewDest.width() / paper.getWidth();
+            int srcHeight = Math.max(1, Math.min(paper.getHeight(),
+                    Math.round(previewDest.height() / Math.max(0.01f, scale))));
+            int focus = Math.round(printerPreviewFocusY);
+            int srcTop = focus - Math.round(srcHeight * 0.72f);
+            if (srcTop < 0) srcTop = 0;
+            if (srcTop + srcHeight > paper.getHeight()) srcTop = paper.getHeight() - srcHeight;
+            previewSrc.set(0, srcTop, paper.getWidth(), srcTop + srcHeight);
+
+            canvas.save();
+            canvas.clipRect(previewDest);
+            canvas.drawBitmap(paper, previewSrc, previewDest, paint);
+            canvas.restore();
+
+            previewFill.setStyle(Paint.Style.FILL);
+            previewFill.setColor(0x66000000);
+            canvas.drawRect(windowLeft, windowTop, windowRight, windowTop + dpF(2), previewFill);
+            canvas.drawRect(windowLeft, windowBottom - dpF(2), windowRight, windowBottom, previewFill);
+            canvas.drawRect(windowLeft, windowTop, windowRight, windowBottom, previewStroke);
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
         }
     }
 
@@ -3501,6 +3641,7 @@ public final class MainActivity extends Activity {
         private final int[] params = new int[8];
         private final int[] scanParams = new int[3];
         private final int[] lptParams = new int[8];
+        private final PrinterPreviewRenderer previewRenderer;
         private PdfDocument document;
         private PdfDocument.Page page;
         private Canvas pageCanvas;
@@ -3548,6 +3689,8 @@ public final class MainActivity extends Activity {
         private float x;
         private float y;
         private long lastDataMs = SystemClock.uptimeMillis();
+        private long lastPreviewPublishMs;
+        private boolean previewDirty;
         private boolean lptReset;
         private boolean lptStrobe;
         private boolean lptLineFeed;
@@ -3579,6 +3722,7 @@ public final class MainActivity extends Activity {
 
         VirtualPrinter(boolean strictSb2kLpt) {
             this.strictSb2kLpt = strictSb2kLpt;
+            this.previewRenderer = strictSb2kLpt ? null : new PrinterPreviewRenderer();
             dotPaint.setColor(Color.BLACK);
             dotPaint.setStyle(Paint.Style.FILL);
             textPaint.setColor(Color.BLACK);
@@ -3597,12 +3741,17 @@ public final class MainActivity extends Activity {
                     noteData(now);
                     rawData.write(value);
                     scanData(value);
+                    if (previewRenderer != null) {
+                        previewRenderer.writeData(value);
+                        previewDirty = true;
+                    }
                 } else if (type == PRINTER_EVENT_SB2K_RESET && strictSb2kLpt) {
                     if (handleStrictLptResetEvent()) {
                         break;
                     }
                 }
             }
+            publishPreviewIfNeeded(now, false);
         }
 
         private boolean handleStrictLptResetEvent() {
@@ -3636,6 +3785,22 @@ public final class MainActivity extends Activity {
 
         boolean shouldFinishForIdle(long now) {
             return receivedBytes > 0 && now - lastDataMs >= PRINTER_IDLE_FINISH_MS;
+        }
+
+        Bitmap createPreviewSnapshot() {
+            if (previewRenderer == null || receivedBytes <= 0) return null;
+            previewRenderer.flushText();
+            publishPreviewIfNeeded(SystemClock.uptimeMillis(), true);
+            return previewRenderer.snapshot();
+        }
+
+        private void publishPreviewIfNeeded(long now, boolean force) {
+            if (previewRenderer == null || !previewDirty && !force) return;
+            if (!force && now - lastPreviewPublishMs < PRINTER_PREVIEW_REFRESH_MS) return;
+            lastPreviewPublishMs = now;
+            previewDirty = false;
+            publishPrinterPreview(previewRenderer.paperBitmap(),
+                    previewRenderer.focusYPixels(), receivedBytes > 0);
         }
 
         File finish() throws Exception {
@@ -3827,6 +3992,602 @@ public final class MainActivity extends Activity {
                     break;
                 default:
                     break;
+            }
+        }
+
+        private final class PrinterPreviewRenderer {
+            private final int PREVIEW_WIDTH = 720;
+            private final int PREVIEW_HEIGHT = 2400;
+            private final float PREVIEW_SCALE = PREVIEW_WIDTH / (float) PDF_PAGE_WIDTH;
+            private final Bitmap paper = Bitmap.createBitmap(
+                    PREVIEW_WIDTH, PREVIEW_HEIGHT, Bitmap.Config.ARGB_8888);
+            private final Canvas paperCanvas = new Canvas(paper);
+            private final Paint previewPaperPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint previewDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint previewTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint previewRulePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final ByteArrayOutputStream previewTextBuffer = new ByteArrayOutputStream(128);
+            private final int[] previewParams = new int[8];
+            private int previewState = STATE_IDLE;
+            private int previewEscCommand;
+            private int previewFsCommand;
+            private int previewParamRemaining;
+            private int previewParamCount;
+            private int previewDataRemaining;
+            private int previewSkipRemaining;
+            private boolean previewPrinterStarted;
+            private boolean previewGraphicsMode;
+            private boolean previewMode24p;
+            private boolean previewDbcsMode;
+            private boolean previewDoubleWidth;
+            private boolean previewDoubleHeight;
+            private boolean previewUnderline;
+            private boolean previewBold;
+            private boolean previewElite;
+            private boolean previewCondensed;
+            private int previewGraphicsT;
+            private int previewDpiX = 120;
+            private int previewDpiY = 72;
+            private int previewLineSpaceRaw = 30;
+            private float previewX = LEFT_MARGIN;
+            private float previewY = TOP_MARGIN;
+
+            PrinterPreviewRenderer() {
+                previewPaperPaint.setStyle(Paint.Style.FILL);
+                previewDotPaint.setStyle(Paint.Style.FILL);
+                previewDotPaint.setColor(Color.BLACK);
+                previewTextPaint.setColor(Color.BLACK);
+                previewTextPaint.setTypeface(Typeface.MONOSPACE);
+                previewTextPaint.setAntiAlias(true);
+                previewRulePaint.setStyle(Paint.Style.STROKE);
+                previewRulePaint.setStrokeWidth(Math.max(1f, PREVIEW_SCALE));
+                previewRulePaint.setColor(0xFFE4E7EC);
+                clearPaper();
+            }
+
+            Bitmap paperBitmap() {
+                return paper;
+            }
+
+            float focusYPixels() {
+                return Math.max(0f, previewY * PREVIEW_SCALE);
+            }
+
+            Bitmap snapshot() {
+                flushText();
+                int bottom = Math.round((previewY + 96f) * PREVIEW_SCALE);
+                bottom = Math.max(Math.round((TOP_MARGIN + 220f) * PREVIEW_SCALE), bottom);
+                bottom = Math.min(PREVIEW_HEIGHT, bottom);
+                int maxHeight = Math.min(PREVIEW_HEIGHT, 1500);
+                int top = Math.max(0, bottom - maxHeight);
+                int height = Math.max(1, bottom - top);
+                return Bitmap.createBitmap(paper, 0, top, PREVIEW_WIDTH, height);
+            }
+
+            void writeData(int value) {
+                switch (previewState) {
+                    case STATE_DATA:
+                        drawPreviewGraphicsByte(value);
+                        break;
+                    case STATE_SKIP:
+                        previewSkipRemaining--;
+                        if (previewSkipRemaining <= 0) previewState = STATE_IDLE;
+                        break;
+                    case STATE_PARAM:
+                        if (previewParamCount < previewParams.length) {
+                            previewParams[previewParamCount] = value;
+                        }
+                        previewParamCount++;
+                        previewParamRemaining--;
+                        if (previewParamRemaining <= 0) {
+                            if (previewEscCommand == 0 && previewFsCommand != 0) {
+                                executePreviewFsCommand();
+                            } else {
+                                executePreviewEscCommand();
+                            }
+                        }
+                        break;
+                    case STATE_ESC:
+                        handlePreviewEscCommand(value);
+                        break;
+                    case STATE_FS:
+                        handlePreviewFsCommand(value);
+                        break;
+                    case STATE_IDLE:
+                    default:
+                        if (value == 0x1B) {
+                            flushText();
+                            previewState = STATE_ESC;
+                        } else if (value == 0x1C) {
+                            flushText();
+                            previewState = STATE_FS;
+                        } else if (value == 0x0C) {
+                            flushText();
+                            drawPageSeparator();
+                            previewX = LEFT_MARGIN;
+                            advancePreviewY(72f);
+                        } else {
+                            writePreviewTextByte(value);
+                        }
+                        break;
+                }
+            }
+
+            private void handlePreviewEscCommand(int value) {
+                previewEscCommand = value;
+                previewFsCommand = 0;
+                previewParamCount = 0;
+                switch (value) {
+                    case 0x40:
+                        if (!previewPrinterStarted) {
+                            resetPreviewSettings();
+                            previewPrinterStarted = true;
+                        } else {
+                            previewX = LEFT_MARGIN;
+                        }
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x30:
+                        previewLineSpaceRaw = 27;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x32:
+                        previewLineSpaceRaw = 30;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x45:
+                    case 0x47:
+                        previewBold = true;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x46:
+                    case 0x48:
+                        previewBold = false;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x50:
+                        previewElite = false;
+                        previewCondensed = false;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x4D:
+                        previewElite = true;
+                        previewCondensed = false;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x67:
+                        previewElite = false;
+                        previewCondensed = true;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x33:
+                    case 0x41:
+                    case 0x4A:
+                    case 0x4E:
+                    case 0x55:
+                    case 0x57:
+                    case 0x2D:
+                    case 0x21:
+                    case 0x6C:
+                    case 0x51:
+                    case 0x70:
+                    case 0x78:
+                    case 0x53:
+                        previewParamRemaining = 1;
+                        previewState = STATE_PARAM;
+                        break;
+                    case 0x24:
+                    case 0x5C:
+                    case 0x4B:
+                    case 0x4C:
+                    case 0x59:
+                    case 0x5A:
+                    case 0x43:
+                        previewParamRemaining = 2;
+                        previewState = STATE_PARAM;
+                        break;
+                    case 0x2A:
+                        previewParamRemaining = 3;
+                        previewState = STATE_PARAM;
+                        break;
+                    case 0x28:
+                        previewSkipRemaining = 3;
+                        previewState = STATE_SKIP;
+                        break;
+                    default:
+                        previewState = STATE_IDLE;
+                        break;
+                }
+            }
+
+            private void executePreviewEscCommand() {
+                previewState = STATE_IDLE;
+                switch (previewEscCommand) {
+                    case 0x2A:
+                        applyPreviewDotDensity(previewParams[0]);
+                        previewDataRemaining = (previewParams[2] << 8) | previewParams[1];
+                        if (previewMode24p) previewDataRemaining *= 3;
+                        previewGraphicsMode = false;
+                        previewGraphicsT = 0;
+                        previewState = previewDataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                        break;
+                    case 0x33:
+                        previewLineSpaceRaw = Math.max(1, previewParams[0]);
+                        break;
+                    case 0x41:
+                        previewLineSpaceRaw = Math.max(1, Math.round(previewParams[0] * 216f / 60f));
+                        break;
+                    case 0x4A:
+                        flushText();
+                        advancePreviewY(previewLineAdvance(previewParams[0]));
+                        break;
+                    case 0x24:
+                        flushText();
+                        previewX = LEFT_MARGIN + (((previewParams[1] << 8) | previewParams[0]) * 72f / 60f);
+                        break;
+                    case 0x5C: {
+                        flushText();
+                        int rel = (short) ((previewParams[1] << 8) | previewParams[0]);
+                        previewX += rel * 72f / 120f;
+                        if (previewX < LEFT_MARGIN) previewX = LEFT_MARGIN;
+                        break;
+                    }
+                    case 0x4C:
+                        previewDpiX = 120;
+                        previewDpiY = previewMode24p ? 60 : 72;
+                        previewDataRemaining = (previewParams[1] << 8) | previewParams[0];
+                        previewGraphicsMode = true;
+                        previewGraphicsT = 0;
+                        previewState = previewDataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                        break;
+                    case 0x4B:
+                    case 0x59:
+                    case 0x5A:
+                        previewDpiX = previewEscCommand == 0x4B ? 60 : (previewEscCommand == 0x59 ? 120 : 240);
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        previewDataRemaining = (previewParams[1] << 8) | previewParams[0];
+                        previewGraphicsMode = true;
+                        previewGraphicsT = 0;
+                        previewState = previewDataRemaining > 0 ? STATE_DATA : STATE_IDLE;
+                        break;
+                    case 0x21:
+                        previewCondensed = (previewParams[0] & 0x01) != 0;
+                        previewElite = (previewParams[0] & 0x02) != 0;
+                        previewBold = (previewParams[0] & 0x08) != 0;
+                        previewDoubleWidth = (previewParams[0] & 0x20) != 0;
+                        previewUnderline = (previewParams[0] & 0x80) != 0;
+                        break;
+                    case 0x57:
+                        previewDoubleWidth = previewParams[0] != 0;
+                        break;
+                    case 0x2D:
+                        previewUnderline = previewParams[0] != 0;
+                        break;
+                    case 0x6C:
+                        previewX = LEFT_MARGIN + previewParams[0] * previewCharAdvance(false);
+                        break;
+                    default:
+                        break;
+                }
+            }
+
+            private void handlePreviewFsCommand(int value) {
+                previewFsCommand = value;
+                previewEscCommand = 0;
+                previewParamCount = 0;
+                switch (value) {
+                    case 0x26:
+                        previewDbcsMode = true;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x2E:
+                        previewDbcsMode = false;
+                        previewState = STATE_IDLE;
+                        break;
+                    case 0x21:
+                    case 0x2D:
+                    case 0x43:
+                    case 0x57:
+                        previewParamRemaining = 1;
+                        previewState = STATE_PARAM;
+                        break;
+                    case 0x53:
+                        previewParamRemaining = 2;
+                        previewState = STATE_PARAM;
+                        break;
+                    default:
+                        previewState = STATE_IDLE;
+                        break;
+                }
+            }
+
+            private void executePreviewFsCommand() {
+                previewState = STATE_IDLE;
+                switch (previewFsCommand) {
+                    case 0x21:
+                        previewDoubleWidth = (previewParams[0] & 0x04) != 0;
+                        previewDoubleHeight = (previewParams[0] & 0x08) != 0;
+                        previewUnderline = (previewParams[0] & 0x80) != 0;
+                        break;
+                    case 0x2D:
+                        previewUnderline = previewParams[0] != 0;
+                        break;
+                    case 0x43:
+                        previewDbcsMode = true;
+                        break;
+                    case 0x57:
+                        previewDoubleWidth = previewParams[0] != 0;
+                        previewDoubleHeight = previewParams[0] != 0;
+                        break;
+                    default:
+                        break;
+                }
+                previewFsCommand = 0;
+            }
+
+            private void writePreviewTextByte(int value) {
+                previewTextBuffer.write(value);
+                if (value == '\n' || value == '\r') {
+                    flushText();
+                } else if (!previewDbcsMode && value < 0x80 && previewTextBuffer.size() >= 48) {
+                    flushText();
+                } else if (previewTextBuffer.size() >= 96) {
+                    flushText();
+                }
+            }
+
+            private void flushText() {
+                if (previewState == STATE_PARAM && previewFsCommand != 0
+                        && previewParamRemaining <= 0) {
+                    executePreviewFsCommand();
+                }
+                if (previewTextBuffer.size() == 0) return;
+                String text = new String(previewTextBuffer.toByteArray(), PRINTER_TEXT_CHARSET)
+                        .replace('\u0000', ' ');
+                previewTextBuffer.reset();
+                if (text.isEmpty()) return;
+                for (int i = 0; i < text.length(); ) {
+                    int codePoint = text.codePointAt(i);
+                    i += Character.charCount(codePoint);
+                    if (codePoint == '\r') {
+                        previewX = LEFT_MARGIN;
+                    } else if (codePoint == '\n') {
+                        previewX = LEFT_MARGIN;
+                        advancePreviewY(previewLineAdvance(previewLineSpaceRaw));
+                    } else {
+                        drawPreviewTextGlyph(new String(Character.toChars(codePoint)),
+                                isWideCodePoint(codePoint));
+                    }
+                }
+            }
+
+            private void drawPreviewTextGlyph(String text, boolean wide) {
+                configurePreviewTextPaint(wide);
+                float advance = previewCharAdvance(wide);
+                if (previewX + advance > PDF_PAGE_WIDTH - RIGHT_MARGIN) {
+                    previewX = LEFT_MARGIN;
+                    advancePreviewY(previewLineAdvance(previewLineSpaceRaw));
+                }
+                ensurePreviewRoom(previewTextPaint.getTextSize() / PREVIEW_SCALE + 12f);
+                float baseline = previewY + previewTextPaint.getTextSize() / PREVIEW_SCALE;
+                paperCanvas.drawText(text, scalePreviewX(previewX), scalePreviewY(baseline), previewTextPaint);
+                previewX += advance;
+            }
+
+            private void configurePreviewTextPaint(boolean wide) {
+                previewTextPaint.setColor(Color.BLACK);
+                previewTextPaint.setUnderlineText(previewUnderline);
+                previewTextPaint.setFakeBoldText(previewBold);
+                previewTextPaint.setTypeface(Typeface.MONOSPACE);
+                float size = wide ? 11.5f : 10.5f;
+                if (previewDoubleHeight) size *= 2f;
+                previewTextPaint.setTextSize(size * PREVIEW_SCALE);
+                previewTextPaint.setTextScaleX(previewDoubleWidth ? 1.85f : 1f);
+            }
+
+            private void drawPreviewGraphicsByte(int value) {
+                ensurePreviewRoom((previewGraphicsT * 8 + 10) * 72f / Math.max(1, previewDpiY));
+                float dotW = Math.max(1f, (72f / Math.max(1, previewDpiX)) * PREVIEW_SCALE);
+                float dotH = Math.max(1f, (72f / Math.max(1, previewDpiY)) * PREVIEW_SCALE);
+                int mask = 0x80;
+                for (int bit = 0; bit < 8; bit++) {
+                    if ((value & mask) != 0) {
+                        float px = previewX;
+                        float py = previewY + (previewGraphicsT * 8 + bit) * 72f / Math.max(1, previewDpiY);
+                        if (px <= PDF_PAGE_WIDTH - RIGHT_MARGIN) {
+                            float left = scalePreviewX(px);
+                            float top = scalePreviewY(py);
+                            paperCanvas.drawRect(left, top, left + dotW, top + dotH, previewDotPaint);
+                        }
+                    }
+                    mask >>= 1;
+                }
+
+                previewGraphicsT++;
+                if (previewGraphicsMode || !previewMode24p) {
+                    previewGraphicsT = 0;
+                    previewX += 72f / Math.max(1, previewDpiX);
+                } else if (previewGraphicsT == 3) {
+                    previewGraphicsT = 0;
+                    previewX += 72f / Math.max(1, previewDpiX);
+                }
+
+                previewDataRemaining--;
+                if (previewDataRemaining <= 0) {
+                    previewState = STATE_IDLE;
+                    previewGraphicsT = 0;
+                    if (previewGraphicsMode) {
+                        previewGraphicsMode = false;
+                    } else {
+                        previewX = LEFT_MARGIN;
+                    }
+                }
+            }
+
+            private void applyPreviewDotDensity(int mode) {
+                switch (mode) {
+                    case 0:
+                        previewDpiX = 60;
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        break;
+                    case 1:
+                    case 2:
+                        previewDpiX = 120;
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        break;
+                    case 3:
+                        previewDpiX = 240;
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        break;
+                    case 4:
+                        previewDpiX = 80;
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        break;
+                    case 5:
+                        previewDpiX = 72;
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        break;
+                    case 6:
+                        previewDpiX = 90;
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        break;
+                    case 7:
+                        previewDpiX = 144;
+                        previewDpiY = 72;
+                        previewMode24p = false;
+                        break;
+                    case 32:
+                        previewDpiX = 60;
+                        previewDpiY = 180;
+                        previewMode24p = true;
+                        break;
+                    case 33:
+                        previewDpiX = 120;
+                        previewDpiY = 180;
+                        previewMode24p = true;
+                        break;
+                    case 38:
+                        previewDpiX = 90;
+                        previewDpiY = 180;
+                        previewMode24p = true;
+                        break;
+                    case 39:
+                        previewDpiX = 180;
+                        previewDpiY = 180;
+                        previewMode24p = true;
+                        break;
+                    case 40:
+                        previewDpiX = 360;
+                        previewDpiY = 180;
+                        previewMode24p = true;
+                        break;
+                    default:
+                        previewDpiX = 180;
+                        previewDpiY = 180;
+                        previewMode24p = true;
+                        break;
+                }
+            }
+
+            private void resetPreviewSettings() {
+                previewState = STATE_IDLE;
+                previewEscCommand = 0;
+                previewFsCommand = 0;
+                previewParamRemaining = 0;
+                previewParamCount = 0;
+                previewDataRemaining = 0;
+                previewSkipRemaining = 0;
+                previewGraphicsMode = false;
+                previewMode24p = false;
+                previewDbcsMode = false;
+                previewDoubleWidth = false;
+                previewDoubleHeight = false;
+                previewUnderline = false;
+                previewBold = false;
+                previewElite = false;
+                previewCondensed = false;
+                previewGraphicsT = 0;
+                previewDpiX = 120;
+                previewDpiY = 72;
+                previewLineSpaceRaw = 30;
+                previewX = LEFT_MARGIN;
+                previewY = TOP_MARGIN;
+                previewTextBuffer.reset();
+                clearPaper();
+            }
+
+            private void clearPaper() {
+                previewPaperPaint.setColor(Color.WHITE);
+                paperCanvas.drawRect(0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT, previewPaperPaint);
+                previewRulePaint.setColor(0xFFE4E7EC);
+                paperCanvas.drawLine(scalePreviewX(LEFT_MARGIN * 0.45f), scalePreviewY(TOP_MARGIN * 0.55f),
+                        scalePreviewX(PDF_PAGE_WIDTH - RIGHT_MARGIN * 0.45f),
+                        scalePreviewY(TOP_MARGIN * 0.55f), previewRulePaint);
+            }
+
+            private void drawPageSeparator() {
+                previewRulePaint.setColor(0xFFD0D5DD);
+                float y = scalePreviewY(previewY + 20f);
+                paperCanvas.drawLine(scalePreviewX(LEFT_MARGIN), y,
+                        scalePreviewX(PDF_PAGE_WIDTH - RIGHT_MARGIN), y, previewRulePaint);
+                previewRulePaint.setColor(0xFFE4E7EC);
+            }
+
+            private void ensurePreviewRoom(float neededUnits) {
+                float maxUnits = PREVIEW_HEIGHT / PREVIEW_SCALE - BOTTOM_MARGIN;
+                if (previewY + neededUnits <= maxUnits) return;
+                float shiftUnits = Math.max(180f, previewY + neededUnits - maxUnits + 120f);
+                scrollPaper(shiftUnits);
+            }
+
+            private void scrollPaper(float units) {
+                int shift = Math.max(1, Math.round(units * PREVIEW_SCALE));
+                if (shift >= PREVIEW_HEIGHT) {
+                    clearPaper();
+                    previewY = TOP_MARGIN;
+                    previewX = LEFT_MARGIN;
+                    return;
+                }
+                Bitmap copy = paper.copy(Bitmap.Config.ARGB_8888, false);
+                paperCanvas.drawColor(Color.WHITE);
+                Rect src = new Rect(0, shift, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+                Rect dst = new Rect(0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT - shift);
+                paperCanvas.drawBitmap(copy, src, dst, null);
+                copy.recycle();
+                previewY -= shift / PREVIEW_SCALE;
+                if (previewY < TOP_MARGIN) previewY = TOP_MARGIN;
+            }
+
+            private void advancePreviewY(float amount) {
+                previewY += amount;
+                ensurePreviewRoom(previewTextPaint.getTextSize() / PREVIEW_SCALE + 24f);
+            }
+
+            private float previewLineAdvance(int raw) {
+                return raw * 72f / (previewMode24p ? 180f : 216f);
+            }
+
+            private float previewCharAdvance(boolean wide) {
+                float cpi = previewCondensed ? 17.1f : (previewElite ? 12f : 10f);
+                float advance = 72f / cpi;
+                if (wide) advance *= 2f;
+                if (previewDoubleWidth) advance *= 2f;
+                return advance;
+            }
+
+            private float scalePreviewX(float value) {
+                return value * PREVIEW_SCALE;
+            }
+
+            private float scalePreviewY(float value) {
+                return value * PREVIEW_SCALE;
             }
         }
 
