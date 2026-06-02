@@ -3,10 +3,13 @@ project(bbk_android_native LANGUAGES C CXX)
 
 add_library(bbk_native SHARED
     native_bridge.cpp
+    bbk_img_music_engine.cpp
+    nsf_engine.cpp
     ergo/ergo_core_stub.cpp
     ergo_core/android_nes_runtime.cpp
     ergo_core/LPC_D6_SYNTH.C
     ergo_core/LPC_PE_SYNTH.C
+    ergo_core/MCS6502/MCS6502.c
     ergo_core/nes_apu.c
     ergo_core/nes_cpu.c
     ergo_core/nes_crc32.c
@@ -22,6 +25,7 @@ target_include_directories(bbk_native PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/ergo
     ${CMAKE_CURRENT_SOURCE_DIR}/ergo_core
+    ${CMAKE_CURRENT_SOURCE_DIR}/ergo_core/MCS6502
     ${CMAKE_CURRENT_SOURCE_DIR}/ergo_core/vnes
 )
 

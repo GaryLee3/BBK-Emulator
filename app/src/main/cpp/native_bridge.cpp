@@ -26,6 +26,29 @@ extern "C" const char* bbk_android_last_error();
 extern "C" void bbk_android_set_debug_log_path(const char* path);
 extern "C" int bbk_android_read_printer_events(unsigned char* target, int max_bytes);
 extern "C" int bbk_android_swap_disk_image(const char* disk_path);
+extern "C" int bbk_nsf_sample_rate(void);
+extern "C" int bbk_nsf_load_path(const char* path);
+extern "C" int bbk_nsf_select_track(int track);
+extern "C" int bbk_nsf_start(void);
+extern "C" void bbk_nsf_stop(void);
+extern "C" void bbk_nsf_release(void);
+extern "C" int bbk_nsf_read_audio(short* out, int max_samples);
+extern "C" int bbk_nsf_read_waveform(short* out, int max_frames);
+extern "C" int bbk_nsf_read_pulse_timers(int* out, int max_count);
+extern "C" int bbk_nsf_read_apu_telemetry(int* out, int max_count);
+extern "C" void bbk_nsf_set_muted_channels(int mask);
+extern "C" const char* bbk_nsf_last_error(void);
+extern "C" int bbk_bbk_img_music_sample_rate(void);
+extern "C" int bbk_bbk_img_music_load_path(const char* path);
+extern "C" int bbk_bbk_img_music_start(int track);
+extern "C" void bbk_bbk_img_music_stop(void);
+extern "C" void bbk_bbk_img_music_release(void);
+extern "C" int bbk_bbk_img_music_read_audio(short* out, int max_samples);
+extern "C" int bbk_bbk_img_music_read_waveform(short* out, int max_frames);
+extern "C" int bbk_bbk_img_music_read_pulse_timers(int* out, int max_count);
+extern "C" int bbk_bbk_img_music_read_apu_telemetry(int* out, int max_count);
+extern "C" void bbk_bbk_img_music_set_muted_channels(int mask);
+extern "C" const char* bbk_bbk_img_music_last_error(void);
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeStatus(JNIEnv* env, jclass) {
@@ -127,6 +150,211 @@ Java_com_garylab_bbkemulator_MainActivity_nativeReadAudio(
             source, reinterpret_cast<short*>(data), maxSamples);
     env->ReleaseShortArrayElements(target, data, 0);
     return read;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfSampleRate(JNIEnv*, jclass) {
+    return bbk_nsf_sample_rate();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfLoad(
+        JNIEnv* env, jclass, jstring path) {
+    const char* native_path = path ? env->GetStringUTFChars(path, nullptr) : nullptr;
+    const int result = bbk_nsf_load_path(native_path);
+    if (path && native_path) env->ReleaseStringUTFChars(path, native_path);
+    return result ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfSelectTrack(JNIEnv*, jclass, jint track) {
+    return bbk_nsf_select_track(track) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfStart(JNIEnv*, jclass) {
+    return bbk_nsf_start() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfStop(JNIEnv*, jclass) {
+    bbk_nsf_stop();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfRelease(JNIEnv*, jclass) {
+    bbk_nsf_release();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfReadAudio(
+        JNIEnv* env, jclass, jshortArray target, jint maxSamples) {
+    if (!target || maxSamples <= 0) return 0;
+
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    if (maxSamples > capacity) maxSamples = capacity;
+
+    jshort* data = env->GetShortArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_nsf_read_audio(reinterpret_cast<short*>(data), maxSamples);
+    env->ReleaseShortArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfLastError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(bbk_nsf_last_error());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfReadWaveform(
+        JNIEnv* env, jclass, jshortArray target, jint maxFrames) {
+    if (!target || maxFrames <= 0) return 0;
+
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    const int maxByCapacity = capacity / 4;
+    if (maxFrames > maxByCapacity) maxFrames = maxByCapacity;
+    if (maxFrames <= 0) return 0;
+
+    jshort* data = env->GetShortArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_nsf_read_waveform(reinterpret_cast<short*>(data), maxFrames);
+    env->ReleaseShortArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfReadPulseTimers(
+        JNIEnv* env, jclass, jintArray target) {
+    if (!target) return 0;
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    jint* data = env->GetIntArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_nsf_read_pulse_timers(reinterpret_cast<int*>(data), capacity);
+    env->ReleaseIntArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfReadApuTelemetry(
+        JNIEnv* env, jclass, jintArray target) {
+    if (!target) return 0;
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    jint* data = env->GetIntArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_nsf_read_apu_telemetry(reinterpret_cast<int*>(data), capacity);
+    env->ReleaseIntArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNsfSetMutedChannels(JNIEnv*, jclass, jint mask) {
+    bbk_nsf_set_muted_channels(mask);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicSampleRate(JNIEnv*, jclass) {
+    return bbk_bbk_img_music_sample_rate();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicLoad(
+        JNIEnv* env, jclass, jstring path) {
+    const char* native_path = path ? env->GetStringUTFChars(path, nullptr) : nullptr;
+    const int result = bbk_bbk_img_music_load_path(native_path);
+    if (path && native_path) env->ReleaseStringUTFChars(path, native_path);
+    return result ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicStart(JNIEnv*, jclass, jint track) {
+    return bbk_bbk_img_music_start(track) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicStop(JNIEnv*, jclass) {
+    bbk_bbk_img_music_stop();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicRelease(JNIEnv*, jclass) {
+    bbk_bbk_img_music_release();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicReadAudio(
+        JNIEnv* env, jclass, jshortArray target, jint maxSamples) {
+    if (!target || maxSamples <= 0) return 0;
+
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    if (maxSamples > capacity) maxSamples = capacity;
+
+    jshort* data = env->GetShortArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_bbk_img_music_read_audio(reinterpret_cast<short*>(data), maxSamples);
+    env->ReleaseShortArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicReadWaveform(
+        JNIEnv* env, jclass, jshortArray target, jint maxFrames) {
+    if (!target || maxFrames <= 0) return 0;
+
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    const int maxByCapacity = capacity / 4;
+    if (maxFrames > maxByCapacity) maxFrames = maxByCapacity;
+    if (maxFrames <= 0) return 0;
+
+    jshort* data = env->GetShortArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_bbk_img_music_read_waveform(reinterpret_cast<short*>(data), maxFrames);
+    env->ReleaseShortArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicReadPulseTimers(
+        JNIEnv* env, jclass, jintArray target) {
+    if (!target) return 0;
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    jint* data = env->GetIntArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_bbk_img_music_read_pulse_timers(reinterpret_cast<int*>(data), capacity);
+    env->ReleaseIntArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicReadApuTelemetry(
+        JNIEnv* env, jclass, jintArray target) {
+    if (!target) return 0;
+    const int capacity = env->GetArrayLength(target);
+    if (capacity <= 0) return 0;
+    jint* data = env->GetIntArrayElements(target, nullptr);
+    if (!data) return 0;
+    const int read = bbk_bbk_img_music_read_apu_telemetry(
+            reinterpret_cast<int*>(data), capacity);
+    env->ReleaseIntArrayElements(target, data, 0);
+    return read;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicSetMutedChannels(
+        JNIEnv*, jclass, jint mask) {
+    bbk_bbk_img_music_set_muted_channels(mask);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicLastError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(bbk_bbk_img_music_last_error());
 }
 
 extern "C" JNIEXPORT jstring JNICALL

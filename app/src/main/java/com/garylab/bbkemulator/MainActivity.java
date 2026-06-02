@@ -3,7 +3,6 @@ package com.garylab.bbkemulator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
-import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -46,6 +45,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -58,16 +58,26 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.MessageDigest;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_OPEN_DISK = 1002;
@@ -104,6 +114,31 @@ public final class MainActivity extends Activity {
     private static final Charset PRINTER_TEXT_CHARSET = printerTextCharset();
     private static final String IMPORT_ENTRY = "导入手机镜像...";
     private static final String MANAGE_ENTRY = "管理已导入镜像...";
+    private static final long HOME_DEBUG_TAP_WINDOW_MS = 5000L;
+    private static final int HOME_DEBUG_TAP_TARGET = 5;
+    private static final int APU_SCAN_MAX_FILES = 1500;
+    private static final int APU_SCAN_MAX_DEPTH = 8;
+    private static final int APU_DISK_MAX_BYTES = 4 * 1024 * 1024;
+    private static final int APU_BBK_INDEX_MAX_TRACKS = 96;
+    private static final int APU_WAVEFORM_CHANNELS = 4;
+    private static final int APU_WAVEFORM_DISPLAY_FRAMES = 1024;
+    private static final int APU_WAVEFORM_NOISE_DISPLAY_FRAMES = 2048;
+    private static final int APU_WAVEFORM_READ_FRAMES = 4096;
+    private static final int APU_WAVEFORM_AUDIO_DELAY_FRAMES = 1800;
+    private static final int APU_CHANNEL_P1 = 0;
+    private static final int APU_CHANNEL_P2 = 1;
+    private static final int APU_CHANNEL_TRI = 2;
+    private static final int APU_CHANNEL_NOI = 3;
+    private static final long APU_PROGRESS_LOOP_MS = 120_000L;
+    private static final String APU_NSF_USER_FOLDER = "NSF";
+    private static final String APU_SCAN_CACHE_DIR = "apu-cache";
+    private static final String APU_SCAN_CACHE_FILE = "apu-player.json";
+    private static final String APU_KIND_NSF = "nsf";
+    private static final String APU_KIND_NES = "nes";
+    private static final String APU_KIND_BBK_IMG = "bbk-img";
+    private static final String APU_CATEGORY_BBK_PLAYABLE = "BBK音乐";
+    private static final String APU_CATEGORY_BBK_INDEX = "BBK 曲目表索引";
+    private static final String APU_CATEGORY_NSF = "NSF 音乐文件";
 
     private static final DeviceProfile BBK_PROFILE = new DeviceProfile(
             MACHINE_BBK,
@@ -237,6 +272,29 @@ public final class MainActivity extends Activity {
     private static native boolean nativeMouseRequested();
     private static native int nativeReadPrinterEvents(byte[] target, int maxBytes);
     private static native boolean nativeSwapDiskImage(String diskPath);
+    private static native int nativeNsfSampleRate();
+    private static native boolean nativeNsfLoad(String path);
+    private static native boolean nativeNsfSelectTrack(int track);
+    private static native boolean nativeNsfStart();
+    private static native void nativeNsfStop();
+    private static native void nativeNsfRelease();
+    private static native int nativeNsfReadAudio(short[] target, int maxSamples);
+    private static native int nativeNsfReadWaveform(short[] target, int maxFrames);
+    private static native int nativeNsfReadPulseTimers(int[] target);
+    private static native int nativeNsfReadApuTelemetry(int[] target);
+    private static native void nativeNsfSetMutedChannels(int mask);
+    private static native String nativeNsfLastError();
+    private static native int nativeBbkImgMusicSampleRate();
+    private static native boolean nativeBbkImgMusicLoad(String path);
+    private static native boolean nativeBbkImgMusicStart(int track);
+    private static native void nativeBbkImgMusicStop();
+    private static native void nativeBbkImgMusicRelease();
+    private static native int nativeBbkImgMusicReadAudio(short[] target, int maxSamples);
+    private static native int nativeBbkImgMusicReadWaveform(short[] target, int maxFrames);
+    private static native int nativeBbkImgMusicReadPulseTimers(int[] target);
+    private static native int nativeBbkImgMusicReadApuTelemetry(int[] target);
+    private static native void nativeBbkImgMusicSetMutedChannels(int mask);
+    private static native String nativeBbkImgMusicLastError();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private EmulatorView emulatorView;
@@ -247,8 +305,16 @@ public final class MainActivity extends Activity {
     private CaptureButton captureButton;
     private PrinterButton printerButton;
     private TextView currentImageLabel;
+    private TextView apuPlayerNowLabel;
+    private TextView apuPlayerStatusLabel;
+    private TextView apuPlayerPlayButton;
+    private TextView apuPlayerTimeLabel;
+    private ApuWaveformView apuWaveformView;
+    private ApuProgressView apuProgressView;
     private LinearLayout topBar;
     private AudioOutput audioOutput;
+    private NsfAudioOutput nsfAudioOutput;
+    private BbkImgMusicAudioOutput bbkImgMusicAudioOutput;
     private ScreenRecorder screenRecorder;
     private VirtualPrinter virtualPrinter;
     private final byte[] printerEventBuffer = new byte[4096];
@@ -274,6 +340,17 @@ public final class MainActivity extends Activity {
     private long mouseClickSuppressUntilMs;
     private boolean activityResumed;
     private boolean emulatorUiActive;
+    private boolean toolsUiActive;
+    private boolean apuPlayerUiActive;
+    private final ArrayList<ApuLibraryEntry> apuBbkEntries = new ArrayList<>();
+    private final ArrayList<ApuPlaylistItem> apuPlaylist = new ArrayList<>();
+    private final HashSet<String> apuExpandedCategories = new HashSet<>();
+    private final Object apuNativeProbeLock = new Object();
+    private int apuPlaylistIndex = -1;
+    private int apuMutedChannels;
+    private long apuPlaybackStartedAtMs;
+    private boolean apuPlaybackClockActive;
+    private final Runnable apuProgressTicker = this::tickApuPlaybackClock;
     private boolean autoMouseSwitchDone;
     private boolean userSelectedInputMode;
     private volatile boolean running;
@@ -301,6 +378,256 @@ public final class MainActivity extends Activity {
             this.iconResId = iconResId;
             this.launcherTitle = launcherTitle;
             this.launcherAbout = launcherAbout;
+        }
+    }
+
+    private static final class ApuLibraryEntry {
+        final File file;
+        final String title;
+        final String category;
+        final String detail;
+        final String sectionDetail;
+        final String kind;
+        final boolean playable;
+        final ArrayList<ApuTrack> tracks = new ArrayList<>();
+
+        ApuLibraryEntry(File file, String title, String category, String detail,
+                        String sectionDetail, String kind, boolean playable) {
+            this.file = file;
+            this.title = title;
+            this.category = category;
+            this.detail = detail;
+            this.sectionDetail = sectionDetail;
+            this.kind = kind;
+            this.playable = playable;
+        }
+    }
+
+    private static final class ApuTrack {
+        final int index;
+        final String title;
+        final String detail;
+        final boolean playable;
+
+        ApuTrack(int index, String title) {
+            this(index, title, "", true);
+        }
+
+        ApuTrack(int index, String title, String detail, boolean playable) {
+            this.index = index;
+            this.title = title;
+            this.detail = detail;
+            this.playable = playable;
+        }
+    }
+
+    private static final class ApuPlaylistItem {
+        final ApuLibraryEntry entry;
+        final ApuTrack track;
+
+        ApuPlaylistItem(ApuLibraryEntry entry, ApuTrack track) {
+            this.entry = entry;
+            this.track = track;
+        }
+    }
+
+    private static final class ApuScanResult {
+        final ArrayList<ApuLibraryEntry> entries;
+        final String rootLabel;
+        final boolean fromCache;
+        final int scannedFiles;
+
+        ApuScanResult(ArrayList<ApuLibraryEntry> entries, String rootLabel,
+                      boolean fromCache, int scannedFiles) {
+            this.entries = entries;
+            this.rootLabel = rootLabel;
+            this.fromCache = fromCache;
+            this.scannedFiles = scannedFiles;
+        }
+    }
+
+    private static final class ApuScanRoot {
+        final File dir;
+        final String label;
+
+        ApuScanRoot(File dir, String label) {
+            this.dir = dir;
+            this.label = label;
+        }
+    }
+
+    private static final class ApuFileCandidate {
+        final File root;
+        final File file;
+        final String kind;
+        final String relative;
+
+        ApuFileCandidate(File root, File file, String kind, String relative) {
+            this.root = root;
+            this.file = file;
+            this.kind = kind;
+            this.relative = relative;
+        }
+    }
+
+    private static final class BbkMusicProfile {
+        final int trackCount;
+        final int loaderRecordCount;
+        final String loaderName;
+
+        BbkMusicProfile(int trackCount, int loaderRecordCount, String loaderName) {
+            this.trackCount = trackCount;
+            this.loaderRecordCount = loaderRecordCount;
+            this.loaderName = loaderName;
+        }
+    }
+
+    private static final class BbkProgramInfo {
+        final int loadAddress;
+        final int payloadOffset;
+        final int payloadSize;
+        final int accessibleSize;
+
+        BbkProgramInfo(int loadAddress, int payloadOffset, int payloadSize,
+                       int accessibleSize) {
+            this.loadAddress = loadAddress;
+            this.payloadOffset = payloadOffset;
+            this.payloadSize = payloadSize;
+            this.accessibleSize = accessibleSize;
+        }
+    }
+
+    private static final class BbkGenericMusicTrack {
+        final String sourceName;
+        final int entry;
+        final String method;
+
+        BbkGenericMusicTrack(String sourceName, int entry, String method) {
+            this.sourceName = sourceName;
+            this.entry = entry;
+            this.method = method;
+        }
+    }
+
+    private static final class BbkLoaderRecord {
+        final String name;
+        final int page;
+        final int address;
+
+        BbkLoaderRecord(String name, int page, int address) {
+            this.name = name;
+            this.page = page;
+            this.address = address;
+        }
+    }
+
+    private static final class BbkLoadedRange {
+        final int physical;
+        final int address;
+        final int size;
+
+        BbkLoadedRange(int physical, int address, int size) {
+            this.physical = physical;
+            this.address = address;
+            this.size = size;
+        }
+    }
+
+    private static final class BbkFatFile {
+        final String name;
+        final String shortName;
+        final int startCluster;
+        final int size;
+
+        BbkFatFile(String name, String shortName, int startCluster, int size) {
+            this.name = name;
+            this.shortName = shortName;
+            this.startCluster = startCluster;
+            this.size = size;
+        }
+    }
+
+    private static final class Fat12Layout {
+        final int bytesPerSector;
+        final int sectorsPerCluster;
+        final int reservedSectors;
+        final int fatCount;
+        final int rootEntryCount;
+        final int totalSectors;
+        final int fatSectors;
+        final int fatOffset;
+        final int rootDirOffset;
+        final int rootDirBytes;
+        final int dataOffset;
+        final int clusterBytes;
+
+        Fat12Layout(int bytesPerSector, int sectorsPerCluster, int reservedSectors,
+                    int fatCount, int rootEntryCount, int totalSectors, int fatSectors,
+                    int fatOffset, int rootDirOffset, int rootDirBytes, int dataOffset) {
+            this.bytesPerSector = bytesPerSector;
+            this.sectorsPerCluster = sectorsPerCluster;
+            this.reservedSectors = reservedSectors;
+            this.fatCount = fatCount;
+            this.rootEntryCount = rootEntryCount;
+            this.totalSectors = totalSectors;
+            this.fatSectors = fatSectors;
+            this.fatOffset = fatOffset;
+            this.rootDirOffset = rootDirOffset;
+            this.rootDirBytes = rootDirBytes;
+            this.dataOffset = dataOffset;
+            this.clusterBytes = bytesPerSector * sectorsPerCluster;
+        }
+
+        static Fat12Layout parse(byte[] image) {
+            if (image == null || image.length < 512) return null;
+            int bytesPerSector = le16(image, 11);
+            int sectorsPerCluster = image[13] & 0xFF;
+            int reservedSectors = le16(image, 14);
+            int fatCount = image[16] & 0xFF;
+            int rootEntryCount = le16(image, 17);
+            int totalSectors = le16(image, 19);
+            if (totalSectors == 0) totalSectors = le32(image, 32);
+            int fatSectors = le16(image, 22);
+            if (bytesPerSector < 128 || bytesPerSector > 4096 || sectorsPerCluster <= 0
+                    || reservedSectors <= 0 || fatCount <= 0 || rootEntryCount <= 0
+                    || totalSectors <= 0 || fatSectors <= 0) {
+                return null;
+            }
+            int fatOffset = reservedSectors * bytesPerSector;
+            int rootDirBytes = rootEntryCount * 32;
+            int rootDirSectors = (rootDirBytes + bytesPerSector - 1) / bytesPerSector;
+            int rootDirOffset = fatOffset + fatCount * fatSectors * bytesPerSector;
+            int dataOffset = rootDirOffset + rootDirSectors * bytesPerSector;
+            if (fatOffset < 0 || rootDirOffset < 0 || dataOffset < 0
+                    || fatOffset >= image.length || rootDirOffset + rootDirBytes > image.length) {
+                return null;
+            }
+            return new Fat12Layout(bytesPerSector, sectorsPerCluster, reservedSectors,
+                    fatCount, rootEntryCount, totalSectors, fatSectors, fatOffset,
+                    rootDirOffset, rootDirBytes, dataOffset);
+        }
+
+        int nextCluster(byte[] image, int cluster) {
+            int offset = fatOffset + cluster + (cluster / 2);
+            if (offset + 1 >= image.length) return 0xFFF;
+            int value = (image[offset] & 0xFF) | ((image[offset + 1] & 0xFF) << 8);
+            if ((cluster & 1) == 0) {
+                return value & 0x0FFF;
+            }
+            return (value >> 4) & 0x0FFF;
+        }
+
+        private static int le16(byte[] data, int offset) {
+            if (offset + 1 >= data.length) return 0;
+            return (data[offset] & 0xFF) | ((data[offset + 1] & 0xFF) << 8);
+        }
+
+        private static int le32(byte[] data, int offset) {
+            if (offset + 3 >= data.length) return 0;
+            return (data[offset] & 0xFF)
+                    | ((data[offset + 1] & 0xFF) << 8)
+                    | ((data[offset + 2] & 0xFF) << 16)
+                    | ((data[offset + 3] & 0xFF) << 24);
         }
     }
 
@@ -374,6 +701,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showHome() {
+        stopToolsRuntime();
         stopEmulatorRuntime();
         stopScreenRecording(false);
         finishVirtualPrinter(false);
@@ -386,6 +714,8 @@ public final class MainActivity extends Activity {
         currentDiskReadOnly = false;
         setPreferredRefreshRate(0f);
         emulatorUiActive = false;
+        toolsUiActive = false;
+        apuPlayerUiActive = false;
         autoMouseSwitchDone = false;
         userSelectedInputMode = false;
         emulatorView = null;
@@ -396,13 +726,23 @@ public final class MainActivity extends Activity {
         captureButton = null;
         printerButton = null;
         currentImageLabel = null;
+        apuPlayerNowLabel = null;
         topBar = null;
+
+        HomeRootLayout homeRoot = new HomeRootLayout(this);
+        homeRoot.setBackgroundColor(0xFF05080A);
+        HomeMatrixRainView matrixRain = new HomeMatrixRainView(this);
+        homeRoot.addView(matrixRain, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.setBackgroundColor(0xFF101418);
         root.setPadding(dp(24), dp(52), dp(24), dp(24));
+        homeRoot.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
 
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.HORIZONTAL);
@@ -454,10 +794,10 @@ public final class MainActivity extends Activity {
         root.addView(footer, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
 
-        setContentView(root, new ViewGroup.LayoutParams(
+        setContentView(homeRoot, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
-        applyRequestedFrameRate(root, 0f);
+        applyRequestedFrameRate(homeRoot, 0f);
         applyHomeSafeAreaInsets(root);
     }
 
@@ -499,12 +839,10 @@ public final class MainActivity extends Activity {
         privacy.setOnClickListener(v -> showPrivacyDialog());
         footer.addView(privacy, new LinearLayout.LayoutParams(0, dp(40), 1f));
 
-        if (isDebugBuild()) {
-            TextView debugLogEntry = makeDebugLogEntry();
-            footer.addView(debugLogEntry, new LinearLayout.LayoutParams(0, dp(40), 1f));
-        } else {
-            footer.addView(new View(this), new LinearLayout.LayoutParams(0, dp(40), 1f));
-        }
+        TextView tools = makeFooterLink("Tools", Gravity.CENTER);
+        tools.setTextColor(0xFF4AE283);
+        tools.setOnClickListener(v -> showTools());
+        footer.addView(tools, new LinearLayout.LayoutParams(0, dp(40), 1f));
 
         TextView about = makeFooterLink("About", Gravity.RIGHT | Gravity.CENTER_VERTICAL);
         about.setOnClickListener(v -> showAboutDialog());
@@ -526,28 +864,1826 @@ public final class MainActivity extends Activity {
         return link;
     }
 
-    private TextView makeDebugLogEntry() {
-        TextView entry = new TextView(this);
-        entry.setText("Debug 日志");
-        entry.setTextColor(0xFF55A7FF);
-        entry.setTextSize(14);
-        entry.setTypeface(Typeface.DEFAULT_BOLD);
-        entry.setGravity(Gravity.CENTER);
-        entry.setMinWidth(dp(128));
-        entry.setPadding(dp(18), 0, dp(18), 0);
-        entry.setBackgroundColor(0x223C7DDB);
-        entry.setClickable(true);
-        entry.setFocusable(true);
-        entry.setOnClickListener(v -> showDebugLogPanel());
-        return entry;
-    }
-
     private void showPrivacyDialog() {
         showDialogMessage("隐私 / Privacy", PRIVACY_TEXT);
     }
 
     private void showAboutDialog() {
         showDialogMessage("About", ABOUT_TEXT);
+    }
+
+    private void prepareToolsMode() {
+        stopToolsRuntime();
+        stopEmulatorRuntime();
+        stopScreenRecording(false);
+        finishVirtualPrinter(false);
+        clearInputState();
+        nativeUnload();
+        setPreferredRefreshRate(0f);
+        emulatorUiActive = false;
+        toolsUiActive = true;
+    }
+
+    private void stopToolsRuntime() {
+        stopApuPlaybackClock();
+        if (apuWaveformView != null) {
+            apuWaveformView.setActive(false);
+        }
+        stopNsfAudioOutput();
+        nativeNsfStop();
+        nativeNsfRelease();
+        stopBbkImgMusicAudioOutput();
+        nativeBbkImgMusicStop();
+        nativeBbkImgMusicRelease();
+    }
+
+    private void showTools() {
+        prepareToolsMode();
+        apuPlayerUiActive = false;
+
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(0xFF05080A);
+        shell.addView(new HomeMatrixRainView(this), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(34), dp(18), dp(16));
+        shell.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(top, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
+
+        TextView back = makeToolChromeButton("<");
+        back.setOnClickListener(v -> showHome());
+        top.addView(back, new LinearLayout.LayoutParams(dp(42), dp(38)));
+
+        TextView title = new TextView(this);
+        title.setText("Tools");
+        title.setTextColor(0xFFE8FFF1);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        titleParams.leftMargin = dp(10);
+        top.addView(title, titleParams);
+
+        TextView state = new TextView(this);
+        state.setText("EMU OFF");
+        state.setTextColor(0xFF4AE283);
+        state.setTextSize(12);
+        state.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        state.setGravity(Gravity.CENTER);
+        state.setIncludeFontPadding(false);
+        top.addView(state, new LinearLayout.LayoutParams(dp(82), dp(38)));
+
+        TextView status = new TextView(this);
+        status.setText("TOOLS 独立工具区 · 当前不运行模拟器核心");
+        status.setTextColor(0xFF8EA7A0);
+        status.setTextSize(12);
+        status.setTypeface(Typeface.MONOSPACE);
+        status.setIncludeFontPadding(false);
+        status.setPadding(dp(2), dp(8), dp(2), dp(8));
+        root.addView(status, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(list);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        addDiskSectionHeader(list, "功能", "Tools Home", 0xFF4AE283);
+        addDiskActionRow(list, "APU Player",
+                "BBK 镜像音乐 · 独立 6502/APU · 真实四通道波形",
+                0xFFE8FFF1,
+                this::showApuPlayer);
+        addDiskEmptyRow(list, "后续 Tools 功能会继续放在这里，和模拟器运行态保持隔离。");
+
+        setContentView(shell, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        applyRequestedFrameRate(shell, 0f);
+        applyToolsSafeAreaInsets(root);
+    }
+
+    private void showApuPlayer() {
+        prepareToolsMode();
+        apuPlayerUiActive = true;
+        apuPlayerNowLabel = null;
+        apuPlayerStatusLabel = null;
+        apuPlayerPlayButton = null;
+        apuPlayerTimeLabel = null;
+        apuWaveformView = null;
+        apuProgressView = null;
+        apuExpandedCategories.clear();
+        stopApuPlaybackClock();
+
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(0xFF05080A);
+        shell.addView(new HomeMatrixRainView(this), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(34), dp(18), dp(16));
+        shell.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(top, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
+
+        TextView back = makeToolChromeButton("<");
+        back.setOnClickListener(v -> {
+            stopToolsRuntime();
+            showTools();
+        });
+        top.addView(back, new LinearLayout.LayoutParams(dp(74), dp(38)));
+
+        TextView title = new TextView(this);
+        title.setText("APU Player");
+        title.setTextColor(0xFFE8FFF1);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        title.setGravity(Gravity.CENTER);
+        title.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        top.addView(title, titleParams);
+
+        TextView scanButton = makeToolChromeButton("SCAN");
+        top.addView(scanButton, new LinearLayout.LayoutParams(dp(74), dp(38)));
+
+        TextView status = new TextView(this);
+        status.setTextColor(0xFF8EA7A0);
+        status.setTextSize(12);
+        status.setTypeface(Typeface.MONOSPACE);
+        status.setIncludeFontPadding(false);
+        status.setPadding(dp(2), dp(8), dp(2), dp(8));
+        root.addView(status, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(list);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout player = makeApuPlayerPanel();
+        LinearLayout.LayoutParams playerParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(222));
+        playerParams.topMargin = dp(8);
+        root.addView(player, playerParams);
+
+        scanButton.setOnClickListener(v -> startApuLibraryScan(list, status));
+
+        setContentView(shell, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        applyRequestedFrameRate(shell, 0f);
+        applyToolsSafeAreaInsets(root);
+        startApuLibraryScan(list, status);
+    }
+
+    private TextView makeToolChromeButton(String text) {
+        TextView button = new TextView(this);
+        button.setText(text);
+        button.setTextColor(0xFF4AE283);
+        button.setTextSize(13);
+        button.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        button.setGravity(Gravity.CENTER);
+        button.setIncludeFontPadding(false);
+        button.setBackgroundColor(0x3322D46B);
+        button.setClickable(true);
+        button.setFocusable(true);
+        return button;
+    }
+
+    private LinearLayout makeApuPlayerPanel() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(12), dp(10), dp(12), dp(10));
+        panel.setBackgroundColor(0xCC07100D);
+
+        ApuWaveformView waveform = new ApuWaveformView(this);
+        apuWaveformView = waveform;
+        waveform.setMutedChannels(apuMutedChannels);
+        panel.addView(waveform, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        TextView now = new TextView(this);
+        now.setText("APU PLAYER IDLE");
+        now.setTextColor(0xFFE8FFF1);
+        now.setTextSize(13);
+        now.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        now.setIncludeFontPadding(false);
+        apuPlayerNowLabel = now;
+        LinearLayout.LayoutParams nowParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        nowParams.topMargin = dp(8);
+        panel.addView(now, nowParams);
+
+        TextView hint = new TextView(this);
+        hint.setText("P1 / P2 / TRI / NOI · tap lane to mute");
+        hint.setTextColor(0xFF8EA7A0);
+        hint.setTextSize(11);
+        hint.setSingleLine(true);
+        hint.setTypeface(Typeface.MONOSPACE);
+        hint.setIncludeFontPadding(false);
+        apuPlayerStatusLabel = hint;
+        LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hintParams.topMargin = dp(5);
+        panel.addView(hint, hintParams);
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        TextView prev = makeToolChromeButton("|<");
+        TextView play = makeToolChromeButton("PLAY");
+        TextView stop = makeToolChromeButton("STOP");
+        TextView next = makeToolChromeButton(">|");
+        apuPlayerPlayButton = play;
+        prev.setOnClickListener(v -> playApuPlaylistOffset(-1));
+        play.setOnClickListener(v -> playApuCurrentOrFirst());
+        stop.setOnClickListener(v -> stopCurrentApuPlayback());
+        next.setOnClickListener(v -> playApuPlaylistOffset(1));
+        TextView[] buttons = {prev, play, stop, next};
+        for (TextView button : buttons) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(30), 1f);
+            params.leftMargin = dp(3);
+            params.rightMargin = dp(3);
+            controls.addView(button, params);
+        }
+        LinearLayout.LayoutParams controlParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(34));
+        controlParams.topMargin = dp(8);
+        panel.addView(controls, controlParams);
+
+        ApuProgressView progress = new ApuProgressView(this);
+        apuProgressView = progress;
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(8));
+        progressParams.topMargin = dp(7);
+        panel.addView(progress, progressParams);
+
+        TextView time = new TextView(this);
+        time.setText("00:00 / --:--");
+        time.setTextColor(0xFF8EA7A0);
+        time.setTextSize(10);
+        time.setGravity(Gravity.RIGHT);
+        time.setTypeface(Typeface.MONOSPACE);
+        time.setIncludeFontPadding(false);
+        apuPlayerTimeLabel = time;
+        LinearLayout.LayoutParams timeParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        timeParams.topMargin = dp(4);
+        panel.addView(time, timeParams);
+        return panel;
+    }
+
+    private void applyToolsSafeAreaInsets(LinearLayout root) {
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int safeTop = dp(34);
+            int safeBottom = dp(16);
+            if (android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                safeTop = Math.max(safeTop,
+                        Math.min(insets.getDisplayCutout().getSafeInsetTop() + dp(12), dp(64)));
+                safeBottom = Math.max(safeBottom,
+                        insets.getDisplayCutout().getSafeInsetBottom() + dp(12));
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
+                safeBottom = Math.max(safeBottom, nav.bottom + dp(12));
+            }
+            root.setPadding(dp(18), safeTop, dp(18), safeBottom);
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
+
+    private void startApuLibraryScan(LinearLayout list, TextView status) {
+        stopCurrentApuPlayback();
+        ensureDir(new File(userImageRoot(), APU_NSF_USER_FOLDER));
+        list.removeAllViews();
+        addDiskEmptyRow(list, "正在扫描 APU 音乐库...");
+        status.setText("SCAN APU LIBRARY");
+        new Thread(() -> {
+            ApuScanResult result = scanApuLibrary();
+            handler.post(() -> {
+                if (!toolsUiActive || !apuPlayerUiActive) return;
+                renderApuLibrary(list, status, result);
+            });
+        }, "APUScanner").start();
+    }
+
+    private void renderApuLibrary(LinearLayout list, TextView status, ApuScanResult result) {
+        list.removeAllViews();
+        apuBbkEntries.clear();
+        apuBbkEntries.addAll(result.entries);
+        rebuildApuPlaylist();
+
+        int trackCount = 0;
+        int indexedTrackCount = 0;
+        for (ApuLibraryEntry entry : result.entries) {
+            trackCount += countApuPlayableTracks(entry);
+            indexedTrackCount += entry.tracks.size();
+        }
+        String source = result.fromCache ? "CACHE" : "SCAN";
+        status.setText(source + " · APU FILES " + result.entries.size()
+                + " · TRACKS " + indexedTrackCount
+                + " · PLAYABLE " + trackCount + " · SCANNED " + result.scannedFiles);
+        if (apuPlayerStatusLabel != null) {
+            apuPlayerStatusLabel.setText(result.rootLabel);
+        }
+        if (result.entries.isEmpty()) {
+            addDiskEmptyRow(list, "没有找到可独立播放的 BBK IMG 或 NSF 音乐。");
+            return;
+        }
+
+        String currentCategory = null;
+        for (ApuLibraryEntry entry : result.entries) {
+            if (!entry.category.equals(currentCategory)) {
+                currentCategory = entry.category;
+                String category = currentCategory;
+                boolean expanded = apuExpandedCategories.contains(category);
+                addApuSectionHeader(list, category,
+                        apuSectionDetail(result.entries, category),
+                        apuSectionColor(category), expanded,
+                        () -> {
+                            if (apuExpandedCategories.contains(category)) {
+                                apuExpandedCategories.remove(category);
+                            } else {
+                                apuExpandedCategories.add(category);
+                            }
+                            renderApuLibrary(list, status, result);
+                        });
+            }
+            if (!apuExpandedCategories.contains(currentCategory)) continue;
+            addApuEntryRow(list, entry);
+        }
+    }
+
+    private int countApuPlayableTracks(ApuLibraryEntry entry) {
+        int count = 0;
+        for (ApuTrack track : entry.tracks) {
+            if (track.playable) count++;
+        }
+        return count;
+    }
+
+    private boolean hasPlayableTracks(ApuLibraryEntry entry) {
+        return countApuPlayableTracks(entry) > 0;
+    }
+
+    private String apuSectionDetail(ArrayList<ApuLibraryEntry> entries, String category) {
+        int fileCount = 0;
+        int indexedTracks = 0;
+        int playableTracks = 0;
+        for (ApuLibraryEntry entry : entries) {
+            if (!entry.category.equals(category)) continue;
+            fileCount++;
+            indexedTracks += entry.tracks.size();
+            playableTracks += countApuPlayableTracks(entry);
+        }
+        return "find " + fileCount + " " + apuSectionUnit(category)
+                + " · " + indexedTracks + " tracks · " + playableTracks + " playable";
+    }
+
+    private String apuSectionUnit(String category) {
+        if (APU_CATEGORY_BBK_PLAYABLE.equals(category)
+                || APU_CATEGORY_BBK_INDEX.equals(category)
+                || "BBK 镜像音乐".equals(category)) return "IMG";
+        if (APU_CATEGORY_NSF.equals(category)) return "APU";
+        return "FILE";
+    }
+
+    private int apuSectionColor(String category) {
+        if (APU_CATEGORY_NSF.equals(category)) return 0xFF35C7FF;
+        if (APU_CATEGORY_BBK_INDEX.equals(category)) return 0xFFFFD166;
+        return 0xFF4AE283;
+    }
+
+    private void addApuSectionHeader(LinearLayout parent, String title, String detail,
+                                     int color, boolean expanded, Runnable action) {
+        LinearLayout row = makeDiskRow(action);
+        TextView titleView = makeDiskRowTitle((expanded ? "- " : "+ ") + title,
+                color, true);
+        TextView detailView = makeDiskRowDetail(detail);
+        row.addView(titleView);
+        row.addView(detailView);
+        parent.addView(row);
+        addDivider(parent);
+    }
+
+    private void addApuEntryRow(LinearLayout parent, ApuLibraryEntry entry) {
+        LinearLayout row = makeDiskRow(() -> showApuEntry(entry));
+        TextView title = makeDiskRowTitle(entry.title,
+                hasPlayableTracks(entry) ? 0xFFE8FFF1 : 0xFFB7C5BD, false);
+        TextView detail = makeDiskRowDetail(entry.detail);
+        row.addView(title);
+        row.addView(detail);
+        parent.addView(row);
+        addDivider(parent);
+    }
+
+    private void showApuEntry(ApuLibraryEntry entry) {
+        if (entry.tracks.isEmpty() || !hasPlayableTracks(entry)) {
+            showDialogMessage("APU Player",
+                    entry.title + "\n\n" + entry.detail + "\n\n"
+                            + "当前仅识别到音乐资源线索，暂未生成可独立播放曲目。");
+            return;
+        }
+        showApuTrackList(entry);
+    }
+
+    private void showApuTrackList(ApuLibraryEntry entry) {
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(0, dp(4), 0, dp(4));
+
+        int playableCount = countApuPlayableTracks(entry);
+        int indexedOnlyCount = Math.max(0, entry.tracks.size() - playableCount);
+        addDiskSectionHeader(content, entry.title, playableCount + " tracks", 0xFF4AE283);
+        for (ApuTrack track : entry.tracks) {
+            if (!track.playable) continue;
+            String detail = track.detail == null || track.detail.isEmpty()
+                    ? "APU item " + track.index
+                    : track.detail;
+            Runnable action = () -> {
+                if (dialogRef[0] != null) dialogRef[0].dismiss();
+                playApuTrack(entry, track);
+            };
+            addDiskActionRow(content, track.title, detail, 0xFFE8FFF1, action);
+        }
+        if (indexedOnlyCount > 0) {
+            addDiskEmptyRow(content, "另有 " + indexedOnlyCount + " 个音乐资源线索未开放播放");
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        dialogRef[0] = new AlertDialog.Builder(this)
+                .setTitle("APU Player")
+                .setView(scroll)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    private void playApuTrack(ApuLibraryEntry entry, ApuTrack track) {
+        int index = findApuPlaylistIndex(entry, track);
+        if (index >= 0) {
+            apuPlaylistIndex = index;
+        }
+        playApuPlaylistItem(new ApuPlaylistItem(entry, track));
+    }
+
+    private void playNsfTrack(ApuLibraryEntry entry, ApuTrack track) {
+        playApuTrack(entry, track);
+    }
+
+    private void playNsfPlaylistItem(ApuPlaylistItem item) {
+        prepareToolsMode();
+        apuPlayerUiActive = true;
+        stopNsfAudioOutput();
+        stopBbkImgMusicAudioOutput();
+        nativeBbkImgMusicRelease();
+        nativeNsfRelease();
+        if (apuWaveformView != null) {
+            apuWaveformView.setActive(false);
+        }
+        if (!nativeNsfLoad(item.entry.file.getAbsolutePath())) {
+            showDialogMessage("NSF Engine", nativeNsfLastError());
+            return;
+        }
+        if (!nativeNsfSelectTrack(item.track.index)) {
+            showDialogMessage("NSF Engine", nativeNsfLastError());
+            nativeNsfRelease();
+            return;
+        }
+        if (!nativeNsfStart()) {
+            showDialogMessage("NSF Engine",
+                    item.entry.title + " / " + item.track.title + "\n\n"
+                            + nativeNsfLastError() + "\n\n"
+                            + "独立 NSF engine 接口已经建立，当前不会借用或启动主模拟器核心。");
+            if (apuPlayerNowLabel != null) {
+                apuPlayerNowLabel.setText("NSF ENGINE STOPPED");
+            }
+            nativeNsfRelease();
+            return;
+        }
+        syncApuMutedChannels();
+        updateApuMuteStatusHint();
+        nsfAudioOutput = new NsfAudioOutput();
+        nsfAudioOutput.start();
+        startApuPlaybackClock();
+        if (apuWaveformView != null) {
+            apuWaveformView.setActive(true, APU_KIND_NSF);
+        }
+        if (apuPlayerNowLabel != null) {
+            apuPlayerNowLabel.setText("PLAYING " + item.entry.title + " / " + item.track.title);
+        }
+        if (apuPlayerPlayButton != null) {
+            apuPlayerPlayButton.setText("PLAY");
+        }
+        Toast.makeText(this, "NSF: " + item.entry.title + " / " + item.track.title,
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void stopNsfAudioOutput() {
+        if (nsfAudioOutput != null) {
+            nsfAudioOutput.stop();
+            nsfAudioOutput = null;
+        }
+    }
+
+    private void rebuildApuPlaylist() {
+        apuPlaylist.clear();
+        for (ApuLibraryEntry entry : apuBbkEntries) {
+            for (ApuTrack track : entry.tracks) {
+                if (track.playable) {
+                    apuPlaylist.add(new ApuPlaylistItem(entry, track));
+                }
+            }
+        }
+        if (apuPlaylistIndex >= apuPlaylist.size()) {
+            apuPlaylistIndex = -1;
+        }
+    }
+
+    private int findApuPlaylistIndex(ApuLibraryEntry entry, ApuTrack track) {
+        for (int i = 0; i < apuPlaylist.size(); i++) {
+            ApuPlaylistItem item = apuPlaylist.get(i);
+            if (item.entry.file.equals(entry.file) && item.track.index == track.index) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void playApuCurrentOrFirst() {
+        if (apuPlaylist.isEmpty()) {
+            showDialogMessage("APU Player", "当前没有可播放的 APU 曲目。");
+            return;
+        }
+        if (apuPlaylistIndex < 0 || apuPlaylistIndex >= apuPlaylist.size()) {
+            apuPlaylistIndex = 0;
+        }
+        playApuPlaylistItem(apuPlaylist.get(apuPlaylistIndex));
+    }
+
+    private void playApuPlaylistOffset(int offset) {
+        if (apuPlaylist.isEmpty()) {
+            showDialogMessage("APU Player", "当前没有可播放的 APU 曲目。");
+            return;
+        }
+        if (apuPlaylistIndex < 0 || apuPlaylistIndex >= apuPlaylist.size()) {
+            apuPlaylistIndex = offset < 0 ? apuPlaylist.size() - 1 : 0;
+        } else {
+            apuPlaylistIndex = (apuPlaylistIndex + offset + apuPlaylist.size()) % apuPlaylist.size();
+        }
+        playApuPlaylistItem(apuPlaylist.get(apuPlaylistIndex));
+    }
+
+    private void stopCurrentApuPlayback() {
+        stopNsfAudioOutput();
+        nativeNsfStop();
+        nativeNsfRelease();
+        stopBbkImgMusicAudioOutput();
+        nativeBbkImgMusicStop();
+        nativeBbkImgMusicRelease();
+        stopApuPlaybackClock();
+        if (apuWaveformView != null) {
+            apuWaveformView.setActive(false);
+        }
+        if (apuPlayerNowLabel != null) {
+            apuPlayerNowLabel.setText("APU PLAYER IDLE");
+        }
+        if (apuPlayerPlayButton != null) {
+            apuPlayerPlayButton.setText("PLAY");
+        }
+    }
+
+    private void startApuPlaybackClock() {
+        apuPlaybackStartedAtMs = SystemClock.uptimeMillis();
+        apuPlaybackClockActive = true;
+        handler.removeCallbacks(apuProgressTicker);
+        updateApuProgressUi(0, true);
+        handler.post(apuProgressTicker);
+    }
+
+    private void stopApuPlaybackClock() {
+        apuPlaybackClockActive = false;
+        handler.removeCallbacks(apuProgressTicker);
+        updateApuProgressUi(0, false);
+    }
+
+    private void tickApuPlaybackClock() {
+        if (!apuPlaybackClockActive) return;
+        long elapsed = Math.max(0, SystemClock.uptimeMillis() - apuPlaybackStartedAtMs);
+        updateApuProgressUi(elapsed, true);
+        handler.postDelayed(apuProgressTicker, 100);
+    }
+
+    private void updateApuProgressUi(long elapsedMs, boolean active) {
+        if (apuPlayerTimeLabel != null) {
+            apuPlayerTimeLabel.setText(formatApuElapsedTime(elapsedMs) + " / --:--");
+        }
+        if (apuProgressView != null) {
+            apuProgressView.setProgress(active, elapsedMs);
+        }
+    }
+
+    private String formatApuElapsedTime(long elapsedMs) {
+        long totalSeconds = Math.max(0, elapsedMs / 1000L);
+        long minutes = totalSeconds / 60L;
+        long seconds = totalSeconds % 60L;
+        return String.format(Locale.US, "%02d:%02d", minutes, seconds);
+    }
+
+    private void playBbkImgMusicTrack(ApuLibraryEntry entry, ApuTrack track) {
+        playApuTrack(entry, track);
+    }
+
+    private void playApuPlaylistItem(ApuPlaylistItem item) {
+        if (APU_KIND_NSF.equals(item.entry.kind)) {
+            playNsfPlaylistItem(item);
+            return;
+        }
+        if (!APU_KIND_BBK_IMG.equals(item.entry.kind)) {
+            showDialogMessage("APU Player", "暂不支持播放该类型：" + item.entry.kind);
+            return;
+        }
+        playBbkImgMusicPlaylistItem(item);
+    }
+
+    private void playBbkImgMusicPlaylistItem(ApuPlaylistItem item) {
+        prepareToolsMode();
+        apuPlayerUiActive = true;
+        stopNsfAudioOutput();
+        nativeNsfRelease();
+        stopBbkImgMusicAudioOutput();
+        nativeBbkImgMusicRelease();
+        if (!nativeBbkImgMusicLoad(item.entry.file.getAbsolutePath())) {
+            showDialogMessage("BBK IMG Engine", nativeBbkImgMusicLastError());
+            return;
+        }
+        if (!nativeBbkImgMusicStart(item.track.index)) {
+            showDialogMessage("BBK IMG Engine",
+                    item.entry.title + " / " + item.track.title + "\n\n"
+                            + nativeBbkImgMusicLastError() + "\n\n"
+                            + "当前播放链路只运行 Tools 专用的 BBK IMG 音乐引擎，不会启动主模拟器核心。");
+            if (apuPlayerNowLabel != null) {
+                apuPlayerNowLabel.setText("BBK IMG ENGINE STOPPED");
+            }
+            nativeBbkImgMusicRelease();
+            return;
+        }
+        syncApuMutedChannels();
+        updateApuMuteStatusHint();
+        bbkImgMusicAudioOutput = new BbkImgMusicAudioOutput();
+        bbkImgMusicAudioOutput.start();
+        startApuPlaybackClock();
+        if (apuWaveformView != null) {
+            apuWaveformView.setActive(true, APU_KIND_BBK_IMG);
+        }
+        if (apuPlayerNowLabel != null) {
+            apuPlayerNowLabel.setText("PLAYING " + item.entry.title + " / " + item.track.title);
+        }
+        if (apuPlayerPlayButton != null) {
+            apuPlayerPlayButton.setText("PLAY");
+        }
+        Toast.makeText(this, "BBK IMG: " + item.track.title, Toast.LENGTH_SHORT).show();
+    }
+
+    private void stopBbkImgMusicAudioOutput() {
+        if (bbkImgMusicAudioOutput != null) {
+            bbkImgMusicAudioOutput.stop();
+            bbkImgMusicAudioOutput = null;
+        }
+    }
+
+    private void toggleApuChannelMute(int channel) {
+        if (channel < 0 || channel >= APU_WAVEFORM_CHANNELS) return;
+        apuMutedChannels ^= (1 << channel);
+        syncApuMutedChannels();
+        updateApuMuteStatusHint();
+    }
+
+    private void syncApuMutedChannels() {
+        int mask = apuMutedChannels & 0x0F;
+        nativeNsfSetMutedChannels(mask);
+        nativeBbkImgMusicSetMutedChannels(mask);
+        if (apuWaveformView != null) {
+            apuWaveformView.setMutedChannels(mask);
+        }
+    }
+
+    private void updateApuMuteStatusHint() {
+        if (apuPlayerStatusLabel == null) return;
+        if ((apuMutedChannels & 0x0F) == 0) {
+            apuPlayerStatusLabel.setText("P1 / P2 / TRI / NOI · tap lane to mute");
+            return;
+        }
+        StringBuilder builder = new StringBuilder("MUTED ");
+        boolean first = true;
+        for (int channel = 0; channel < APU_WAVEFORM_CHANNELS; channel++) {
+            if ((apuMutedChannels & (1 << channel)) == 0) continue;
+            if (!first) builder.append(" / ");
+            builder.append(apuChannelShortName(channel));
+            first = false;
+        }
+        apuPlayerStatusLabel.setText(builder.toString());
+    }
+
+    private String apuChannelShortName(int channel) {
+        switch (channel) {
+            case APU_CHANNEL_P1:
+                return "P1";
+            case APU_CHANNEL_P2:
+                return "P2";
+            case APU_CHANNEL_TRI:
+                return "TRI";
+            case APU_CHANNEL_NOI:
+                return "NOI";
+            default:
+                return "?";
+        }
+    }
+
+    private ApuScanResult scanApuLibrary() {
+        ArrayList<ApuScanRoot> bbkRoots = apuBbkScanRoots();
+        ArrayList<ApuScanRoot> nsfRoots = apuNsfScanRoots();
+        String rootLabel = apuRootLabel(bbkRoots, nsfRoots);
+        String fingerprint = apuScanFingerprint(bbkRoots, nsfRoots);
+        ApuScanResult cached = readApuScanCache(fingerprint, rootLabel);
+        if (cached != null) return cached;
+
+        ArrayList<ApuFileCandidate> candidates = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        for (ApuScanRoot root : bbkRoots) {
+            collectApuCandidates(root.dir, root.dir, candidates, seen, APU_KIND_BBK_IMG, 0);
+        }
+        for (ApuScanRoot root : nsfRoots) {
+            collectApuCandidates(root.dir, root.dir, candidates, seen, APU_KIND_NSF, 0);
+        }
+        ArrayList<ApuLibraryEntry> entries = parseApuCandidates(candidates);
+        Collections.sort(entries, (a, b) -> {
+            int categoryOrder = apuCategoryOrder(a.category) - apuCategoryOrder(b.category);
+            if (categoryOrder != 0) return categoryOrder;
+            return a.title.compareToIgnoreCase(b.title);
+        });
+        writeApuScanCache(fingerprint, entries, candidates.size());
+        return new ApuScanResult(entries, rootLabel, false, candidates.size());
+    }
+
+    private int apuCategoryOrder(String category) {
+        if (APU_CATEGORY_BBK_PLAYABLE.equals(category) || "BBK 镜像音乐".equals(category)) return 0;
+        if (APU_CATEGORY_BBK_INDEX.equals(category)) return 1;
+        if (APU_CATEGORY_NSF.equals(category)) return 2;
+        return 3;
+    }
+
+    private void collectApuCandidates(File root, File dir, ArrayList<ApuFileCandidate> candidates,
+                                      HashSet<String> seen, String kind, int depth) {
+        if (candidates.size() >= APU_SCAN_MAX_FILES || depth > APU_SCAN_MAX_DEPTH
+                || dir == null || !dir.exists() || !dir.isDirectory()) {
+            return;
+        }
+        String dirKey = kind + "-dir:" + userImageKey(dir);
+        if (seen.contains(dirKey)) return;
+        seen.add(dirKey);
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (candidates.size() >= APU_SCAN_MAX_FILES) return;
+            if (file.isDirectory()) {
+                collectApuCandidates(root, file, candidates, seen, kind, depth + 1);
+                continue;
+            }
+            if (!file.isFile()) continue;
+            boolean accepted = APU_KIND_NSF.equals(kind)
+                    ? isNsfApuCandidateName(file.getName())
+                    : isBbkApuCandidateName(file.getName());
+            if (!accepted) continue;
+            if (APU_KIND_NSF.equals(kind) && isNesBiosCandidate(file)) continue;
+            String key = kind + "-file:" + userImageKey(file);
+            if (seen.contains(key)) continue;
+            seen.add(key);
+            candidates.add(new ApuFileCandidate(root, file, kind, apuRelativePath(root, file)));
+        }
+    }
+
+    private ArrayList<ApuLibraryEntry> parseApuCandidates(ArrayList<ApuFileCandidate> candidates) {
+        ArrayList<ApuLibraryEntry> entries = new ArrayList<>();
+        if (candidates.isEmpty()) return entries;
+        int workers = Math.min(4, Math.max(1, Runtime.getRuntime().availableProcessors()));
+        if (workers <= 1 || candidates.size() < 4) {
+            for (ApuFileCandidate candidate : candidates) {
+                addParsedApuEntry(entries, parseApuCandidate(candidate));
+            }
+            return entries;
+        }
+        ExecutorService executor = Executors.newFixedThreadPool(workers);
+        ArrayList<Future<ApuLibraryEntry>> futures = new ArrayList<>(candidates.size());
+        try {
+            for (ApuFileCandidate candidate : candidates) {
+                futures.add(executor.submit(() -> parseApuCandidate(candidate)));
+            }
+            for (Future<ApuLibraryEntry> future : futures) {
+                try {
+                    addParsedApuEntry(entries, future.get());
+                } catch (Exception e) {
+                    appendDebugLog("apu candidate scan failed: " + e.getMessage());
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        return entries;
+    }
+
+    private void addParsedApuEntry(ArrayList<ApuLibraryEntry> entries, ApuLibraryEntry entry) {
+        if (entry != null && !entry.tracks.isEmpty()) {
+            entries.add(entry);
+        }
+    }
+
+    private ApuLibraryEntry parseApuCandidate(ApuFileCandidate candidate) {
+        if (APU_KIND_NSF.equals(candidate.kind)) {
+            return parseNsfEntry(candidate.file, candidate.relative);
+        }
+        return buildBbkApuLibraryEntry(candidate.root, candidate.file);
+    }
+
+    private boolean isBbkApuCandidateName(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".img")
+                || lower.endsWith(".ima")
+                || lower.endsWith(".imz");
+    }
+
+    private boolean isNsfApuCandidateName(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".nsf") || lower.endsWith(".nes");
+    }
+
+    private boolean isNesBiosCandidate(File file) {
+        if (file == null) return false;
+        String name = file.getName().toLowerCase(Locale.US);
+        if (!name.endsWith(".nes")) return false;
+        String path = userImageKey(file);
+        return name.contains("bios")
+                || name.contains("bbk_bios")
+                || name.contains("sb2k")
+                || name.contains("yx98")
+                || name.contains("yuxing")
+                || name.contains("vcd")
+                || path.contains("/bbk_bios")
+                || path.contains("/sb2k")
+                || path.contains("/yx-vcd")
+                || path.contains("/yuxing");
+    }
+
+    private boolean isApuCandidateName(String name) {
+        return isBbkApuCandidateName(name) || isNsfApuCandidateName(name);
+    }
+
+    private ApuLibraryEntry buildBbkApuLibraryEntry(File root, File file) {
+        String lower = file.getName().toLowerCase(Locale.US);
+        String relative = apuRelativePath(root, file);
+        if (lower.endsWith(".img") || lower.endsWith(".ima")) {
+            return parseBbkImgMusicDiskEntry(file, relative, false);
+        }
+        if (lower.endsWith(".imz")) {
+            return parseBbkImgMusicDiskEntry(file, relative, true);
+        }
+        return null;
+    }
+
+    private ArrayList<ApuScanRoot> apuBbkScanRoots() {
+        ArrayList<ApuScanRoot> roots = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        addApuScanRoot(roots, seen, apuBbkPublicScanDir(), "SDCARD BBK");
+        return roots;
+    }
+
+    private ArrayList<ApuScanRoot> apuNsfScanRoots() {
+        ArrayList<ApuScanRoot> roots = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        addApuScanRoot(roots, seen, publicUserImageRoot(), "SDCARD APU");
+        return roots;
+    }
+
+    private void addApuScanRoot(ArrayList<ApuScanRoot> roots, HashSet<String> seen,
+                                File dir, String label) {
+        if (dir == null || !dir.exists() || !dir.isDirectory()) return;
+        String key = userImageKey(dir);
+        if (seen.contains(key)) return;
+        seen.add(key);
+        roots.add(new ApuScanRoot(dir, label));
+    }
+
+    private String apuRootLabel(ArrayList<ApuScanRoot> bbkRoots, ArrayList<ApuScanRoot> nsfRoots) {
+        ArrayList<String> labels = new ArrayList<>();
+        for (ApuScanRoot root : bbkRoots) {
+            labels.add(root.label + ":" + root.dir.getAbsolutePath());
+        }
+        if (bbkRoots.isEmpty()) {
+            labels.add("BBK:" + apuBbkPublicScanDir().getAbsolutePath() + " unreadable/missing");
+        }
+        for (ApuScanRoot root : nsfRoots) {
+            labels.add(root.label + ":" + root.dir.getAbsolutePath());
+        }
+        if (nsfRoots.isEmpty()) {
+            labels.add("NSF:" + apuNsfPublicScanDir().getAbsolutePath() + " unreadable/missing");
+        }
+        return String.join(" · ", labels);
+    }
+
+    private File apuBbkPublicScanDir() {
+        return new File(publicUserImageRoot(), BBK_PROFILE.userFolder);
+    }
+
+    private File apuNsfPublicScanDir() {
+        return publicUserImageRoot();
+    }
+
+    private String apuScanFingerprint(ArrayList<ApuScanRoot> bbkRoots,
+                                      ArrayList<ApuScanRoot> nsfRoots) {
+        File publicDir = apuBbkPublicScanDir();
+        File nsfDir = apuNsfPublicScanDir();
+        StringBuilder builder = new StringBuilder("apu-v11-bbk-sustained-probe-notes\n");
+        appendApuRootFingerprint(builder, "BBK", publicDir);
+        appendApuRootFingerprint(builder, "NSF", nsfDir);
+        for (ApuScanRoot root : bbkRoots) {
+            builder.append("BBK|").append(root.label).append('|').append(userImageKey(root.dir)).append('\n');
+            appendApuFingerprintDirectory(builder, root.dir, root.dir, 0);
+        }
+        for (ApuScanRoot root : nsfRoots) {
+            builder.append("NSF|").append(root.label).append('|').append(userImageKey(root.dir)).append('\n');
+            appendApuFingerprintDirectory(builder, root.dir, root.dir, 0);
+        }
+        return sha256(builder.toString());
+    }
+
+    private void appendApuRootFingerprint(StringBuilder builder, String label, File dir) {
+        builder.append(label).append('|').append(dir.getAbsolutePath()).append('|')
+                .append(dir.exists()).append('|')
+                .append(dir.canRead()).append('\n');
+    }
+
+    private void appendApuFingerprintDirectory(StringBuilder builder, File root, File dir, int depth) {
+        if (depth > APU_SCAN_MAX_DEPTH || dir == null || !dir.exists() || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        ArrayList<File> sorted = new ArrayList<>();
+        Collections.addAll(sorted, files);
+        Collections.sort(sorted, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        for (File file : sorted) {
+            if (file.isDirectory()) {
+                appendApuFingerprintDirectory(builder, root, file, depth + 1);
+            } else if (file.isFile() && isApuCandidateName(file.getName())
+                    && !isNesBiosCandidate(file)) {
+                builder.append(apuRelativePath(root, file)).append('|')
+                        .append(file.length()).append('|')
+                        .append(file.lastModified()).append('\n');
+            }
+        }
+    }
+
+    private String sha256(String text) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder(hash.length * 2);
+            for (byte value : hash) {
+                out.append(String.format(Locale.US, "%02x", value & 0xFF));
+            }
+            return out.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(text.hashCode());
+        }
+    }
+
+    private File apuScanCacheFile() {
+        File dir = new File(getFilesDir(), APU_SCAN_CACHE_DIR);
+        ensureDir(dir);
+        return new File(dir, APU_SCAN_CACHE_FILE);
+    }
+
+    private ApuScanResult readApuScanCache(String fingerprint, String rootLabel) {
+        File cache = apuScanCacheFile();
+        if (!cache.exists() || cache.length() <= 0) return null;
+        try (FileInputStream in = new FileInputStream(cache)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(cache.length(), 1024 * 1024));
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+            JSONObject root = new JSONObject(out.toString(StandardCharsets.UTF_8.name()));
+            if (!fingerprint.equals(root.optString("fingerprint"))) return null;
+            ArrayList<ApuLibraryEntry> entries = new ArrayList<>();
+            JSONArray array = root.optJSONArray("entries");
+            if (array != null) {
+                for (int i = 0; i < array.length(); i++) {
+                    JSONObject item = array.optJSONObject(i);
+                    if (item == null) continue;
+                    ApuLibraryEntry entry = apuEntryFromJson(item);
+                    if (entry != null) entries.add(entry);
+                }
+            }
+            return new ApuScanResult(entries, rootLabel, true, root.optInt("scannedFiles", entries.size()));
+        } catch (Exception e) {
+            appendDebugLog("apu cache read failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void writeApuScanCache(String fingerprint, ArrayList<ApuLibraryEntry> entries,
+                                   int scannedFiles) {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("fingerprint", fingerprint);
+            root.put("scannedFiles", scannedFiles);
+            JSONArray array = new JSONArray();
+            for (ApuLibraryEntry entry : entries) {
+                array.put(apuEntryToJson(entry));
+            }
+            root.put("entries", array);
+            try (FileOutputStream out = new FileOutputStream(apuScanCacheFile())) {
+                out.write(root.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            appendDebugLog("apu cache write failed: " + e.getMessage());
+        }
+    }
+
+    private JSONObject apuEntryToJson(ApuLibraryEntry entry) throws Exception {
+        JSONObject object = new JSONObject();
+        object.put("path", entry.file.getAbsolutePath());
+        object.put("title", entry.title);
+        object.put("category", entry.category);
+        object.put("detail", entry.detail);
+        object.put("sectionDetail", entry.sectionDetail);
+        object.put("kind", entry.kind);
+        object.put("playable", entry.playable);
+        JSONArray tracks = new JSONArray();
+        for (ApuTrack track : entry.tracks) {
+            JSONObject item = new JSONObject();
+            item.put("index", track.index);
+            item.put("title", track.title);
+            item.put("detail", track.detail);
+            item.put("playable", track.playable);
+            tracks.put(item);
+        }
+        object.put("tracks", tracks);
+        return object;
+    }
+
+    private ApuLibraryEntry apuEntryFromJson(JSONObject object) {
+        File file = new File(object.optString("path"));
+        if (!file.exists() || !file.isFile()) return null;
+        ApuLibraryEntry entry = new ApuLibraryEntry(file,
+                object.optString("title", stripExtension(file.getName())),
+                object.optString("category", "BBK 镜像音乐"),
+                object.optString("detail"),
+                object.optString("sectionDetail"),
+                object.optString("kind", APU_KIND_BBK_IMG),
+                object.optBoolean("playable", true));
+        JSONArray tracks = object.optJSONArray("tracks");
+        if (tracks != null) {
+            for (int i = 0; i < tracks.length(); i++) {
+                JSONObject item = tracks.optJSONObject(i);
+                if (item == null) continue;
+                entry.tracks.add(new ApuTrack(item.optInt("index", i + 1),
+                        item.optString("title", "曲目 " + (i + 1)),
+                        item.optString("detail"),
+                        item.optBoolean("playable", true)));
+            }
+        }
+        return entry.tracks.isEmpty() ? null : entry;
+    }
+
+    private ApuLibraryEntry parseNsfEntry(File file, String relative) {
+        String lower = file.getName().toLowerCase(Locale.US);
+        if (lower.endsWith(".nes")) {
+            return parseNesMusicCandidate(file, relative);
+        }
+        byte[] header = new byte[128];
+        try (FileInputStream in = new FileInputStream(file)) {
+            int read = in.read(header);
+            if (read < header.length || header[0] != 'N' || header[1] != 'E'
+                    || header[2] != 'S' || header[3] != 'M' || header[4] != 0x1A) {
+                return null;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        int songs = Math.max(1, header[6] & 0xFF);
+        int startSong = Math.max(1, header[7] & 0xFF);
+        String title = nsfText(header, 0x0E, 32);
+        String artist = nsfText(header, 0x2E, 32);
+        if (title.isEmpty()) title = stripExtension(file.getName());
+        int loadAddress = little16(header, 0x08);
+        int initAddress = little16(header, 0x0A);
+        int playAddress = little16(header, 0x0C);
+        int chipMask = header[0x7B] & 0xFF;
+        String chip = nsfChipLabel(chipMask);
+        boolean playable = chipMask == 0;
+        String detail = "NSF · " + songs + " tracks · start " + startSong
+                + " · " + chip + " · " + artist
+                + " · $" + hex16(loadAddress) + "/" + hex16(initAddress) + "/" + hex16(playAddress)
+                + " · " + relative;
+        ApuLibraryEntry entry = new ApuLibraryEntry(file, title, APU_CATEGORY_NSF,
+                detail, playable ? "可播放 2A03" : "扩展芯片暂不支持播放",
+                APU_KIND_NSF, playable);
+        for (int i = 1; i <= songs; i++) {
+            entry.tracks.add(new ApuTrack(i, String.format(Locale.US, "Track %02d", i),
+                    playable
+                            ? "NSF track " + i + " · standard 2A03 · 独立 NSF engine"
+                            : "NSF track " + i + " · " + chip + " · 扩展芯片暂不支持播放",
+                    playable));
+        }
+        return entry;
+    }
+
+    private ApuLibraryEntry parseNesMusicCandidate(File file, String relative) {
+        if (isNesBiosCandidate(file)) return null;
+        byte[] header = new byte[16];
+        try (FileInputStream in = new FileInputStream(file)) {
+            int read = in.read(header);
+            if (read < header.length || header[0] != 'N' || header[1] != 'E'
+                    || header[2] != 'S' || header[3] != 0x1A) {
+                return null;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        int prgBanks = header[4] & 0xFF;
+        int chrBanks = header[5] & 0xFF;
+        int flags6 = header[6] & 0xFF;
+        int flags7 = header[7] & 0xFF;
+        int mapper = (flags6 >> 4) | (flags7 & 0xF0);
+        boolean nes20 = (flags7 & 0x0C) == 0x08;
+        boolean trainer = (flags6 & 0x04) != 0;
+        String title = stripExtension(file.getName());
+        String detail = "NES ROM · mapper " + mapper
+                + " · PRG " + (prgBanks * 16) + "KB"
+                + " · CHR " + (chrBanks * 8) + "KB"
+                + (trainer ? " · trainer" : "")
+                + (nes20 ? " · NES 2.0" : " · iNES")
+                + " · " + relative;
+        ApuLibraryEntry entry = new ApuLibraryEntry(file, title, APU_CATEGORY_NSF,
+                detail, "NES 候选 · 暂未发现 NSF 曲目表", APU_KIND_NES, false);
+        entry.tracks.add(new ApuTrack(1, "NES APU 候选",
+                "NES ROM 已解析 · 普通 ROM 没有 NSF 曲目表，暂不标记为可播放",
+                false));
+        return entry;
+    }
+
+    private ApuLibraryEntry parseBbkImgMusicDiskEntry(File file, String relative, boolean compressed) {
+        byte[] image = readDiskImageBytes(file, compressed);
+        if (image == null || image.length < 512) return null;
+        Fat12Layout layout = Fat12Layout.parse(image);
+        if (layout == null) return null;
+        return parseBbkImgMusicDiskEntry(file, relative, image, layout);
+    }
+
+    private ApuLibraryEntry parseBbkImgMusicDiskEntry(File file, String relative,
+                                                 byte[] image, Fat12Layout layout) {
+        BbkMusicProfile profile = null;
+        for (String loaderName : bbkLoaderScriptNames(image, layout)) {
+            byte[] loader = readFatRootFile(image, layout, loaderName, 65536);
+            if (loader == null) continue;
+            ArrayList<BbkLoaderRecord> records = parseBbkLoaderRecords(loader);
+            if (records.isEmpty()) continue;
+            profile = detectBbkMusicProfile(image, layout, records, loaderName);
+            if (profile != null && profile.trackCount > 0) break;
+        }
+        String title = stripExtension(file.getName());
+        if (profile == null || profile.trackCount <= 0) {
+            ArrayList<BbkGenericMusicTrack> genericTracks = findBbkGenericMusicTracks(image, layout);
+            if (genericTracks.isEmpty()) return null;
+            ArrayList<ApuTrack> playableTracks = new ArrayList<>();
+            for (int i = 0; i < genericTracks.size(); i++) {
+                if (!probeBbkImgMusicTrack(file, i + 1)) continue;
+                BbkGenericMusicTrack track = genericTracks.get(i);
+                playableTracks.add(new ApuTrack(i + 1,
+                        String.format(Locale.US, "曲目 %02d", i + 1),
+                        "BBK 通用音乐 · " + track.method
+                                + " · " + track.sourceName
+                                + " · $" + hex16(track.entry)
+                                + " · sustained probe OK",
+                        true));
+            }
+            if (playableTracks.isEmpty()) return null;
+            String detail = "BBK 通用音乐 · " + playableTracks.size() + "/"
+                    + genericTracks.size()
+                    + " playable · 持续发声验证 · 独立 Tools 6502/APU 引擎 · " + relative;
+            ApuLibraryEntry entry = new ApuLibraryEntry(file, title, APU_CATEGORY_BBK_PLAYABLE,
+                    detail, playableTracks.size() + " tracks", APU_KIND_BBK_IMG, true);
+            entry.tracks.addAll(playableTracks);
+            return entry;
+        }
+
+        ArrayList<ApuTrack> playableTracks = new ArrayList<>();
+        for (int i = 1; i <= profile.trackCount; i++) {
+            if (!probeBbkImgMusicTrack(file, i)) continue;
+            playableTracks.add(new ApuTrack(i, String.format(Locale.US, "曲目 %02d", i),
+                    "BBK IMG 曲目 " + i + " · 原机声部表 · sustained probe OK", true));
+        }
+        if (playableTracks.isEmpty()) return null;
+        String detail = "BBK IMG 音乐 · " + profile.trackCount + " tracks · "
+                + profile.loaderName + " · " + profile.loaderRecordCount
+                + " 个对象映射 · " + playableTracks.size()
+                + " playable · 持续发声验证 · 独立 Tools 6502/APU 引擎 · " + relative;
+        ApuLibraryEntry entry = new ApuLibraryEntry(file, title, APU_CATEGORY_BBK_PLAYABLE,
+                detail, playableTracks.size() + " tracks", APU_KIND_BBK_IMG, true);
+        entry.tracks.addAll(playableTracks);
+        return entry;
+    }
+
+    private boolean probeBbkImgMusicTrack(File file, int track) {
+        synchronized (apuNativeProbeLock) {
+            try {
+                nativeBbkImgMusicStop();
+                nativeBbkImgMusicRelease();
+                if (!nativeBbkImgMusicLoad(file.getAbsolutePath())) return false;
+                return nativeBbkImgMusicStart(track);
+            } catch (Exception e) {
+                appendDebugLog("bbk apu probe failed: " + file.getName()
+                        + " track=" + track + " " + e.getMessage());
+                return false;
+            } finally {
+                nativeBbkImgMusicStop();
+                nativeBbkImgMusicRelease();
+            }
+        }
+    }
+
+    private ArrayList<BbkGenericMusicTrack> findBbkGenericMusicTracks(byte[] image,
+                                                                      Fat12Layout layout) {
+        ArrayList<BbkFatFile> files = listBbkFatFiles(image, layout);
+        if (!hasBbkGenericMusicDriver(image, layout, files)) return new ArrayList<>();
+
+        ArrayList<BbkGenericMusicTrack> tracks = new ArrayList<>();
+        HashSet<String> keys = new HashSet<>();
+        for (BbkFatFile file : files) {
+            String upper = file.name.toUpperCase(Locale.US);
+            if (!isRootBbkFatFile(file)
+                    || isBbkSystemUtilityName(upper)
+                    || isBbkGenericDriverName(file.shortName)) {
+                continue;
+            }
+            byte[] data = readBbkFatFile(image, layout, file,
+                    Math.min(file.size, 65536));
+            if (data == null) continue;
+            scanBbkParamGenericTracks(file, data, tracks, keys);
+            if (tracks.size() >= APU_BBK_INDEX_MAX_TRACKS) break;
+        }
+        return tracks;
+    }
+
+    private boolean hasBbkGenericMusicDriver(byte[] image, Fat12Layout layout,
+                                             ArrayList<BbkFatFile> files) {
+        for (BbkFatFile file : files) {
+            if (!isRootBbkFatFile(file) || !isBbkGenericDriverName(file.shortName)) continue;
+            byte[] data = readBbkFatFile(image, layout, file,
+                    Math.min(file.size, 65536));
+            if (isBbkGenericDriverInstaller(data)) return true;
+        }
+        return false;
+    }
+
+    private boolean isBbkGenericDriverName(String upperName) {
+        return "MUSIC.CMD".equals(upperName)
+                || "MUSIS.CMD".equals(upperName)
+                || "INSTALL.CMD".equals(upperName)
+                || "AUY".equals(upperName);
+    }
+
+    private boolean isBbkGenericDriverInstaller(byte[] data) {
+        return data != null && data.length >= 128
+                && countApuRegisterStores(data) >= 2
+                && containsBytes(data, 0x20, 0x0C, 0x58);
+    }
+
+    private BbkProgramInfo bbkProgramInfo(byte[] data) {
+        if (data == null || data.length <= 0) return null;
+        int loadAddress = 0x8000;
+        int payloadOffset = 0;
+        if (data.length >= 2) {
+            int header = little16(data, 0);
+            if (header >= 0x4000 && header < 0xC000) {
+                loadAddress = header;
+                payloadOffset = 2;
+            }
+        }
+        int payloadSize = data.length - payloadOffset;
+        if (payloadSize <= 0) return null;
+        int accessibleSize = Math.min(payloadSize, 0x10000 - loadAddress);
+        return accessibleSize > 0
+                ? new BbkProgramInfo(loadAddress, payloadOffset, payloadSize, accessibleSize)
+                : null;
+    }
+
+    private int bbkCpuAddressForProgramOffset(BbkProgramInfo info, int offset) {
+        if (info == null) return -1;
+        int delta = offset - info.payloadOffset;
+        if (delta < 0 || delta >= info.accessibleSize) return -1;
+        int address = info.loadAddress + delta;
+        return address >= 0 && address <= 0xFFFF ? address : -1;
+    }
+
+    private void scanBbkParamGenericTracks(BbkFatFile file, byte[] data,
+                                           ArrayList<BbkGenericMusicTrack> tracks,
+                                           HashSet<String> keys) {
+        BbkProgramInfo info = bbkProgramInfo(data);
+        if (info == null) return;
+        int end = info.payloadOffset + info.accessibleSize;
+        ArrayList<Integer> wrappers = new ArrayList<>();
+        for (int p = info.payloadOffset; p + 33 <= end; p++) {
+            if ((data[p] & 0xFF) != 0x8E || (data[p + 3] & 0xFF) != 0x8C
+                    || (data[p + 6] & 0xFF) != 0x20 || (data[p + 7] & 0xFF) != 0x15
+                    || (data[p + 8] & 0xFF) != 0x45
+                    || (data[p + 9] & 0xFF) != 0x20 || (data[p + 10] & 0xFF) != 0x2E
+                    || (data[p + 11] & 0xFF) != 0x45
+                    || (data[p + 12] & 0xFF) != 0xA5 || (data[p + 13] & 0xFF) != 0xCC
+                    || (data[p + 14] & 0xFF) != 0x8D || (data[p + 15] & 0xFF) != 0xC0
+                    || (data[p + 16] & 0xFF) != 0x44
+                    || (data[p + 17] & 0xFF) != 0xA5 || (data[p + 18] & 0xFF) != 0xCD
+                    || (data[p + 19] & 0xFF) != 0x8D || (data[p + 20] & 0xFF) != 0x05
+                    || (data[p + 21] & 0xFF) != 0x44
+                    || (data[p + 22] & 0xFF) != 0xA2 || (data[p + 24] & 0xFF) != 0xA0
+                    || (data[p + 26] & 0xFF) != 0x86 || (data[p + 27] & 0xFF) != 0xCD
+                    || (data[p + 28] & 0xFF) != 0x84 || (data[p + 29] & 0xFF) != 0xCC
+                    || (data[p + 30] & 0xFF) != 0x20 || (data[p + 31] & 0xFF) != 0x07
+                    || (data[p + 32] & 0xFF) != 0x45) {
+                continue;
+            }
+            int start = p;
+            int back = Math.max(info.payloadOffset, p - 40);
+            for (int pos = p - 1; pos >= back; pos--) {
+                if (pos + 2 < p && (data[pos] & 0xFF) == 0x8D
+                        && (data[pos + 1] & 0xFF) == 0x02
+                        && (data[pos + 2] & 0xFF) == 0x44) {
+                    start = pos;
+                    break;
+                }
+            }
+            int entry = bbkCpuAddressForProgramOffset(info, start);
+            if (entry >= 0 && !wrappers.contains(entry)) wrappers.add(entry);
+        }
+        for (int wrapper : wrappers) {
+            int lo = wrapper & 0xFF;
+            int hi = (wrapper >> 8) & 0xFF;
+            for (int i = info.payloadOffset; i + 2 < end; i++) {
+                if ((data[i] & 0xFF) != 0x20
+                        || (data[i + 1] & 0xFF) != lo
+                        || (data[i + 2] & 0xFF) != hi) {
+                    continue;
+                }
+                int call = bbkCpuAddressForProgramOffset(info, i);
+                if (call < 0 || call == wrapper) continue;
+                addBbkGenericMusicTrack(tracks, keys, file.name, call, "callsite");
+            }
+        }
+    }
+
+    private void addBbkGenericMusicTrack(ArrayList<BbkGenericMusicTrack> tracks,
+                                         HashSet<String> keys, String sourceName,
+                                         int entry, String method) {
+        if (entry < 0 || tracks.size() >= APU_BBK_INDEX_MAX_TRACKS) return;
+        String key = sourceName.toUpperCase(Locale.US) + ":" + hex16(entry);
+        if (keys.contains(key)) return;
+        keys.add(key);
+        tracks.add(new BbkGenericMusicTrack(sourceName, entry, method));
+    }
+
+    private boolean containsBytes(byte[] data, int... values) {
+        if (data == null || values == null || values.length == 0
+                || data.length < values.length) {
+            return false;
+        }
+        outer:
+        for (int i = 0; i <= data.length - values.length; i++) {
+            for (int j = 0; j < values.length; j++) {
+                if ((data[i + j] & 0xFF) != values[j]) continue outer;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isRootBbkFatFile(BbkFatFile file) {
+        return file != null && !file.name.contains("/") && !file.name.contains("\\");
+    }
+
+    private boolean isBbkSystemUtilityName(String upperName) {
+        return upperName.endsWith("MOUSE.CMD")
+                || upperName.endsWith("BBGCDOS.CMD")
+                || upperName.endsWith("SMCDOS.CMD")
+                || upperName.endsWith("PINYIN.CMD")
+                || upperName.endsWith("PINYIN.EXC")
+                || upperName.endsWith("SAVETIME.CMD")
+                || upperName.endsWith("LOADTEMP.CMD")
+                || upperName.endsWith("LOADTIME.CMD")
+                || upperName.endsWith("KEYTEST.CMD");
+    }
+
+    private int countApuRegisterStores(byte[] data) {
+        if (data == null) return 0;
+        int count = 0;
+        for (int i = 0; i + 2 < data.length; i++) {
+            int op = data[i] & 0xFF;
+            int lo = data[i + 1] & 0xFF;
+            int hi = data[i + 2] & 0xFF;
+            if ((op == 0x8D || op == 0x8E || op == 0x8C) && hi == 0x40 && lo <= 0x17) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private ArrayList<String> bbkLoaderScriptNames(byte[] image, Fat12Layout layout) {
+        ArrayList<String> names = new ArrayList<>();
+        int end = layout.rootDirOffset + layout.rootDirBytes;
+        if (end > image.length) return names;
+        for (int pos = layout.rootDirOffset; pos + 32 <= end; pos += 32) {
+            int first = image[pos] & 0xFF;
+            if (first == 0x00) break;
+            if (first == 0xE5) continue;
+            int attr = image[pos + 11] & 0xFF;
+            if (attr == 0x0F || (attr & 0x08) != 0 || (attr & 0x10) != 0) continue;
+            String name = fatShortName(image, pos).toUpperCase(Locale.US);
+            if (name.endsWith(".CMD")) names.add(name);
+        }
+        Collections.sort(names, (a, b) -> {
+            if ("DEMO.CMD".equals(a)) return -1;
+            if ("DEMO.CMD".equals(b)) return 1;
+            return a.compareToIgnoreCase(b);
+        });
+        return names;
+    }
+
+    private ArrayList<BbkLoaderRecord> parseBbkLoaderRecords(byte[] demoCmd) {
+        if (demoCmd == null) return new ArrayList<>();
+        StringBuilder cleaned = new StringBuilder(demoCmd.length);
+        for (byte value : demoCmd) {
+            int c = value & 0xFF;
+            cleaned.append(c >= 32 && c < 127 ? (char) c : '\n');
+        }
+        ArrayList<BbkLoaderRecord> records = new ArrayList<>();
+        String[] lines = cleaned.toString().split("\n");
+        for (String line : lines) {
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length < 3 || !parts[0].contains(".")) continue;
+            try {
+                int page = Integer.parseInt(parts[1], 16);
+                int address = Integer.parseInt(parts[2], 16);
+                if (address >= 0x8000 && address <= 0xA000) {
+                    records.add(new BbkLoaderRecord(parts[0].toUpperCase(Locale.US),
+                            page, address));
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return records;
+    }
+
+    private BbkMusicProfile detectBbkMusicProfile(byte[] image, Fat12Layout layout,
+                                                  ArrayList<BbkLoaderRecord> records,
+                                                  String loaderName) {
+        byte[] dram = new byte[512 * 1024];
+        ArrayList<BbkLoadedRange> ranges = new ArrayList<>();
+        int loaded = 0;
+        for (BbkLoaderRecord record : records) {
+            byte[] data = readFatRootFile(image, layout, record.name, APU_DISK_MAX_BYTES);
+            if (data == null) continue;
+            int physical = (record.page & 0x1F) * 0x4000 + (record.address - 0x8000);
+            if (physical < 0 || physical >= dram.length) continue;
+            int count = Math.min(data.length, dram.length - physical);
+            if (count <= 0) continue;
+            System.arraycopy(data, 0, dram, physical, count);
+            ranges.add(new BbkLoadedRange(physical, record.address, count));
+            loaded++;
+        }
+        if (loaded <= 0) return null;
+
+        int setupPhysical = findBbkMusicSetup(dram);
+        int clearPhysical = findBbkMusicClearRoutine(dram);
+        if (setupPhysical < 0 || clearPhysical < 0) return null;
+        int setupCpu = cpuAddressForPhysical(ranges, setupPhysical);
+        if (setupCpu < 0x8000 || setupCpu >= 0xC000) return null;
+
+        int setupSegment = (setupCpu - 0x8000) / 0x2000;
+        int musicBasePage = setupPhysical / 0x2000 - setupSegment;
+        if (musicBasePage < 0 || musicBasePage + 1 >= 64) return null;
+
+        int voiceTable = (dram[setupPhysical + 6] & 0xFF)
+                | ((dram[setupPhysical + 11] & 0xFF) << 8);
+        int selectorTable = (dram[setupPhysical + 31] & 0xFF)
+                | ((dram[setupPhysical + 35] & 0xFF) << 8);
+        int trackCount = countBbkMusicTracks(dram, musicBasePage, selectorTable, voiceTable);
+        return trackCount > 0 ? new BbkMusicProfile(trackCount, loaded, loaderName) : null;
+    }
+
+    private int findBbkMusicSetup(byte[] dram) {
+        for (int pos = 0; pos + 38 <= dram.length; pos++) {
+            if ((dram[pos] & 0xFF) == 0xA9
+                    && matchBytes(dram, pos + 2, 0x8D, 0x4A, 0x05, 0xA9)
+                    && matchBytes(dram, pos + 7, 0x8D, 0xFE, 0x05, 0xA9)
+                    && matchBytes(dram, pos + 12, 0x8D, 0xFF, 0x05, 0xA9)
+                    && matchBytes(dram, pos + 17, 0x8D, 0x47, 0x05, 0xA9)
+                    && matchBytes(dram, pos + 22, 0x8D, 0x46, 0x05, 0xA9)
+                    && matchBytes(dram, pos + 27, 0x8D, 0x48, 0x05, 0xA9)
+                    && matchBytes(dram, pos + 32, 0x85, 0xCC, 0xA9)
+                    && matchBytes(dram, pos + 36, 0x85, 0xCD)) {
+                return pos;
+            }
+        }
+        return -1;
+    }
+
+    private int findBbkMusicClearRoutine(byte[] dram) {
+        int[] pattern = {
+                0xA0, 0x00, 0x8C, 0x15, 0x40, 0x8C, 0xFA, 0x05,
+                0xA9, 0xFF, 0x99, 0x4E, 0x05
+        };
+        for (int pos = 0; pos + pattern.length <= dram.length; pos++) {
+            if (matchBytes(dram, pos, pattern)) return pos;
+        }
+        return -1;
+    }
+
+    private boolean matchBytes(byte[] data, int offset, int... values) {
+        if (offset < 0 || offset + values.length > data.length) return false;
+        for (int i = 0; i < values.length; i++) {
+            if ((data[offset + i] & 0xFF) != values[i]) return false;
+        }
+        return true;
+    }
+
+    private int cpuAddressForPhysical(ArrayList<BbkLoadedRange> ranges, int physical) {
+        for (BbkLoadedRange range : ranges) {
+            if (physical >= range.physical && physical < range.physical + range.size) {
+                return range.address + (physical - range.physical);
+            }
+        }
+        return -1;
+    }
+
+    private int countBbkMusicTracks(byte[] dram, int musicBasePage,
+                                    int selectorTable, int voiceTable) {
+        int tracks = 0;
+        for (int i = 0; i < 64; i++) {
+            int channelCount = readBbkMusicCpuByte(dram, musicBasePage, selectorTable + i * 2);
+            int voiceIndex = readBbkMusicCpuByte(dram, musicBasePage, selectorTable + i * 2 + 1);
+            if (channelCount < 0 || voiceIndex < 0 || channelCount > 3) break;
+            boolean valid = true;
+            for (int channel = 0; channel <= channelCount; channel++) {
+                if (!isValidBbkVoiceEntry(dram, musicBasePage,
+                        voiceTable + (voiceIndex + channel) * 4)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) break;
+            tracks++;
+        }
+        return tracks;
+    }
+
+    private boolean isValidBbkVoiceEntry(byte[] dram, int musicBasePage, int address) {
+        int slot = readBbkMusicCpuByte(dram, musicBasePage, address);
+        int flags = readBbkMusicCpuByte(dram, musicBasePage, address + 1);
+        int lo = readBbkMusicCpuByte(dram, musicBasePage, address + 2);
+        int hi = readBbkMusicCpuByte(dram, musicBasePage, address + 3);
+        int pointer = lo | (hi << 8);
+        return slot >= 0x40 && slot <= 0xA8
+                && flags >= 0 && flags <= 0x03
+                && pointer >= 0x8000 && pointer < 0xC000;
+    }
+
+    private int readBbkMusicCpuByte(byte[] dram, int musicBasePage, int address) {
+        if (address >= 0x8000 && address < 0xA000) {
+            int physical = musicBasePage * 0x2000 + (address & 0x1FFF);
+            return physical >= 0 && physical < dram.length ? (dram[physical] & 0xFF) : -1;
+        }
+        if (address >= 0xA000 && address < 0xC000) {
+            int physical = (musicBasePage + 1) * 0x2000 + (address & 0x1FFF);
+            return physical >= 0 && physical < dram.length ? (dram[physical] & 0xFF) : -1;
+        }
+        return -1;
+    }
+
+    private ArrayList<BbkFatFile> listBbkFatFiles(byte[] image, Fat12Layout layout) {
+        ArrayList<BbkFatFile> files = new ArrayList<>();
+        listBbkFatDirectory(image, layout, image, layout.rootDirOffset, layout.rootDirBytes,
+                "", files, 0);
+        return files;
+    }
+
+    private void listBbkFatDirectory(byte[] image, Fat12Layout layout, byte[] directory,
+                                     int offset, int length, String path,
+                                     ArrayList<BbkFatFile> files, int depth) {
+        if (depth > APU_SCAN_MAX_DEPTH || directory == null || offset < 0 || length <= 0
+                || offset + length > directory.length) {
+            return;
+        }
+        for (int pos = offset; pos + 32 <= offset + length; pos += 32) {
+            int first = directory[pos] & 0xFF;
+            if (first == 0x00) return;
+            if (first == 0xE5) continue;
+            int attr = directory[pos + 11] & 0xFF;
+            if (attr == 0x0F || (attr & 0x08) != 0) continue;
+            String name = fatShortName(directory, pos);
+            if (name.isEmpty() || ".".equals(name) || "..".equals(name)) continue;
+            int startCluster = little16(directory, pos + 26);
+            int size = little32(directory, pos + 28);
+            String fullName = path.isEmpty() ? name : path + "/" + name;
+            if ((attr & 0x10) != 0) {
+                if (startCluster < 2) continue;
+                byte[] dirBytes = readFatFile(image, layout, startCluster,
+                        APU_DISK_MAX_BYTES, APU_DISK_MAX_BYTES);
+                if (dirBytes != null) {
+                    listBbkFatDirectory(image, layout, dirBytes, 0, dirBytes.length,
+                            fullName, files, depth + 1);
+                }
+                continue;
+            }
+            if (startCluster < 2 || size <= 0) continue;
+            files.add(new BbkFatFile(fullName, name.toUpperCase(Locale.US), startCluster, size));
+        }
+    }
+
+    private BbkFatFile findBbkFatFile(ArrayList<BbkFatFile> files, String targetName) {
+        String target = targetName.toUpperCase(Locale.US);
+        for (BbkFatFile file : files) {
+            if (file.shortName.equals(target)
+                    || file.name.toUpperCase(Locale.US).equals(target)) {
+                return file;
+            }
+        }
+        return null;
+    }
+
+    private byte[] readBbkFatFile(byte[] image, Fat12Layout layout, BbkFatFile file, int maxBytes) {
+        if (file == null) return null;
+        return readFatFile(image, layout, file.startCluster, file.size,
+                Math.min(file.size, maxBytes));
+    }
+
+    private byte[] readFatRootFile(byte[] image, Fat12Layout layout,
+                                   String targetName, int maxBytes) {
+        int end = layout.rootDirOffset + layout.rootDirBytes;
+        if (end > image.length) return null;
+        String target = targetName.toUpperCase(Locale.US);
+        for (int pos = layout.rootDirOffset; pos + 32 <= end; pos += 32) {
+            int first = image[pos] & 0xFF;
+            if (first == 0x00) break;
+            if (first == 0xE5) continue;
+            int attr = image[pos + 11] & 0xFF;
+            if (attr == 0x0F || (attr & 0x08) != 0 || (attr & 0x10) != 0) continue;
+            String name = fatShortName(image, pos).toUpperCase(Locale.US);
+            if (!target.equals(name)) continue;
+            int startCluster = little16(image, pos + 26);
+            int size = little32(image, pos + 28);
+            if (startCluster < 2 || size <= 0) return null;
+            return readFatFile(image, layout, startCluster, size, Math.min(size, maxBytes));
+        }
+        return null;
+    }
+
+    private byte[] readDiskImageBytes(File file, boolean compressed) {
+        try (InputStream raw = new FileInputStream(file);
+             InputStream in = compressed ? new GZIPInputStream(raw) : raw) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(
+                    (int) Math.min(Math.max(file.length(), 512L), APU_DISK_MAX_BYTES));
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                total += read;
+                if (total > APU_DISK_MAX_BYTES) return null;
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private byte[] readFatFile(byte[] image, Fat12Layout layout, int startCluster,
+                               int size, int maxBytes) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(size, maxBytes));
+        HashSet<Integer> visited = new HashSet<>();
+        int cluster = startCluster;
+        while (cluster >= 2 && cluster < 0xFF8 && !visited.contains(cluster)
+                && out.size() < size && out.size() < maxBytes) {
+            visited.add(cluster);
+            int clusterOffset = layout.dataOffset + (cluster - 2) * layout.clusterBytes;
+            if (clusterOffset < 0 || clusterOffset >= image.length) break;
+            int remainingSize = Math.min(size - out.size(), maxBytes - out.size());
+            int count = Math.min(layout.clusterBytes, remainingSize);
+            count = Math.min(count, image.length - clusterOffset);
+            if (count <= 0) break;
+            out.write(image, clusterOffset, count);
+            cluster = layout.nextCluster(image, cluster);
+        }
+        return out.size() > 0 ? out.toByteArray() : null;
+    }
+
+    private String fatShortName(byte[] data, int offset) {
+        String base = new String(data, offset, 8, StandardCharsets.US_ASCII).trim();
+        String ext = new String(data, offset + 8, 3, StandardCharsets.US_ASCII).trim();
+        base = sanitizeFatName(base);
+        ext = sanitizeFatName(ext);
+        if (base.isEmpty()) return "";
+        return ext.isEmpty() ? base : base + "." + ext;
+    }
+
+    private String sanitizeFatName(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c >= 32 && c < 127) out.append(c);
+        }
+        return out.toString().trim();
+    }
+
+    private String nsfText(byte[] header, int offset, int length) {
+        int end = offset;
+        int limit = Math.min(header.length, offset + length);
+        while (end < limit && header[end] != 0) end++;
+        String text = new String(header, offset, end - offset, StandardCharsets.US_ASCII).trim();
+        return text.replace('\n', ' ').replace('\r', ' ');
+    }
+
+    private static int little16(byte[] data, int offset) {
+        return (data[offset] & 0xFF) | ((data[offset + 1] & 0xFF) << 8);
+    }
+
+    private static int little32(byte[] data, int offset) {
+        return (data[offset] & 0xFF)
+                | ((data[offset + 1] & 0xFF) << 8)
+                | ((data[offset + 2] & 0xFF) << 16)
+                | ((data[offset + 3] & 0xFF) << 24);
+    }
+
+    private String hex16(int value) {
+        return String.format(Locale.US, "%04X", value & 0xFFFF);
+    }
+
+    private String nsfChipLabel(int chipMask) {
+        if (chipMask == 0) return "2A03";
+        ArrayList<String> chips = new ArrayList<>();
+        chips.add("2A03");
+        if ((chipMask & 0x01) != 0) chips.add("VRC6");
+        if ((chipMask & 0x02) != 0) chips.add("VRC7");
+        if ((chipMask & 0x04) != 0) chips.add("FDS");
+        if ((chipMask & 0x08) != 0) chips.add("MMC5");
+        if ((chipMask & 0x10) != 0) chips.add("N163");
+        if ((chipMask & 0x20) != 0) chips.add("S5B");
+        return String.join("+", chips);
+    }
+
+    private String stripExtension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private String apuRelativePath(File root, File file) {
+        try {
+            String base = root.getCanonicalPath();
+            String path = file.getCanonicalPath();
+            if (path.startsWith(base)) {
+                String relative = path.substring(base.length());
+                if (relative.startsWith(File.separator)) relative = relative.substring(1);
+                return relative;
+            }
+        } catch (Exception ignored) {
+        }
+        return file.getName();
     }
 
     private TextView makeVersionLabel() {
@@ -564,7 +2700,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.0.2";
+            return "1.0.3";
         }
     }
 
@@ -589,6 +2725,9 @@ public final class MainActivity extends Activity {
     }
 
     private void showBbkEmulator(boolean showLauncherIfNeeded) {
+        stopToolsRuntime();
+        toolsUiActive = false;
+        apuPlayerUiActive = false;
         if (emulatorUiActive) {
             startEmulatorRuntime();
             if (showLauncherIfNeeded && currentRomPath == null) {
@@ -688,6 +2827,9 @@ public final class MainActivity extends Activity {
 
     private void showDeviceEmulator(DeviceProfile profile, boolean showLauncherIfNeeded) {
         appendDebugLog("showDeviceEmulator: " + profile.name + " launcher=" + showLauncherIfNeeded);
+        stopToolsRuntime();
+        toolsUiActive = false;
+        apuPlayerUiActive = false;
         if (currentDevice != profile) {
             stopEmulatorRuntime();
             finishVirtualPrinter(false);
@@ -766,12 +2908,22 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         activityResumed = false;
         stopScreenRecording(false);
+        stopToolsRuntime();
         stopEmulatorRuntime();
         super.onPause();
     }
 
     @Override
     public void onBackPressed() {
+        if (apuPlayerUiActive) {
+            stopToolsRuntime();
+            showTools();
+            return;
+        }
+        if (toolsUiActive) {
+            showHome();
+            return;
+        }
         if (emulatorUiActive) {
             confirmDiskSafe(this::showHome);
             return;
@@ -873,7 +3025,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQUEST_EXPORT_DEBUG_LOG) {
+        if (BuildConfig.DEBUG && requestCode == REQUEST_EXPORT_DEBUG_LOG) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 exportDebugLogToUri(data.getData());
             }
@@ -1671,7 +3823,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isDebugBuild() {
-        return (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        return BuildConfig.DEBUG;
     }
 
     private File debugLogFile() {
@@ -2143,13 +4295,15 @@ public final class MainActivity extends Activity {
         boolean sb2k = ensureDir(new File(root, SB2K_PROFILE.userFolder));
         boolean yx = ensureDir(new File(root, YUXING_98_PROFILE.userFolder));
         boolean yxVcd = ensureDir(new File(root, YUXING_VCD_PLAYER_PROFILE.userFolder));
+        boolean nsf = ensureDir(new File(root, APU_NSF_USER_FOLDER));
         boolean screenshot = ensureDir(new File(root, SCREENSHOT_DIR));
         boolean recording = ensureDir(new File(root, SCREEN_RECORDING_DIR));
         boolean print = ensureDir(new File(root, PRINT_DIR));
         appendDebugLog("ensure user image dirs: root=" + root.getAbsolutePath()
                 + " publicAccess=" + hasPublicStorageAccess()
                 + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx + " YX-VCD=" + yxVcd
-                + " screenshot=" + screenshot + " recording=" + recording + " print=" + print);
+                + " NSF=" + nsf + " screenshot=" + screenshot
+                + " recording=" + recording + " print=" + print);
     }
 
     private File userImageRoot() {
@@ -2188,7 +4342,7 @@ public final class MainActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             new AlertDialog.Builder(this)
                     .setTitle("需要存储目录权限")
-                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD、screenshot、screen recording、Print，并让导入镜像和画面、打印文件保存进入对应目录，需要授予“管理所有文件”权限。")
+                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD、NSF、screenshot、screen recording、Print，并让导入镜像和画面、打印文件保存进入对应目录，需要授予“管理所有文件”权限。")
                     .setPositiveButton("去授权", (dialog, which) -> openManageStorageSettings())
                     .setNegativeButton("稍后", (dialog, which) ->
                             appendDebugLog("manage storage permission postponed"))
@@ -3024,6 +5178,412 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final class NsfAudioOutput implements Runnable {
+        private static final int AUDIO_CHUNK_SAMPLES = 240;
+        private final int sampleRate = nativeNsfSampleRate();
+        private final short[] buffer = new short[AUDIO_CHUNK_SAMPLES];
+        private final AudioTrack audioTrack;
+        private Thread thread;
+        private volatile boolean active;
+
+        NsfAudioOutput() {
+            int min = AudioTrack.getMinBufferSize(sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            int bufferBytes = Math.max(min, AUDIO_CHUNK_SAMPLES * 6 * 2);
+            audioTrack = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build())
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .build();
+        }
+
+        void start() {
+            active = true;
+            thread = new Thread(this, "BBKNsfAudio");
+            thread.start();
+            audioTrack.play();
+        }
+
+        void stop() {
+            active = false;
+            if (thread != null) {
+                try {
+                    thread.join(300);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                thread = null;
+            }
+            audioTrack.pause();
+            audioTrack.flush();
+            audioTrack.release();
+            nativeNsfStop();
+        }
+
+        @Override
+        public void run() {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            while (active) {
+                int samples = nativeNsfReadAudio(buffer, buffer.length);
+                if (samples > 0) {
+                    writeFully(samples);
+                    continue;
+                }
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
+        private void writeFully(int sampleCount) {
+            int offset = 0;
+            while (active && offset < sampleCount) {
+                int wrote = audioTrack.write(buffer, offset, sampleCount - offset,
+                        AudioTrack.WRITE_BLOCKING);
+                if (wrote <= 0) return;
+                offset += wrote;
+            }
+        }
+    }
+
+    private final class ApuWaveformView extends View {
+        private final short[] waveform = new short[APU_WAVEFORM_READ_FRAMES * APU_WAVEFORM_CHANNELS];
+        private final int[] apuTelemetry = new int[APU_WAVEFORM_CHANNELS];
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final int[] colors = {0xFF4AE283, 0xFF35C7FF, 0xFFFFD166, 0xFFFF5C8A};
+        private final String[] labels = {"P1", "P2", "TRI", "NOI"};
+        private final float[] scales = {7600f, 7600f, 5000f, 1900f};
+        private boolean active;
+        private String sourceKind = APU_KIND_BBK_IMG;
+        private int frames;
+        private int mutedChannels;
+
+        ApuWaveformView(Activity activity) {
+            super(activity);
+            paint.setTypeface(Typeface.MONOSPACE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            setWillNotDraw(false);
+            setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            setClickable(true);
+        }
+
+        void setActive(boolean active) {
+            setActive(active, sourceKind);
+        }
+
+        void setActive(boolean active, String sourceKind) {
+            this.active = active;
+            this.sourceKind = sourceKind == null ? APU_KIND_BBK_IMG : sourceKind;
+            if (active) {
+                postInvalidateOnAnimation();
+            } else {
+                frames = 0;
+                invalidate();
+            }
+        }
+
+        void setMutedChannels(int mutedChannels) {
+            this.mutedChannels = mutedChannels & 0x0F;
+            invalidate();
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (event.getAction() == MotionEvent.ACTION_UP) {
+                int height = getHeight();
+                if (height > 0) {
+                    int channel = Math.max(0, Math.min(APU_WAVEFORM_CHANNELS - 1,
+                            (int) (event.getY() * APU_WAVEFORM_CHANNELS / height)));
+                    performClick();
+                    toggleApuChannelMute(channel);
+                    return true;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public boolean performClick() {
+            super.performClick();
+            return true;
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int width = getWidth();
+            int height = getHeight();
+            if (width <= 0 || height <= 0) return;
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0x99102018);
+            canvas.drawRect(0, 0, width, height, paint);
+
+            float sideColumn = Math.max(dp(44), Math.min(dp(58), width * 0.18f));
+            float plotLeft = sideColumn;
+            float plotRight = width - sideColumn;
+            if (plotRight <= plotLeft + dp(48)) {
+                sideColumn = Math.max(dp(34), width * 0.15f);
+                plotLeft = sideColumn;
+                plotRight = width - sideColumn;
+            }
+            float plotWidth = Math.max(1f, plotRight - plotLeft);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1f);
+            paint.setColor(0x3322D46B);
+            for (int i = 1; i < 8; i++) {
+                float x = plotLeft + plotWidth * i / 8f;
+                canvas.drawLine(x, 0, x, height, paint);
+            }
+
+            if (active) {
+                int read = APU_KIND_NSF.equals(sourceKind)
+                        ? nativeNsfReadWaveform(waveform, APU_WAVEFORM_READ_FRAMES)
+                        : nativeBbkImgMusicReadWaveform(waveform, APU_WAVEFORM_READ_FRAMES);
+                if (read > 0) frames = read;
+                Arrays.fill(apuTelemetry, -1);
+                if (APU_KIND_NSF.equals(sourceKind)) {
+                    nativeNsfReadApuTelemetry(apuTelemetry);
+                } else {
+                    nativeBbkImgMusicReadApuTelemetry(apuTelemetry);
+                }
+            }
+
+            float lane = height / (float) APU_WAVEFORM_CHANNELS;
+            int maxFrames = Math.min(frames, APU_WAVEFORM_READ_FRAMES);
+            for (int channel = 0; channel < APU_WAVEFORM_CHANNELS; channel++) {
+                boolean muted = (mutedChannels & (1 << channel)) != 0;
+                float top = lane * channel;
+                float center = top + lane * 0.5f;
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(1f);
+                paint.setColor(0x2AE8FFF1);
+                canvas.drawLine(plotLeft, center, plotRight, center, paint);
+
+                paint.setStyle(Paint.Style.FILL);
+                paint.setTextSize(dp(9));
+                paint.setColor(muted ? 0x889AA39E : colors[channel]);
+                paint.setTextAlign(Paint.Align.LEFT);
+                canvas.drawText(labels[channel], dp(4), top + dp(12), paint);
+                if (muted) {
+                    paint.setColor(0x99E8FFF1);
+                    paint.setTextSize(dp(9));
+                    paint.setTextAlign(Paint.Align.RIGHT);
+                    canvas.drawText("MUTE", width - dp(4), top + dp(12), paint);
+                } else if (active) {
+                    String info = apuTelemetryLabel(channel, apuTelemetry[channel]);
+                    paint.setTextAlign(Paint.Align.RIGHT);
+                    canvas.drawText(info, width - dp(4), top + dp(12), paint);
+                }
+                paint.setTextAlign(Paint.Align.LEFT);
+
+                int displayFrames = channel == APU_CHANNEL_NOI
+                        ? APU_WAVEFORM_NOISE_DISPLAY_FRAMES
+                        : APU_WAVEFORM_DISPLAY_FRAMES;
+                int drawFrames = Math.min(displayFrames, maxFrames);
+                int delay = Math.min(APU_WAVEFORM_AUDIO_DELAY_FRAMES,
+                        Math.max(0, maxFrames - drawFrames));
+                int sourceStart = Math.max(0, maxFrames - delay - drawFrames);
+                if (drawFrames < 2) continue;
+                path.rewind();
+                for (int i = 0; i < drawFrames; i++) {
+                    float x = drawFrames <= 1
+                            ? plotLeft
+                            : plotLeft + plotWidth * i / (float) (drawFrames - 1);
+                    int sample = waveform[(sourceStart + i) * APU_WAVEFORM_CHANNELS + channel];
+                    if (channel == 3) {
+                        sample = Math.abs(sample);
+                    }
+                    float normalized = Math.max(-1f, Math.min(1f, sample / scales[channel]));
+                    float y = center - normalized * lane * 0.46f;
+                    if (i == 0) {
+                        path.moveTo(x, y);
+                    } else {
+                        path.lineTo(x, y);
+                    }
+                }
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(dp(2));
+                paint.setColor(muted ? 0x668EA7A0 : colors[channel]);
+                canvas.drawPath(path, paint);
+            }
+
+            if (active) {
+                postInvalidateOnAnimation();
+            }
+        }
+    }
+
+    private String apuTelemetryLabel(int channel, int value) {
+        switch (channel) {
+            case APU_CHANNEL_P1:
+            case APU_CHANNEL_P2:
+                return noteNameForTimer(value, 16.0, 8);
+            case APU_CHANNEL_TRI:
+                return noteNameForTimer(value, 32.0, 2);
+            case APU_CHANNEL_NOI:
+                return noiseTelemetryLabel(value);
+            default:
+                return "--";
+        }
+    }
+
+    private String noteNameForTimer(int timer, double divider, int minTimer) {
+        if (timer < minTimer) return "--";
+        double frequency = 1789772.7272727273 / (divider * (timer + 1));
+        if (frequency < 20.0 || frequency > 8000.0) return "--";
+        int midi = (int) Math.round(69.0 + 12.0 * Math.log(frequency / 440.0) / Math.log(2.0));
+        if (midi < 0 || midi > 127) return "--";
+        String[] names = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+        return names[midi % 12] + (midi / 12 - 1);
+    }
+
+    private String noiseTelemetryLabel(int value) {
+        if (value < 0) return "--";
+        String mode = (value & 0x100) != 0 ? "S" : "L";
+        return mode + String.format(Locale.US, "%02d", value & 0x0F);
+    }
+
+    private final class ApuProgressView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private boolean active;
+        private long elapsedMs;
+
+        ApuProgressView(Activity activity) {
+            super(activity);
+            setWillNotDraw(false);
+        }
+
+        void setProgress(boolean active, long elapsedMs) {
+            this.active = active;
+            this.elapsedMs = Math.max(0, elapsedMs);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int width = getWidth();
+            int height = getHeight();
+            if (width <= 0 || height <= 0) return;
+
+            float radius = Math.max(1f, height * 0.5f);
+            rect.set(0, 0, width, height);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0x5522D46B);
+            canvas.drawRoundRect(rect, radius, radius, paint);
+
+            if (!active) return;
+            float progress = (elapsedMs % APU_PROGRESS_LOOP_MS) / (float) APU_PROGRESS_LOOP_MS;
+            float fill = Math.max(dp(10), width * progress);
+            rect.set(0, 0, Math.min(width, fill), height);
+            paint.setColor(0xFF4AE283);
+            canvas.drawRoundRect(rect, radius, radius, paint);
+
+            float pulse = 0.45f + 0.55f * ((elapsedMs % 1000L) / 1000f);
+            float glowWidth = Math.min(width, fill + dp(18) * pulse);
+            rect.set(Math.max(0, fill - dp(18)), 0, glowWidth, height);
+            paint.setColor(0xAA35C7FF);
+            canvas.drawRoundRect(rect, radius, radius, paint);
+        }
+    }
+
+    private static final class BbkImgMusicAudioOutput implements Runnable {
+        private static final int AUDIO_CHUNK_SAMPLES = 240;
+        private final int sampleRate = nativeBbkImgMusicSampleRate();
+        private final short[] buffer = new short[AUDIO_CHUNK_SAMPLES];
+        private final AudioTrack audioTrack;
+        private Thread thread;
+        private volatile boolean active;
+
+        BbkImgMusicAudioOutput() {
+            int min = AudioTrack.getMinBufferSize(sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            int bufferBytes = Math.max(min, AUDIO_CHUNK_SAMPLES * 6 * 2);
+            audioTrack = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build())
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .build();
+        }
+
+        void start() {
+            active = true;
+            thread = new Thread(this, "BBKImgMusicAudio");
+            thread.start();
+            audioTrack.play();
+        }
+
+        void stop() {
+            active = false;
+            if (thread != null) {
+                try {
+                    thread.join(300);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                thread = null;
+            }
+            audioTrack.pause();
+            audioTrack.flush();
+            audioTrack.release();
+            nativeBbkImgMusicStop();
+        }
+
+        @Override
+        public void run() {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            while (active) {
+                int samples = nativeBbkImgMusicReadAudio(buffer, buffer.length);
+                if (samples > 0) {
+                    writeFully(samples);
+                    continue;
+                }
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
+        private void writeFully(int sampleCount) {
+            int offset = 0;
+            while (active && offset < sampleCount) {
+                int wrote = audioTrack.write(buffer, offset, sampleCount - offset,
+                        AudioTrack.WRITE_BLOCKING);
+                if (wrote <= 0) return;
+                offset += wrote;
+            }
+        }
+    }
+
     private static final class ScreenRecorder {
         private static final int FRAME_RATE = 50;
         private static final int BIT_RATE = 2_000_000;
@@ -3142,6 +5702,264 @@ public final class MainActivity extends Activity {
                     } catch (Exception e) {
                         Log.w("BBKScreenRecorder", "post failed", e);
                     }
+                }
+            }
+        }
+    }
+
+    private final class HomeRootLayout extends FrameLayout {
+        private long debugTapWindowStartMs;
+        private int debugTapCount;
+        private boolean debugTapCandidate;
+
+        HomeRootLayout(MainActivity activity) {
+            super(activity);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent event) {
+            if (isDebugBuild()) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    debugTapCandidate = !touchesInteractiveView(this, event.getX(), event.getY());
+                    if (debugTapCandidate) {
+                        return true;
+                    }
+                } else if (debugTapCandidate) {
+                    consumeHiddenDebugTapEvent(event);
+                    return true;
+                }
+            }
+            return super.dispatchTouchEvent(event);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (!isDebugBuild() || !debugTapCandidate) {
+                return super.onTouchEvent(event);
+            }
+            consumeHiddenDebugTapEvent(event);
+            return true;
+        }
+
+        private void consumeHiddenDebugTapEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_UP) {
+                if (!touchesInteractiveView(this, event.getX(), event.getY())) {
+                    recordHiddenDebugTap();
+                }
+                debugTapCandidate = false;
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                debugTapCandidate = false;
+            }
+        }
+
+        private void recordHiddenDebugTap() {
+            long now = SystemClock.uptimeMillis();
+            if (debugTapWindowStartMs == 0L
+                    || now - debugTapWindowStartMs > HOME_DEBUG_TAP_WINDOW_MS) {
+                debugTapWindowStartMs = now;
+                debugTapCount = 1;
+            } else {
+                debugTapCount++;
+            }
+            if (debugTapCount >= HOME_DEBUG_TAP_TARGET) {
+                debugTapWindowStartMs = 0L;
+                debugTapCount = 0;
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                appendDebugLog("open debug log panel by hidden home tap");
+                showDebugLogPanel();
+            }
+        }
+
+        private boolean touchesInteractiveView(View view, float x, float y) {
+            if (view.getVisibility() != View.VISIBLE
+                    || x < 0f || y < 0f || x > view.getWidth() || y > view.getHeight()) {
+                return false;
+            }
+            if (view != this && (view.isClickable() || view.isLongClickable()
+                    || view.hasOnClickListeners())) {
+                return true;
+            }
+            if (!(view instanceof ViewGroup)) {
+                return false;
+            }
+            ViewGroup group = (ViewGroup) view;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                View child = group.getChildAt(i);
+                float childX = x - child.getLeft() - child.getTranslationX();
+                float childY = y - child.getTop() - child.getTranslationY();
+                if (touchesInteractiveView(child, childX, childY)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static final class HomeMatrixRainView extends View {
+        private static final char[] MATRIX_CHARS =
+                "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ#$%*+-/<>[]{}".toCharArray();
+        private static final long FRAME_DELAY_MS = 42L;
+
+        private final Paint trailPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint headPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Random random = new Random(0x6502BBAL);
+        private final Runnable frameTick = new Runnable() {
+            @Override
+            public void run() {
+                if (!running) return;
+                advanceRain();
+                postInvalidateOnAnimation();
+                postDelayed(this, FRAME_DELAY_MS);
+            }
+        };
+        private float[] columnX = new float[0];
+        private float[] headY = new float[0];
+        private float[] speed = new float[0];
+        private int[] trailLength = new int[0];
+        private int[] phase = new int[0];
+        private float charSize;
+        private long lastFrameMs;
+        private boolean running;
+
+        HomeMatrixRainView(Activity activity) {
+            super(activity);
+            setWillNotDraw(false);
+            float density = activity.getResources().getDisplayMetrics().density;
+            charSize = 16f * density;
+            trailPaint.setTypeface(Typeface.MONOSPACE);
+            headPaint.setTypeface(Typeface.MONOSPACE);
+            glowPaint.setTypeface(Typeface.MONOSPACE);
+            headPaint.setFakeBoldText(true);
+            glowPaint.setFakeBoldText(true);
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            startRain();
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopRain();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (visibility == View.VISIBLE) {
+                startRain();
+            } else {
+                stopRain();
+            }
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            configureColumns(w, h);
+        }
+
+        private void startRain() {
+            if (running) return;
+            running = true;
+            lastFrameMs = SystemClock.uptimeMillis();
+            removeCallbacks(frameTick);
+            post(frameTick);
+        }
+
+        private void stopRain() {
+            running = false;
+            removeCallbacks(frameTick);
+        }
+
+        private void configureColumns(int width, int height) {
+            if (width <= 0 || height <= 0) {
+                columnX = new float[0];
+                headY = new float[0];
+                speed = new float[0];
+                trailLength = new int[0];
+                phase = new int[0];
+                return;
+            }
+            float density = getResources().getDisplayMetrics().density;
+            charSize = Math.max(13f * density, Math.min(20f * density, width / 27f));
+            float columnWidth = charSize * 1.46f;
+            int count = Math.max(14, (int) Math.ceil(width / columnWidth) + 2);
+            columnX = new float[count];
+            headY = new float[count];
+            speed = new float[count];
+            trailLength = new int[count];
+            phase = new int[count];
+            for (int i = 0; i < count; i++) {
+                resetColumn(i, width, height, columnWidth, true);
+            }
+            trailPaint.setTextSize(charSize);
+            headPaint.setTextSize(charSize);
+            glowPaint.setTextSize(charSize * 1.08f);
+        }
+
+        private void resetColumn(int index, int width, int height, float columnWidth, boolean scatter) {
+            columnX[index] = index * columnWidth + random.nextFloat() * charSize * 0.42f;
+            if (columnX[index] > width + charSize) {
+                columnX[index] = random.nextFloat() * width;
+            }
+            headY[index] = scatter
+                    ? random.nextFloat() * (height + charSize * 18f) - charSize * 18f
+                    : -random.nextFloat() * height * 0.35f - charSize;
+            speed[index] = charSize * (0.42f + random.nextFloat() * 0.78f);
+            trailLength[index] = 7 + random.nextInt(17);
+            phase[index] = random.nextInt(MATRIX_CHARS.length);
+        }
+
+        private void advanceRain() {
+            long now = SystemClock.uptimeMillis();
+            float frameScale = Math.max(0.5f, Math.min(2.4f, (now - lastFrameMs) / (float) FRAME_DELAY_MS));
+            lastFrameMs = now;
+            int height = getHeight();
+            int width = getWidth();
+            float columnWidth = charSize * 1.46f;
+            for (int i = 0; i < headY.length; i++) {
+                headY[i] += speed[i] * frameScale;
+                phase[i] = (phase[i] + 1) % MATRIX_CHARS.length;
+                if (headY[i] - trailLength[i] * charSize > height + charSize) {
+                    resetColumn(i, width, height, columnWidth, false);
+                }
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            canvas.drawColor(0xFF05080A);
+            for (int i = 0; i < headY.length; i++) {
+                drawColumn(canvas, i);
+            }
+        }
+
+        private void drawColumn(Canvas canvas, int column) {
+            float x = columnX[column];
+            float y = headY[column];
+            int length = trailLength[column];
+            for (int row = length - 1; row >= 0; row--) {
+                float charY = y - row * charSize;
+                if (charY < -charSize || charY > getHeight() + charSize) {
+                    continue;
+                }
+                int charIndex = (phase[column] + row * 11 + column * 5) % MATRIX_CHARS.length;
+                if (row == 0) {
+                    glowPaint.setColor(0x5537FF9E);
+                    canvas.drawText(MATRIX_CHARS, charIndex, 1, x - charSize * 0.03f, charY, glowPaint);
+                    headPaint.setColor(0xDDE8FFF1);
+                    canvas.drawText(MATRIX_CHARS, charIndex, 1, x, charY, headPaint);
+                } else {
+                    int alpha = Math.max(22, 148 - row * 132 / Math.max(1, length));
+                    trailPaint.setColor((alpha << 24) | 0x0031F084);
+                    canvas.drawText(MATRIX_CHARS, charIndex, 1, x, charY, trailPaint);
                 }
             }
         }
@@ -3759,6 +6577,11 @@ public final class MainActivity extends Activity {
                 resetStrictLptState();
                 return false;
             }
+            if (document == null && !hasStrictLptStartCommand(rawData.toByteArray())) {
+                resetStrictLptState();
+                appendDebugLog("printer SB2K reset ignored before LPT init: bytes=" + receivedBytes);
+                return false;
+            }
             lptInitialized = false;
             lptDataState = STATE_IDLE;
             lptDataRemaining = 0;
@@ -3853,6 +6676,7 @@ public final class MainActivity extends Activity {
         }
 
         private File finishStrictLpt(byte[] data) throws Exception {
+            boolean lptStarted = hasStrictLptStartCommand(data);
             resetPrinterSettings();
             resetStrictLptState();
             for (byte value : data) {
@@ -3873,12 +6697,26 @@ public final class MainActivity extends Activity {
                 lptParamRemaining = 0;
             }
             if (document == null) {
+                if (!lptStarted) {
+                    appendDebugLog("printer ignored SB2K LPT pre-init job: bytes=" + receivedBytes);
+                    closeDocument();
+                    return null;
+                }
                 ensureCanvas();
             }
             if (!hasContent) {
                 appendDebugLog("printer saved blank PDF: bytes=" + receivedBytes);
             }
             return writePrintOutput(data);
+        }
+
+        private boolean hasStrictLptStartCommand(byte[] data) {
+            for (int i = 0; i + 1 < data.length; i++) {
+                if ((data[i] & 0xFF) == 0x1B && (data[i + 1] & 0xFF) == 0x40) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private File writePrintOutput(byte[] data) throws Exception {

@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-- 当前版本：`V1.0.2`。
+- 当前版本：`V1.0.3`。
 - 首页提供四个独立入口：`BBK Emulator`、`SB2K`、`裕兴98型学习机` 和 `裕兴VCD`。
 - BBK 使用 `assets/bbk-img-pack/`，内置 `bbk_bios10.nes` 和多张 `.IMG` / `.img` 镜像。
 - SB2K 使用 `assets/sb2k-img-pack/`，内置 `SB2K_BIOS.NES` 和多张 `.ima` 镜像。
@@ -46,8 +46,8 @@
 
 当前发版版本：
 
-- `versionName`: `1.0.2`
-- `versionCode`: `10002`
+- `versionName`: `1.0.3`
+- `versionCode`: `10003`
 
 后续发版建议采用语义化显示版本和递增整数版本码：
 

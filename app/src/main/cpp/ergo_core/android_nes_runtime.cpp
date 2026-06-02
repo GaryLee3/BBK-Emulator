@@ -221,6 +221,8 @@ std::atomic<long long> g_frame_copy_skips{0};
 std::atomic<int> g_mouse_requested{0};
 std::atomic<int> g_printer_trace_budget{0};
 std::atomic<int> g_printer_port_trace_budget{0};
+std::atomic<int> g_printer_sb2k_eio_trace_budget{0};
+std::atomic<int> g_printer_sb2k_joy_trace_budget{0};
 std::mutex g_debug_log_mutex;
 std::string g_debug_log_path;
 constexpr long kDebugLogMaxBytes = 4L * 1024L * 1024L;
@@ -254,6 +256,8 @@ struct PrinterPortState {
     uint64_t data_writes = 0;
     uint64_t control_writes = 0;
     uint64_t status_reads = 0;
+    uint64_t sb2k_eio_status_reads = 0;
+    uint64_t sb2k_joy_status_reads = 0;
     uint64_t strobe_edges = 0;
     uint64_t strobe_no_data = 0;
     uint64_t accepted_bytes = 0;
@@ -339,12 +343,16 @@ void printer_reset_events() {
         g_printer_port.data_writes = 0;
         g_printer_port.control_writes = 0;
         g_printer_port.status_reads = 0;
+        g_printer_port.sb2k_eio_status_reads = 0;
+        g_printer_port.sb2k_joy_status_reads = 0;
         g_printer_port.strobe_edges = 0;
         g_printer_port.strobe_no_data = 0;
         g_printer_port.accepted_bytes = 0;
     }
     g_printer_trace_budget.store(64);
     g_printer_port_trace_budget.store(160);
+    g_printer_sb2k_eio_trace_budget.store(96);
+    g_printer_sb2k_joy_trace_budget.store(96);
 }
 
 void printer_push_byte_locked(uint8_t value) {
@@ -509,9 +517,25 @@ uint8_t printer_bbk_status_locked() {
     return status;
 }
 
+uint8_t printer_sb2k_eio_pc_status_locked(uint8_t reg4026);
+uint8_t printer_sb2k_eio_ready_status_locked(uint8_t reg4026);
+
 uint8_t printer_sb2k_eio_status_locked(uint8_t reg4026) {
     g_printer_port.status_reads++;
+    g_printer_port.sb2k_eio_status_reads++;
     printer_mark_sb2k_ready_locked();
+    return printer_sb2k_eio_pc_status_locked(reg4026);
+}
+
+uint8_t printer_sb2k_eio_pc_status_locked(uint8_t reg4026) {
+    uint8_t status = reg4026;
+    if (!g_printer_port.ack) status &= static_cast<uint8_t>(~0x08u);
+    if (!g_printer_port.paper_out) status &= static_cast<uint8_t>(~0x10u);
+    if (!g_printer_port.select) status &= static_cast<uint8_t>(~0x20u);
+    return status;
+}
+
+uint8_t printer_sb2k_eio_ready_status_locked(uint8_t reg4026) {
     uint8_t status = reg4026 & static_cast<uint8_t>(~0x38u);
     if (g_printer_port.ack) status |= 0x08;
     if (g_printer_port.paper_out) status |= 0x10;
@@ -521,6 +545,7 @@ uint8_t printer_sb2k_eio_status_locked(uint8_t reg4026) {
 
 uint8_t printer_sb2k_joy_status_locked() {
     g_printer_port.status_reads++;
+    g_printer_port.sb2k_joy_status_reads++;
     printer_mark_sb2k_ready_locked();
     uint8_t status = 0;
     if (g_printer_port.error) status |= 0x04;
@@ -1158,6 +1183,105 @@ void trace_printer_sb2k_port(
 #endif
 }
 
+void trace_printer_sb2k_eio_read(
+        uint8_t raw,
+        uint8_t returned_status,
+        uint8_t pc_status,
+        uint8_t ready_status,
+        bool strobe_n,
+        bool busy_n,
+        bool ack,
+        bool select,
+        bool paper_out,
+        uint64_t data_writes,
+        uint64_t accepted_bytes,
+        uint64_t control_writes,
+        uint64_t status_reads,
+        uint64_t strobe_edges) {
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+    int budget = g_printer_sb2k_eio_trace_budget.load();
+    while (budget > 0
+            && !g_printer_sb2k_eio_trace_budget.compare_exchange_weak(budget, budget - 1)) {
+    }
+    if (budget <= 0) return;
+    char line[320];
+    std::snprintf(line, sizeof(line),
+            "printer sb2k eio R4026 raw=%02X ret=%02X pc=%02X ready=%02X stbN=%d busyN=%d ack=%d sel=%d pout=%d data=%llu acc=%llu ctl=%llu stat=%llu edge=%llu\n",
+            raw,
+            returned_status,
+            pc_status,
+            ready_status,
+            strobe_n ? 1 : 0,
+            busy_n ? 1 : 0,
+            ack ? 1 : 0,
+            select ? 1 : 0,
+            paper_out ? 1 : 0,
+            static_cast<unsigned long long>(data_writes),
+            static_cast<unsigned long long>(accepted_bytes),
+            static_cast<unsigned long long>(control_writes),
+            static_cast<unsigned long long>(status_reads),
+            static_cast<unsigned long long>(strobe_edges));
+    bbk_android_debug_log_write(line);
+#else
+    (void) raw;
+    (void) returned_status;
+    (void) pc_status;
+    (void) ready_status;
+    (void) strobe_n;
+    (void) busy_n;
+    (void) ack;
+    (void) select;
+    (void) paper_out;
+    (void) data_writes;
+    (void) accepted_bytes;
+    (void) control_writes;
+    (void) status_reads;
+    (void) strobe_edges;
+#endif
+}
+
+void trace_printer_sb2k_joy_read(
+        uint8_t status,
+        bool strobe_n,
+        bool busy_n,
+        bool ack,
+        uint64_t data_writes,
+        uint64_t accepted_bytes,
+        uint64_t control_writes,
+        uint64_t status_reads,
+        uint64_t strobe_edges) {
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+    int budget = g_printer_sb2k_joy_trace_budget.load();
+    while (budget > 0
+            && !g_printer_sb2k_joy_trace_budget.compare_exchange_weak(budget, budget - 1)) {
+    }
+    if (budget <= 0) return;
+    char line[224];
+    std::snprintf(line, sizeof(line),
+            "printer sb2k joy R4017=%02X stbN=%d busyN=%d ack=%d data=%llu acc=%llu ctl=%llu stat=%llu edge=%llu\n",
+            status,
+            strobe_n ? 1 : 0,
+            busy_n ? 1 : 0,
+            ack ? 1 : 0,
+            static_cast<unsigned long long>(data_writes),
+            static_cast<unsigned long long>(accepted_bytes),
+            static_cast<unsigned long long>(control_writes),
+            static_cast<unsigned long long>(status_reads),
+            static_cast<unsigned long long>(strobe_edges));
+    bbk_android_debug_log_write(line);
+#else
+    (void) status;
+    (void) strobe_n;
+    (void) busy_n;
+    (void) ack;
+    (void) data_writes;
+    (void) accepted_bytes;
+    (void) control_writes;
+    (void) status_reads;
+    (void) strobe_edges;
+#endif
+}
+
 void trace_printer_bbk_port(
         const char* op,
         uint8_t value,
@@ -1388,39 +1512,74 @@ unsigned char bbk_android_printer_status(void) {
 unsigned char bbk_android_printer_sb2k_eio_status(unsigned char reg4026) {
     if (bbk_android_machine_type != kMachineSb2k) return reg4026;
     uint8_t status = 0;
+    uint8_t pc_status = 0;
+    uint8_t ready_status = 0;
     uint64_t data_writes = 0;
     uint64_t accepted_bytes = 0;
     uint64_t control_writes = 0;
-    uint64_t status_reads = 0;
+    uint64_t eio_status_reads = 0;
     uint64_t strobe_edges = 0;
     bool strobe_n = true;
     bool busy_n = true;
     bool ack = true;
+    bool select = true;
+    bool paper_out = false;
     {
         std::lock_guard<std::mutex> lock(g_printer_port.mutex);
         status = printer_sb2k_eio_status_locked(reg4026);
+        pc_status = printer_sb2k_eio_pc_status_locked(reg4026);
+        ready_status = printer_sb2k_eio_ready_status_locked(reg4026);
         data_writes = g_printer_port.data_writes;
         accepted_bytes = g_printer_port.accepted_bytes;
         control_writes = g_printer_port.control_writes;
-        status_reads = g_printer_port.status_reads;
+        eio_status_reads = g_printer_port.sb2k_eio_status_reads;
         strobe_edges = g_printer_port.strobe_edges;
         strobe_n = g_printer_port.strobe_n;
         busy_n = g_printer_port.busy_n;
         ack = g_printer_port.ack;
+        select = g_printer_port.select;
+        paper_out = g_printer_port.paper_out;
     }
     if ((data_writes > 0 || strobe_edges > 0 || control_writes > 0)
-            && (status_reads <= 32 || (status_reads % 512) == 0)) {
-        trace_printer_sb2k_port("R4026", status, strobe_n, busy_n, ack,
-                                data_writes, accepted_bytes, control_writes,
-                                status_reads, strobe_edges);
+            && (eio_status_reads <= 64 || (eio_status_reads % 512) == 0)) {
+        trace_printer_sb2k_eio_read(reg4026, status, pc_status, ready_status, strobe_n,
+                                    busy_n, ack, select, paper_out, data_writes,
+                                    accepted_bytes, control_writes, eio_status_reads,
+                                    strobe_edges);
     }
     return status;
 }
 
 unsigned char bbk_android_printer_sb2k_joy_status(void) {
     if (bbk_android_machine_type != kMachineSb2k) return 0;
-    std::lock_guard<std::mutex> lock(g_printer_port.mutex);
-    return printer_sb2k_joy_status_locked();
+    uint8_t status = 0;
+    uint64_t data_writes = 0;
+    uint64_t accepted_bytes = 0;
+    uint64_t control_writes = 0;
+    uint64_t joy_status_reads = 0;
+    uint64_t strobe_edges = 0;
+    bool strobe_n = true;
+    bool busy_n = true;
+    bool ack = true;
+    {
+        std::lock_guard<std::mutex> lock(g_printer_port.mutex);
+        status = printer_sb2k_joy_status_locked();
+        data_writes = g_printer_port.data_writes;
+        accepted_bytes = g_printer_port.accepted_bytes;
+        control_writes = g_printer_port.control_writes;
+        joy_status_reads = g_printer_port.sb2k_joy_status_reads;
+        strobe_edges = g_printer_port.strobe_edges;
+        strobe_n = g_printer_port.strobe_n;
+        busy_n = g_printer_port.busy_n;
+        ack = g_printer_port.ack;
+    }
+    if ((data_writes > 0 || strobe_edges > 0 || control_writes > 0)
+            && (joy_status_reads <= 64 || (joy_status_reads % 512) == 0)) {
+        trace_printer_sb2k_joy_read(status, strobe_n, busy_n, ack, data_writes,
+                                    accepted_bytes, control_writes, joy_status_reads,
+                                    strobe_edges);
+    }
+    return status;
 }
 
 int bbk_android_read_printer_events(unsigned char* target, int max_bytes) {
