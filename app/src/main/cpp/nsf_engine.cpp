@@ -395,6 +395,16 @@ struct NsfState {
     uint8_t region = 0;
     uint8_t expansion = 0;
     bool usesBanks = false;
+    int nesRipMapper = 0;
+    int nesRipPrgBanks = 0;
+    int nesRipPrgDataOffset = 0;
+    int nesRipPrgBank16 = 0;
+    int nesRipPrgBank32 = 0;
+    uint8_t nesRipMapper1Shift = 0x10;
+    uint8_t nesRipMapper1Control = 0x0C;
+    uint8_t nesRipMapper1Prg = 0;
+    uint8_t nesRipMapper4BankSelect = 0;
+    std::array<uint8_t, 8> nesRipMapper4Regs = {};
     bool loaded = false;
     bool playing = false;
     std::string lastError = "NSF engine idle.";
@@ -445,16 +455,137 @@ void pushWaveformLocked(const int16_t* channels) {
     }
 }
 
+int nesRipBank16Offset(const NsfState* state, int bank16, uint16_t offset) {
+    const int bankCount = std::max(1, state->nesRipPrgBanks);
+    const int bank = ((bank16 % bankCount) + bankCount) % bankCount;
+    return state->nesRipPrgDataOffset + bank * 0x4000 + (offset & 0x3FFF);
+}
+
+int nesRipBank32Offset(const NsfState* state, int bank32, uint16_t offset) {
+    const int bankCount32 = std::max(1, state->nesRipPrgBanks / 2);
+    const int bank = ((bank32 % bankCount32) + bankCount32) % bankCount32;
+    return state->nesRipPrgDataOffset + bank * 0x8000 + (offset & 0x7FFF);
+}
+
+int nesRipBank8Offset(const NsfState* state, int bank8, uint16_t offset) {
+    const int bankCount8 = std::max(1, state->nesRipPrgBanks * 2);
+    const int bank = ((bank8 % bankCount8) + bankCount8) % bankCount8;
+    return state->nesRipPrgDataOffset + bank * 0x2000 + (offset & 0x1FFF);
+}
+
+uint8_t nesRipReadPrg(const NsfState* state, uint16_t address) {
+    if (!state || state->nesRipMapper == 0 || address < 0x8000) return 0;
+    int offset = 0;
+    if (state->nesRipMapper == 1 && state->nesRipPrgBanks > 1) {
+        const int mode = (state->nesRipMapper1Control >> 2) & 0x03;
+        const int prg = state->nesRipMapper1Prg & 0x0F;
+        if (mode <= 1) {
+            offset = nesRipBank32Offset(state, prg >> 1, address - 0x8000);
+        } else if (mode == 2) {
+            offset = address < 0xC000
+                    ? nesRipBank16Offset(state, 0, address - 0x8000)
+                    : nesRipBank16Offset(state, prg, address - 0xC000);
+        } else {
+            offset = address < 0xC000
+                    ? nesRipBank16Offset(state, prg, address - 0x8000)
+                    : nesRipBank16Offset(state, state->nesRipPrgBanks - 1, address - 0xC000);
+        }
+    } else if (state->nesRipMapper == 2 && state->nesRipPrgBanks > 1) {
+        offset = address < 0xC000
+                ? nesRipBank16Offset(state, state->nesRipPrgBank16, address - 0x8000)
+                : nesRipBank16Offset(state, state->nesRipPrgBanks - 1, address - 0xC000);
+    } else if (state->nesRipMapper == 4 && state->nesRipPrgBanks > 1) {
+        const int last8 = state->nesRipPrgBanks * 2 - 1;
+        const int secondLast8 = std::max(0, last8 - 1);
+        const bool prgMode = (state->nesRipMapper4BankSelect & 0x40) != 0;
+        int bank = 0;
+        if (address < 0xA000) {
+            bank = prgMode ? secondLast8 : (state->nesRipMapper4Regs[6] & 0x3F);
+        } else if (address < 0xC000) {
+            bank = state->nesRipMapper4Regs[7] & 0x3F;
+        } else if (address < 0xE000) {
+            bank = prgMode ? (state->nesRipMapper4Regs[6] & 0x3F) : secondLast8;
+        } else {
+            bank = last8;
+        }
+        offset = nesRipBank8Offset(state, bank, address - 0x8000);
+    } else if ((state->nesRipMapper == 7 || state->nesRipMapper == 66)
+            && state->nesRipPrgBanks > 1) {
+        offset = nesRipBank32Offset(state, state->nesRipPrgBank32, address - 0x8000);
+    } else {
+        offset = state->nesRipPrgDataOffset + (address - 0x8000);
+        if (state->nesRipPrgBanks == 1) offset = state->nesRipPrgDataOffset + (address & 0x3FFF);
+    }
+    if (offset < 0 || offset >= static_cast<int>(state->program.size())) return 0;
+    return state->program[offset];
+}
+
+void nesRipWriteMapper(NsfState* state, uint16_t address, uint8_t value) {
+    if (!state || state->nesRipMapper == 0 || address < 0x8000) return;
+    switch (state->nesRipMapper) {
+        case 1:
+            if ((value & 0x80) != 0) {
+                state->nesRipMapper1Shift = 0x10;
+                state->nesRipMapper1Control |= 0x0C;
+            } else {
+                const bool complete = (state->nesRipMapper1Shift & 0x01) != 0;
+                state->nesRipMapper1Shift = static_cast<uint8_t>(
+                        (state->nesRipMapper1Shift >> 1) | ((value & 0x01) << 4));
+                if (complete) {
+                    const uint8_t reg = (address >> 13) & 0x03;
+                    const uint8_t data = state->nesRipMapper1Shift & 0x1F;
+                    if (reg == 0) {
+                        state->nesRipMapper1Control = data;
+                    } else if (reg == 3) {
+                        state->nesRipMapper1Prg = data;
+                        state->nesRipPrgBank16 = data % std::max(1, state->nesRipPrgBanks);
+                        state->nesRipPrgBank32 = (data >> 1) % std::max(1, state->nesRipPrgBanks / 2);
+                    }
+                    state->nesRipMapper1Shift = 0x10;
+                }
+            }
+            break;
+        case 2:
+            state->nesRipPrgBank16 = value % std::max(1, state->nesRipPrgBanks);
+            break;
+        case 4:
+            if ((address & 0xE001) == 0x8000) {
+                state->nesRipMapper4BankSelect = value;
+            } else if ((address & 0xE001) == 0x8001) {
+                state->nesRipMapper4Regs[state->nesRipMapper4BankSelect & 0x07] = value;
+            }
+            break;
+        case 7:
+            state->nesRipPrgBank32 = value & 0x07;
+            state->nesRipPrgBank16 = (state->nesRipPrgBank32 * 2) % std::max(1, state->nesRipPrgBanks);
+            break;
+        case 66:
+            state->nesRipPrgBank32 = (value >> 4) & 0x03;
+            state->nesRipPrgBank16 = (state->nesRipPrgBank32 * 2) % std::max(1, state->nesRipPrgBanks);
+            break;
+        default:
+            break;
+    }
+}
+
 uint8_t nsfRead(uint16_t address, void* context) {
     NsfState* state = static_cast<NsfState*>(context);
     if (address < 0x2000) {
         return state->memory[address & 0x07FF];
+    }
+    if (address >= 0x2000 && address < 0x4000) {
+        const uint16_t reg = static_cast<uint16_t>(0x2000 + (address & 0x07));
+        if (reg == 0x2002) return 0x80;
+        return state->memory[reg];
     }
     if (address == 0x4015) {
         return state->apu.read4015();
     }
     if (address >= 0x5FF8 && address <= 0x5FFF) {
         return state->banks[address - 0x5FF8];
+    }
+    if (state->nesRipMapper != 0 && address >= 0x8000) {
+        return nesRipReadPrg(state, address);
     }
     if (state->usesBanks && address >= 0x8000) {
         const int slot = (address - 0x8000) >> 12;
@@ -473,12 +604,20 @@ void nsfWrite(uint16_t address, uint8_t value, void* context) {
         state->memory[address & 0x07FF] = value;
         return;
     }
+    if (address >= 0x2000 && address < 0x4000) {
+        state->memory[0x2000 + (address & 0x07)] = value;
+        return;
+    }
     if (address >= 0x4000 && address <= 0x4017) {
         state->apu.write(address, value);
         return;
     }
     if (address >= 0x5FF8 && address <= 0x5FFF) {
         state->banks[address - 0x5FF8] = value;
+        return;
+    }
+    if (state->nesRipMapper != 0 && address >= 0x8000) {
+        nesRipWriteMapper(state, address, value);
         return;
     }
     if (address < 0x8000) {
@@ -535,6 +674,16 @@ void loadProgramLocked() {
     std::fill(g_nsf.banks.begin(), g_nsf.banks.end(), 0);
     g_nsf.program.clear();
     g_nsf.usesBanks = false;
+    g_nsf.nesRipPrgDataOffset = 0;
+    g_nsf.nesRipPrgBank16 = 0;
+    g_nsf.nesRipPrgBank32 = 0;
+    g_nsf.nesRipMapper1Shift = 0x10;
+    g_nsf.nesRipMapper1Control = 0x0C;
+    g_nsf.nesRipMapper1Prg = 0;
+    g_nsf.nesRipMapper4BankSelect = 0;
+    g_nsf.nesRipMapper4Regs.fill(0);
+    g_nsf.nesRipMapper4Regs[6] = 0;
+    g_nsf.nesRipMapper4Regs[7] = 1;
     for (int i = 0; i < 8; i++) {
         if (g_nsf.raw[0x70 + i] != 0) {
             g_nsf.usesBanks = true;
@@ -548,6 +697,14 @@ void loadProgramLocked() {
         const int pad = g_nsf.loadAddress & 0x0FFF;
         g_nsf.program.assign(pad, 0);
         g_nsf.program.insert(g_nsf.program.end(), payload, payload + payloadSize);
+        if (g_nsf.loadAddress < 0x8000) {
+            const int lowerCopy = std::min(payloadSize, 0x8000 - g_nsf.loadAddress);
+            if (lowerCopy > 0) {
+                std::copy(payload, payload + lowerCopy,
+                          g_nsf.memory.begin() + g_nsf.loadAddress);
+            }
+        }
+        g_nsf.nesRipPrgDataOffset = pad + std::max(0, 0x8000 - g_nsf.loadAddress);
         for (int i = 0; i < 8; i++) {
             g_nsf.banks[i] = g_nsf.raw[0x70 + i];
         }
@@ -617,6 +774,13 @@ extern "C" int bbk_nsf_load_path(const char* path) {
     g_nsf.samplesPerPlay = std::max(1, static_cast<int>(
             std::lround(kNsfSampleRate * (g_nsf.speedUs / 1000000.0))));
     g_nsf.expansion = g_nsf.raw[0x7B];
+    if (g_nsf.raw[0x7C] == 'B' && g_nsf.raw[0x7D] == 'R') {
+        g_nsf.nesRipMapper = g_nsf.raw[0x7E] & 0xFF;
+        g_nsf.nesRipPrgBanks = std::max(1, static_cast<int>(g_nsf.raw[0x7F] & 0xFF));
+    } else {
+        g_nsf.nesRipMapper = 0;
+        g_nsf.nesRipPrgBanks = 0;
+    }
     g_nsf.apu.reset();
     clearWaveformLocked();
     loadProgramLocked();
@@ -698,6 +862,9 @@ extern "C" void bbk_nsf_release(void) {
     g_nsf.initAddress = 0;
     g_nsf.playAddress = 0;
     g_nsf.expansion = 0;
+    g_nsf.nesRipMapper = 0;
+    g_nsf.nesRipPrgBanks = 0;
+    g_nsf.nesRipPrgDataOffset = 0;
     g_nsf.loaded = false;
     g_nsf.playing = false;
     g_nsf.apu.reset();

@@ -50,6 +50,7 @@ R6502	R;
 
 __int64	TOTAL_cycles;	// CPUトータルサイクル数
 __int64	DMA_cycles;	// DMAサイクル数
+static BYTE	INT_context;
 
 // PTR
 LPBYTE	STACK;
@@ -449,6 +450,7 @@ static void VCPU_ClockMapper(INT cycles)
 	R.P   = POP() | R_FLAG;	\
 	R.PC  = POP();		\
 	R.PC |= POP()*0x0100;	\
+	INT_context = VCPU_INT_CONTEXT_MAIN;	\
 }
 #define	_NMI() {			\
 	PUSH( R.PC>>8 );		\
@@ -457,6 +459,7 @@ static void VCPU_ClockMapper(INT cycles)
 	PUSH( R.P );			\
 	SET_FLAG( I_FLAG );		\
 	R.PC = RD6502W(NMI_VECTOR);	\
+	INT_context |= VCPU_INT_CONTEXT_NMI;	\
 	exec_cycles += 7;		\
 }
 #define	_IRQ() {			\
@@ -466,6 +469,7 @@ static void VCPU_ClockMapper(INT cycles)
 	PUSH( R.P );			\
 	SET_FLAG( I_FLAG );		\
 	R.PC = RD6502W(IRQ_VECTOR);	\
+	INT_context |= VCPU_INT_CONTEXT_IRQ;	\
 	exec_cycles += 7;		\
 }
 #define	BRK() {				\
@@ -676,6 +680,7 @@ void	VCPU_Reset()
 	R.PC = RD6502W(RES_VECTOR);
 
 	R.INT_pending = 0;
+	INT_context = VCPU_INT_CONTEXT_MAIN;
 
 	TOTAL_cycles = 0;
 	DMA_cycles = 0;
@@ -707,6 +712,13 @@ void VCPU_SetDmaCycles( INT cycles )
 INT VCPU_GetTotalCycles()
 {
 	return	TOTAL_cycles;
+}
+
+int VCPU_GetInterruptContext(void)
+{
+	if (INT_context & VCPU_INT_CONTEXT_IRQ) return VCPU_INT_CONTEXT_IRQ;
+	if (INT_context & VCPU_INT_CONTEXT_NMI) return VCPU_INT_CONTEXT_NMI;
+	return VCPU_INT_CONTEXT_MAIN;
 }
 
 void	VCPU_SetTotalCycles( INT cycles )

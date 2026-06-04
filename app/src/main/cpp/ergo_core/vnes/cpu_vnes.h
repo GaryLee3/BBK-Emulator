@@ -39,6 +39,10 @@
 
 #define	IRQ_MASK		(~(NMI_FLAG|IRQ_FLAG))
 
+#define	VCPU_INT_CONTEXT_MAIN	0
+#define	VCPU_INT_CONTEXT_IRQ	1
+#define	VCPU_INT_CONTEXT_NMI	2
+
 // Vector
 #define	NMI_VECTOR		0xFFFA
 #define	RES_VECTOR		0xFFFC
@@ -82,6 +86,7 @@ typedef	struct	{
 //	void	VCPU_SetDmaCycles( INT cycles );
 
 	INT		VCPU_GetTotalCycles();
+	int		VCPU_GetInterruptContext(void);
 //	void	VCPU_SetTotalCycles( INT cycles );
 
 //	void	SetContext( R6502 r )	{ R = r; }

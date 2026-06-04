@@ -33,6 +33,7 @@
 #define VPPU_Init VPPU_Std_Init
 #define VPPU_Reset VPPU_Std_Reset
 #define VPPU_SetVariant VPPU_Std_SetVariant
+#define VPPU_SetBBK2007ContextMode VPPU_Std_SetBBK2007ContextMode
 #define VPPU_Read VPPU_Std_Read
 #define VPPU_Write VPPU_Std_Write
 #define VPPU_DMA VPPU_Std_DMA
@@ -81,6 +82,14 @@ static WORD	loopy_t;		// same as $2005/$2006
 static WORD	loopy_v;		// same as $2005/$2006
 static WORD	loopy_x;		// tile x offset
 
+typedef struct {
+	WORD addr;
+	BYTE toggle;
+} BBK2007Context;
+
+static BOOL	BBK2007ContextMode;
+static BBK2007Context	BBK2007Contexts[3];
+
 LPBYTE	PPU_MEM_BANK[12];	// 1K…gÎ»
 BYTE	PPU_MEM_TYPE[12];
 
@@ -104,6 +113,47 @@ static void VPPU_MapperHook(WORD addr)
 		if (NES_Mapper->PPULatch) NES_Mapper->PPULatch(addr);
 		if (NES_Mapper->PPUHook) NES_Mapper->PPUHook(addr);
 	}
+}
+
+static void VPPU_ResetBBK2007Contexts(void)
+{
+	for (INT i = 0; i < 3; ++i) {
+		BBK2007Contexts[i].addr = 0;
+		BBK2007Contexts[i].toggle = 0;
+	}
+}
+
+static BBK2007Context* VPPU_GetBBK2007Context(void)
+{
+	switch (VCPU_GetInterruptContext()) {
+		case VCPU_INT_CONTEXT_IRQ:
+			return &BBK2007Contexts[0];
+		case VCPU_INT_CONTEXT_NMI:
+			return &BBK2007Contexts[1];
+		default:
+			return &BBK2007Contexts[2];
+	}
+}
+
+static void VPPU_WriteBBK2006(BYTE data)
+{
+	BBK2007Context* ctx = VPPU_GetBBK2007Context();
+	if (!ctx->toggle) {
+		ctx->addr = (ctx->addr & 0x00FF) | ((((WORD)data) & 0x3F) << 8);
+	} else {
+		ctx->addr = (ctx->addr & 0xFF00) | (WORD)data;
+		VPPU_MapperHook(ctx->addr);
+	}
+	ctx->toggle = !ctx->toggle;
+}
+
+static WORD VPPU_GetBBK2007AddrAndIncrement(void)
+{
+	BBK2007Context* ctx = VPPU_GetBBK2007Context();
+	WORD vaddr = ctx->addr & 0x3FFF;
+	if (PPUREG[0] & PPU_INC32_BIT) ctx->addr += 32;
+	else ctx->addr++;
+	return vaddr;
 }
 
 // Reversed bits
@@ -256,6 +306,8 @@ void VPPU_Init()
 	lpScreen = NULL;
 	lpColormode = NULL;
 	PPUVariant = VPPU_VARIANT_STD;
+	BBK2007ContextMode = FALSE;
+	VPPU_ResetBBK2007Contexts();
 
 	bVSMode = 0;
 	nVSColorMap = -1;
@@ -294,6 +346,8 @@ void	VPPU_Reset()
 	bExtNameTable = 0;
 	bExtMono = 0;
 	PPUVariant = VPPU_VARIANT_STD;
+	BBK2007ContextMode = FALSE;
+	VPPU_ResetBBK2007Contexts();
 
 	PPUREG[0] = PPUREG[1] = 0;
 
@@ -320,6 +374,12 @@ void	VPPU_SetVariant( INT variant )
 	PPUVariant = variant;
 }
 
+void	VPPU_SetBBK2007ContextMode( BOOL enable )
+{
+	BBK2007ContextMode = enable;
+	VPPU_ResetBBK2007Contexts();
+}
+
 BYTE	VPPU_Read( WORD addr )
 {
 	BYTE	data = 0x00;
@@ -338,29 +398,32 @@ BYTE	VPPU_Read( WORD addr )
 //DEBUGOUT( "2002 RD L:%3d C:%8d\n", ScanlineNo, nes->cpu->GetTotalCycles() );
 			data = PPUREG[2] | VSSecurityData;
 			PPU56Toggle = 0;
+			if (BBK2007ContextMode) VPPU_GetBBK2007Context()->toggle = 0;
 			PPUREG[2] &= ~PPU_VBLANK_FLAG;
 			break;
 		case	0x2004: // SPR_RAM I/O Register(RW)
 			data = SPRAM[ PPUREG[3]++ ];
 			break;
 		case	0x2007: // VRAM I/O Register(RW)
-			WORD	addr = loopy_v & 0x3FFF;
+			WORD	vaddr = BBK2007ContextMode ? VPPU_GetBBK2007AddrAndIncrement() : (loopy_v & 0x3FFF);
 			data = PPU7_Temp;
-			if( PPUREG[0] & PPU_INC32_BIT ) loopy_v+=32;
-			else				loopy_v++;
-			if( addr >= 0x3000 ) {
-				if( addr >= 0x3F00 ) {
+			if( !BBK2007ContextMode ) {
+				if( PPUREG[0] & PPU_INC32_BIT ) loopy_v+=32;
+				else				loopy_v++;
+			}
+			if( vaddr >= 0x3000 ) {
+				if( vaddr >= 0x3F00 ) {
 //					data &= 0x3F;
-					if( !(addr&0x0010) ) {
-						return	BGPAL[addr&0x000F];
+					if( !(vaddr&0x0010) ) {
+						return	BGPAL[vaddr&0x000F];
 					} else {
-						return	SPPAL[addr&0x000F];
+						return	SPPAL[vaddr&0x000F];
 					}
 				}
-				addr &= 0xEFFF;
+				vaddr &= 0xEFFF;
 			}
-			VPPU_MapperHook(addr);
-			PPU7_Temp = PPU_MEM_BANK[addr>>10][addr&0x03FF];
+			VPPU_MapperHook(vaddr);
+			PPU7_Temp = PPU_MEM_BANK[vaddr>>10][vaddr&0x03FF];
 	}
 
 	return	data;
@@ -424,6 +487,10 @@ void	VPPU_Write( WORD addr, BYTE data )
 			PPU56Toggle = !PPU56Toggle;
 			break;
 		case	0x2006: // VRAM Address Register(W2)
+			if( BBK2007ContextMode ) {
+				VPPU_WriteBBK2006(data);
+				break;
+			}
 			if( !PPU56Toggle ) {
 			// First write
 				// t:0011111100000000=d:00111111
@@ -442,9 +509,11 @@ void	VPPU_Write( WORD addr, BYTE data )
 			break;
 
 		case	0x2007: // VRAM I/O Register(RW)
-			WORD	vaddr = loopy_v & 0x3FFF;
-			if( PPUREG[0] & PPU_INC32_BIT ) loopy_v+=32;
-			else				loopy_v++;
+			WORD	vaddr = BBK2007ContextMode ? VPPU_GetBBK2007AddrAndIncrement() : (loopy_v & 0x3FFF);
+			if( !BBK2007ContextMode ) {
+				if( PPUREG[0] & PPU_INC32_BIT ) loopy_v+=32;
+				else				loopy_v++;
+			}
 
 			if( vaddr >= 0x3000 ) {
 				if( vaddr >= 0x3F00 ) {

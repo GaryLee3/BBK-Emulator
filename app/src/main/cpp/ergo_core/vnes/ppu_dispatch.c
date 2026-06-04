@@ -41,6 +41,7 @@ void VPPU_Std_SetVRamMem(int bank, void* mem);
 void VPPU_Std_SetMirroring(int nt0, int nt1, int nt2, int nt3);
 void VPPU_Std_GetDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x);
 void VPPU_Std_SetVariant(INT variant);
+void VPPU_Std_SetBBK2007ContextMode(BOOL enable);
 
 static INT s_variant = VPPU_VARIANT_STD;
 
@@ -334,7 +335,12 @@ void VPPU_SetVariant(INT variant) {
 void VPPU_SwitchToStdFromUMState(void) {
     s_variant = VPPU_VARIANT_STD;
     VPPU_Std_Reset();
-    VPPU_Std_SetVariant(VPPU_VARIANT_UM6576);
+    VPPU_Std_SetVariant(VPPU_VARIANT_STD);
+    VPPU_Std_SetBBK2007ContextMode(TRUE);
+}
+
+void VPPU_SetBBK2007ContextMode(BOOL enable) {
+    VPPU_Std_SetBBK2007ContextMode(enable);
 }
 
 void VPPU_GetUM6576DebugState(BYTE* reg2000, BYTE* reg2001, BYTE* pos_x, BYTE* pos_y, BYTE* reg2008) {

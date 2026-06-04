@@ -414,7 +414,8 @@ struct LoadedRange {
 enum class MusicMode {
     None,
     BbkProfile,
-    GenericCmd
+    GenericCmd,
+    DirectProgram
 };
 
 struct GenericCmdCandidate {
@@ -430,6 +431,13 @@ struct ProgramImageInfo {
 };
 
 struct GenericHostTrack {
+    std::string name;
+    std::string hostName;
+    std::vector<uint8_t> hostBytes;
+    uint16_t entry = 0x0000;
+};
+
+struct DirectProgramTrack {
     std::string name;
     std::string hostName;
     std::vector<uint8_t> hostBytes;
@@ -474,6 +482,7 @@ struct BbkImgMusicState {
     std::vector<GenericCmdCandidate> genericCandidates;
     std::vector<uint8_t> genericDriverBytes;
     std::vector<GenericHostTrack> genericTracks;
+    std::vector<DirectProgramTrack> directTracks;
     std::string loaderName;
     std::array<int16_t, kWaveformFrames * kWaveformChannels> waveform = {};
     int waveformWrite = 0;
@@ -653,7 +662,8 @@ std::vector<LoaderRecord> parseLoaderRecords(const std::vector<uint8_t>& demoCmd
 int countApuRegisterStores(const std::vector<uint8_t>& data) {
     int count = 0;
     for (size_t i = 0; i + 2 < data.size(); i++) {
-        if ((data[i] == 0x8D || data[i] == 0x8E || data[i] == 0x8C)
+        if ((data[i] == 0x8D || data[i] == 0x8E || data[i] == 0x8C
+                || data[i] == 0x9D || data[i] == 0x99)
                 && data[i + 2] == 0x40) {
             const uint8_t reg = data[i + 1];
             if (reg == 0x00 || reg == 0x01 || reg == 0x02 || reg == 0x03
@@ -741,6 +751,85 @@ void addGenericHostTrack(std::vector<GenericHostTrack>& tracks,
     char name[192];
     std::snprintf(name, sizeof(name), "%s $%04X %s", file.name.c_str(), entry, method);
     tracks.push_back({name, file.name, bytes, entry});
+}
+
+bool programAddressInRange(const ProgramImageInfo& info, uint16_t address) {
+    return address >= info.loadAddress
+            && address < static_cast<uint16_t>(info.loadAddress + info.accessibleSize);
+}
+
+int programOffsetForAddress(const ProgramImageInfo& info, uint16_t address) {
+    if (!programAddressInRange(info, address)) return -1;
+    return info.payloadOffset + (address - info.loadAddress);
+}
+
+bool hasApuStoreNearProgramAddress(const std::vector<uint8_t>& bytes,
+                                   const ProgramImageInfo& info,
+                                   uint16_t address,
+                                   int window) {
+    const int offset = programOffsetForAddress(info, address);
+    if (offset < 0) return false;
+    const int end = std::min(static_cast<int>(bytes.size()), offset + window);
+    for (int i = offset; i + 2 < end; i++) {
+        const uint8_t op = bytes[i];
+        const uint8_t reg = bytes[i + 1];
+        if ((op == 0x8D || op == 0x8E || op == 0x8C || op == 0x9D || op == 0x99)
+                && bytes[i + 2] == 0x40
+                && ((reg <= 0x13) || reg == 0x15 || reg == 0x17)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isDirectApuProgramName(const std::string& name) {
+    return endsWith(name, ".CMD") || endsWith(name, ".EXC")
+            || endsWith(name, ".OBJ") || endsWith(name, ".BIN")
+            || endsWith(name, ".GAM");
+}
+
+bool isDirectApuExcludedName(const std::string& name) {
+    return name == "BBGCDOS.CMD" || name == "COMMAND.CMD" || name == "CCLIB16"
+            || name == "MOUSE.CMD" || name == "KEYTEST.CMD"
+            || name == "FORMAT.CMD" || name == "DISKCOPY.CMD"
+            || name == "ATTRIB.CMD";
+}
+
+void addDirectProgramTrack(std::vector<DirectProgramTrack>& tracks,
+                           std::vector<std::string>& keys,
+                           const FatFile& file,
+                           const std::vector<uint8_t>& bytes,
+                           uint16_t entry,
+                           const char* method) {
+    if (tracks.size() >= 96) return;
+    char key[160];
+    std::snprintf(key, sizeof(key), "%s:%04X", file.name.c_str(), entry);
+    if (std::find(keys.begin(), keys.end(), key) != keys.end()) return;
+    keys.push_back(key);
+
+    char name[192];
+    std::snprintf(name, sizeof(name), "%s $%04X %s", file.name.c_str(), entry, method);
+    tracks.push_back({name, file.name, bytes, entry});
+}
+
+void scanDirectApuTracks(const FatFile& file,
+                         const std::vector<uint8_t>& bytes,
+                         std::vector<DirectProgramTrack>& tracks,
+                         std::vector<std::string>& keys) {
+    if (!isDirectApuProgramName(file.name) || isDirectApuExcludedName(file.name)) return;
+    if (countApuRegisterStores(bytes) < 3) return;
+    ProgramImageInfo info;
+    if (!programImageInfo(bytes, info)) return;
+
+    addDirectProgramTrack(tracks, keys, file, bytes, info.loadAddress, "entry");
+    for (int i = info.payloadOffset; i + 2 < info.payloadOffset + info.accessibleSize; i++) {
+        if (bytes[i] != 0x20) continue;
+        const uint16_t target = static_cast<uint16_t>(bytes[i + 1] | (bytes[i + 2] << 8));
+        if (!programAddressInRange(info, target)) continue;
+        if (!hasApuStoreNearProgramAddress(bytes, info, target, 384)) continue;
+        addDirectProgramTrack(tracks, keys, file, bytes, target, "apu-sub");
+        if (tracks.size() >= 96) break;
+    }
 }
 
 struct ParamWrapper {
@@ -842,6 +931,35 @@ bool configureGenericBbkMusicLocked(const std::vector<uint8_t>& image,
     g_bbk_img_music.musicBasePage = 0x00;
     g_bbk_img_music.driverBasePage = 0x3E;
     g_bbk_img_music.genericInitRoutine = 0x8000;
+    g_bbk_img_music.genericTickRoutine = 0x0000;
+    return true;
+}
+
+bool configureDirectApuProgramsLocked(const std::vector<uint8_t>& image,
+                                      const Fat12Layout& layout,
+                                      const std::vector<FatFile>& files) {
+    (void) image;
+    (void) layout;
+    g_bbk_img_music.directTracks.clear();
+    std::vector<std::string> keys;
+    for (const FatFile& file : files) {
+        std::vector<uint8_t> bytes;
+        if (!readFatFile(image, layout, file, bytes)) continue;
+        scanDirectApuTracks(file, bytes, g_bbk_img_music.directTracks, keys);
+        if (g_bbk_img_music.directTracks.size() >= 96) break;
+    }
+    if (g_bbk_img_music.directTracks.empty()) {
+        setErrorLocked("BBK IMG direct APU program was not found.");
+        return false;
+    }
+    std::fill(g_bbk_img_music.dram.begin(), g_bbk_img_music.dram.end(), 0);
+    g_bbk_img_music.loadedRanges.clear();
+    g_bbk_img_music.mode = MusicMode::DirectProgram;
+    g_bbk_img_music.trackCount = static_cast<int>(g_bbk_img_music.directTracks.size());
+    g_bbk_img_music.objectCount = g_bbk_img_music.trackCount;
+    g_bbk_img_music.loaderName = "DIRECT-APU";
+    g_bbk_img_music.musicBasePage = 0x00;
+    g_bbk_img_music.driverBasePage = 0x3E;
     g_bbk_img_music.genericTickRoutine = 0x0000;
     return true;
 }
@@ -1202,6 +1320,19 @@ bool runRoutineLocked(uint16_t address, uint8_t a = 0, uint8_t x = 0, uint8_t y 
                 && g_bbk_img_music.cpu.pc == 0x580C) {
             return true;
         }
+        if (g_bbk_img_music.mode == MusicMode::DirectProgram
+                && (g_bbk_img_music.cpu.pc == 0x5800
+                    || g_bbk_img_music.cpu.pc == 0x5803
+                    || g_bbk_img_music.cpu.pc == 0x5809
+                    || g_bbk_img_music.cpu.pc == 0x580C
+                    || g_bbk_img_music.cpu.pc == 0x5818
+                    || g_bbk_img_music.cpu.pc == 0x581B
+                    || g_bbk_img_music.cpu.pc == 0x5820
+                    || g_bbk_img_music.cpu.pc == 0x5830
+                    || g_bbk_img_music.cpu.pc == 0x5845)) {
+            returnFromJsrLocked();
+            continue;
+        }
         if (g_bbk_img_music.mode == MusicMode::GenericCmd
                 && g_bbk_img_music.cpu.pc == 0x5800) {
             if (!handleGenericSystemCallLocked()) return false;
@@ -1265,6 +1396,19 @@ void setupBbkImgMusicMemoryLocked() {
 }
 
 void setupGenericCmdMemoryLocked() {
+    std::fill(g_bbk_img_music.dram.begin(), g_bbk_img_music.dram.end(), 0);
+    std::fill(g_bbk_img_music.ram.begin(), g_bbk_img_music.ram.end(), 0);
+    g_bbk_img_music.ff14 = 0x00;
+    g_bbk_img_music.ff1c = 0x01;
+    g_bbk_img_music.ff24 = 0x3E;
+    g_bbk_img_music.ff2c = 0x3F;
+    g_bbk_img_music.mapRam = true;
+    g_bbk_img_music.genericTickRoutine = 0x0000;
+    g_bbk_img_music.apuWriteCount = 0;
+    bbkImgMusicWrite(0x5010, 0x60, nullptr);
+}
+
+void setupDirectProgramMemoryLocked() {
     std::fill(g_bbk_img_music.dram.begin(), g_bbk_img_music.dram.end(), 0);
     std::fill(g_bbk_img_music.ram.begin(), g_bbk_img_music.ram.end(), 0);
     g_bbk_img_music.ff14 = 0x00;
@@ -1376,6 +1520,95 @@ bool validateCurrentMusicAudibleLocked(const char* label, uint16_t tickRoutine, 
     return true;
 }
 
+bool validateCurrentApuSustainLocked(const char* label, int writesBefore) {
+    int totalPeak = 0;
+    int activeWindows = 0;
+    int windowPeak = 0;
+    long long windowEnergy = 0;
+    int windowSamples = 0;
+    auto finishWindow = [&]() {
+        if (windowSamples <= 0) return;
+        const int average = static_cast<int>(windowEnergy / windowSamples);
+        if (windowPeak >= 128 && average >= 8) {
+            activeWindows++;
+        }
+        windowPeak = 0;
+        windowEnergy = 0;
+        windowSamples = 0;
+    };
+    const int totalSamples = kSampleRate * 2;
+    for (int i = 0; i < totalSamples; i++) {
+        int16_t channels[kWaveformChannels] = {};
+        const int sample = g_bbk_img_music.apu.renderOne(channels);
+        int magnitude = std::abs(sample);
+        for (int channel = 0; channel < kWaveformChannels; channel++) {
+            magnitude = std::max(magnitude, std::abs(static_cast<int>(channels[channel])));
+        }
+        totalPeak = std::max(totalPeak, magnitude);
+        windowPeak = std::max(windowPeak, magnitude);
+        windowEnergy += magnitude;
+        windowSamples++;
+        if (windowSamples >= kAudibleWindowSamples) finishWindow();
+    }
+    finishWindow();
+
+    const int writesAfter = g_bbk_img_music.apuWriteCount - writesBefore;
+    if (writesAfter <= 0 || activeWindows < 2 || totalPeak < 128) {
+        char message[224];
+        std::snprintf(message, sizeof(message),
+                      "%s has no sustained direct APU activity.",
+                      label ? label : "BBK direct APU track");
+        setErrorLocked(message);
+        g_bbk_img_music.playing = false;
+        return false;
+    }
+    return true;
+}
+
+bool prepareDirectProgramTrackLocked(const DirectProgramTrack& candidate) {
+    setupDirectProgramMemoryLocked();
+    g_bbk_img_music.apu.reset();
+    clearWaveformLocked();
+    if (!loadProgramToMemoryLocked(candidate.hostBytes, candidate.hostName.c_str())) {
+        g_bbk_img_music.playing = false;
+        return false;
+    }
+    MCS6502Init(&g_bbk_img_music.cpu, bbkImgMusicRead, bbkImgMusicWrite, &g_bbk_img_music);
+    if (!runRoutineLocked(candidate.entry)) {
+        g_bbk_img_music.playing = false;
+        return false;
+    }
+    return true;
+}
+
+bool startDirectProgramLocked(int track) {
+    if (track < 1 || track > static_cast<int>(g_bbk_img_music.directTracks.size())) {
+        setErrorLocked("BBK direct APU track index is out of range.");
+        return false;
+    }
+    const DirectProgramTrack& candidate = g_bbk_img_music.directTracks[track - 1];
+    if (!prepareDirectProgramTrackLocked(candidate)) {
+        return false;
+    }
+    if (!validateCurrentApuSustainLocked(candidate.name.c_str(), 0)) {
+        return false;
+    }
+    if (!prepareDirectProgramTrackLocked(candidate)) {
+        return false;
+    }
+    g_bbk_img_music.tickRoutine = 0x0000;
+    g_bbk_img_music.currentTrack = track;
+    g_bbk_img_music.samplesUntilTick = 0;
+    g_bbk_img_music.playing = true;
+    char message[192];
+    std::snprintf(message, sizeof(message),
+                  "BBK direct APU playing %s (%d/%d).",
+                  candidate.name.c_str(), track,
+                  static_cast<int>(g_bbk_img_music.directTracks.size()));
+    setErrorLocked(message);
+    return true;
+}
+
 bool startGenericCmdLocked(int track) {
     if (track < 1 || track > static_cast<int>(g_bbk_img_music.genericTracks.size())) {
         setErrorLocked("BBK generic CMD track index is out of range.");
@@ -1479,6 +1712,7 @@ extern "C" int bbk_bbk_img_music_load_path(const char* path) {
     g_bbk_img_music.genericCandidates.clear();
     g_bbk_img_music.genericDriverBytes.clear();
     g_bbk_img_music.genericTracks.clear();
+    g_bbk_img_music.directTracks.clear();
     bool configured = false;
     for (const LoaderCandidate& candidate : candidates) {
         if (!loadObjectsToDramLocked(image, layout, files, candidate.records)) {
@@ -1489,6 +1723,9 @@ extern "C" int bbk_bbk_img_music_load_path(const char* path) {
             configured = true;
             break;
         }
+    }
+    if (!configured) {
+        configured = configureDirectApuProgramsLocked(image, layout, files);
     }
     if (!configured) {
         configured = configureGenericBbkMusicLocked(image, layout, files);
@@ -1505,6 +1742,10 @@ extern "C" int bbk_bbk_img_music_load_path(const char* path) {
     if (g_bbk_img_music.mode == MusicMode::GenericCmd) {
         std::snprintf(message, sizeof(message),
                       "BBK IMG image loaded: generic CMD candidates=%d, dedicated Tools engine ready.",
+                      g_bbk_img_music.trackCount);
+    } else if (g_bbk_img_music.mode == MusicMode::DirectProgram) {
+        std::snprintf(message, sizeof(message),
+                      "BBK IMG image loaded: direct APU candidates=%d, dedicated Tools engine ready.",
                       g_bbk_img_music.trackCount);
     } else {
         std::snprintf(message, sizeof(message),
@@ -1528,6 +1769,9 @@ extern "C" int bbk_bbk_img_music_start(int track) {
     }
     if (g_bbk_img_music.mode == MusicMode::GenericCmd) {
         return startGenericCmdLocked(track) ? 1 : 0;
+    }
+    if (g_bbk_img_music.mode == MusicMode::DirectProgram) {
+        return startDirectProgramLocked(track) ? 1 : 0;
     }
     if (g_bbk_img_music.mode != MusicMode::BbkProfile) {
         setErrorLocked("BBK IMG music engine mode is not ready.");
@@ -1553,6 +1797,32 @@ extern "C" int bbk_bbk_img_music_start(int track) {
     return 1;
 }
 
+extern "C" int bbk_bbk_img_music_track_count(void) {
+    std::lock_guard<std::mutex> lock(g_bbk_img_music.mutex);
+    return g_bbk_img_music.loaded ? g_bbk_img_music.trackCount : 0;
+}
+
+extern "C" const char* bbk_bbk_img_music_track_label(int track) {
+    static thread_local std::string label;
+    std::lock_guard<std::mutex> lock(g_bbk_img_music.mutex);
+    label.clear();
+    if (!g_bbk_img_music.loaded || track < 1 || track > g_bbk_img_music.trackCount) {
+        return label.c_str();
+    }
+    if (g_bbk_img_music.mode == MusicMode::GenericCmd
+            && track <= static_cast<int>(g_bbk_img_music.genericTracks.size())) {
+        label = g_bbk_img_music.genericTracks[track - 1].name;
+    } else if (g_bbk_img_music.mode == MusicMode::DirectProgram
+            && track <= static_cast<int>(g_bbk_img_music.directTracks.size())) {
+        label = g_bbk_img_music.directTracks[track - 1].name;
+    } else {
+        char fallback[32];
+        std::snprintf(fallback, sizeof(fallback), "track %02d", track);
+        label = fallback;
+    }
+    return label.c_str();
+}
+
 extern "C" void bbk_bbk_img_music_stop(void) {
     std::lock_guard<std::mutex> lock(g_bbk_img_music.mutex);
     g_bbk_img_music.playing = false;
@@ -1573,6 +1843,7 @@ extern "C" void bbk_bbk_img_music_release(void) {
     g_bbk_img_music.genericCandidates.clear();
     g_bbk_img_music.genericDriverBytes.clear();
     g_bbk_img_music.genericTracks.clear();
+    g_bbk_img_music.directTracks.clear();
     g_bbk_img_music.loaderName.clear();
     g_bbk_img_music.apuWriteCount = 0;
     clearWaveformLocked();
@@ -1586,7 +1857,10 @@ extern "C" int bbk_bbk_img_music_read_audio(short* out, int max_samples) {
 
     int produced = 0;
     while (produced < max_samples && g_bbk_img_music.playing) {
-        if (g_bbk_img_music.samplesUntilTick <= 0) {
+        if (g_bbk_img_music.mode == MusicMode::DirectProgram
+                && g_bbk_img_music.tickRoutine == 0) {
+            g_bbk_img_music.samplesUntilTick = max_samples - produced;
+        } else if (g_bbk_img_music.samplesUntilTick <= 0) {
             if (!runRoutineLocked(g_bbk_img_music.tickRoutine)) {
                 g_bbk_img_music.playing = false;
                 break;

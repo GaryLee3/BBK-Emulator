@@ -1,6 +1,7 @@
 #ifdef WIN32
 #include	<windows.h>
 #endif
+#include <stdio.h>
 #if defined(BBK_ANDROID) && !defined(NDEBUG)
 #include "sys_uart.h"
 #endif
@@ -53,17 +54,14 @@ extern int sb2k_std_joy_enabled;
 #ifdef BBK_ANDROID
 extern void bbk_android_note_mouse_requested(void);
 extern void bbk_android_printer_control(unsigned char data);
-extern void bbk_android_printer_sb2k_out_control(unsigned char data);
-extern unsigned char bbk_android_printer_sb2k_joy_status(void);
+#if !defined(NDEBUG)
+extern void bbk_android_debug_log_write(const char* text);
+#endif
 #define JOY_NOTE_MOUSE_REQUESTED() do { bbk_android_note_mouse_requested(); } while (0)
 #define JOY_PRINTER_CONTROL(data) do { bbk_android_printer_control(data); } while (0)
-#define JOY_SB2K_PRINTER_CONTROL(data) do { bbk_android_printer_sb2k_out_control(data); } while (0)
-#define JOY_SB2K_PRINTER_STATUS() bbk_android_printer_sb2k_joy_status()
 #else
 #define JOY_NOTE_MOUSE_REQUESTED() do {} while (0)
 #define JOY_PRINTER_CONTROL(data) do {} while (0)
-#define JOY_SB2K_PRINTER_CONTROL(data) do {} while (0)
-#define JOY_SB2K_PRINTER_STATUS() 0
 #endif
 
 #define KEY_SCODE(c) (key_bitmap[(c) / 8] & 1 << ((c) % 8))
@@ -74,7 +72,14 @@ extern unsigned char bbk_android_printer_sb2k_joy_status(void);
 static int joy_trace_budget;
 #define JOY_TRACE_RESET() do { joy_trace_budget = 500; } while (0)
 #define JOY_TRACE(...) do { \
-	if (bbk_android_machine_type == 0 && joy_trace_budget-- > 0) sysprintf(__VA_ARGS__); \
+	if ((bbk_android_machine_type == 0 || JOY_IS_SB2K_MACHINE()) \
+			&& (joy_trace_budget-- > 0 || joy1_status || joy2_status || nJoy1Status || nJoy2Status)) { \
+		char joy_line[256]; \
+		snprintf(joy_line, sizeof(joy_line), __VA_ARGS__); \
+		joy_line[sizeof(joy_line) - 1] = '\0'; \
+		sysprintf("%s", joy_line); \
+		bbk_android_debug_log_write(joy_line); \
+	} \
 } while (0)
 #else
 #define JOY_TRACE_RESET() do {} while (0)
@@ -107,14 +112,31 @@ void Joy_Reset()
 
 void Joy_Write4016(unsigned char data)
 {
-	if (JOY_IS_SB2K_COMPUTER()) {
-		JOY_SB2K_PRINTER_CONTROL(data);
-	}
+	int sb2k_std_joy = JOY_IS_SB2K_MACHINE() && sb2k_std_joy_enabled;
+
+	JOY_TRACE("JOY W4016 data=%02X machine=%d mapperVariant=%d sb2kStdJoy=%d joy1=%02X joy2=%02X",
+		data, bbk_android_machine_type, MapperVariant, sb2k_std_joy_enabled,
+		joy1_status & 0xFF, joy2_status & 0xFF);
 	if (JOY_IS_SB2K_COMPUTER()) {
 		return;
 	}
 
 	nRead$4016Count = 0;
+
+	if (sb2k_std_joy) {
+		bMouseActived = 0;
+		nEM84502_State = EMS_IDLE;
+		if (data & 1) {
+			bJoyLatch = 1;
+		} else {
+			nJoy1Status = joy1_status;
+			nJoy2Status = joy2_status;
+			bJoyLatch = 0;
+			JOY_TRACE("JOY latch W4016=%02X latched1=%02X latched2=%02X sb2kStdJoy=%d",
+				data, nJoy1Status, nJoy2Status, sb2k_std_joy_enabled);
+		}
+		return;
+	}
 
 	// mouse
 	if (bMouseActived) {
@@ -200,6 +222,8 @@ void Joy_Write4016(unsigned char data)
 			nJoy1Status = joy1_status;
 			nJoy2Status = joy2_status;
 			bJoyLatch = 0;
+			JOY_TRACE("JOY latch fall W4016=%02X latched1=%02X latched2=%02X sb2kStdJoy=%d",
+				data, nJoy1Status, nJoy2Status, sb2k_std_joy_enabled);
 		}
 	}
 
@@ -221,13 +245,16 @@ void Joy_Write4016(unsigned char data)
 unsigned char Joy_Read4016(void)
 {
 	unsigned char data = 0;
+	int sb2k_std_joy = JOY_IS_SB2K_MACHINE() && sb2k_std_joy_enabled;
 
 	if (JOY_IS_SB2K_COMPUTER()) {
+		JOY_TRACE("JOY R4016 computer-mode ret=00 joy1=%02X sb2kStdJoy=%d",
+			joy1_status & 0xFF, sb2k_std_joy_enabled);
 		return 0;
 	}
 
 #ifdef MOUSE_ENABLE
-	if (!bMouseActived) {
+	if (!sb2k_std_joy && !bMouseActived) {
 		nRead$4016Count++;
 		if (9 == nRead$4016Count) {
 			// start mouse reading
@@ -241,6 +268,11 @@ unsigned char Joy_Read4016(void)
 	// joy stick 1
 	data = nJoy1Status & 1;
 	nJoy1Status >>= 1;
+	if (sb2k_std_joy) {
+		data |= 0x40;
+	}
+	JOY_TRACE("JOY R4016 ret=%02X remain1=%02X joy1=%02X readCount=%d sb2kStdJoy=%d",
+		data, nJoy1Status, joy1_status & 0xFF, nRead$4016Count, sb2k_std_joy_enabled);
 
 	return data;
 }
@@ -290,8 +322,18 @@ unsigned char Joy_Read4017(void)
 
 	nRead$4016Count = 0;
 
+	if (JOY_IS_SB2K_MACHINE() && sb2k_std_joy_enabled) {
+		data = (nJoy2Status & 1) | 0x40;
+		nJoy2Status >>= 1;
+		JOY_TRACE("JOY R4017 sb2k-std ret=%02X remain2=%02X joy2=%02X",
+			data, nJoy2Status, joy2_status & 0xFF);
+		return data;
+	}
+
 	if (JOY_IS_SB2K_COMPUTER()) {
-		return JOY_SB2K_PRINTER_STATUS();
+		data = 0;
+		JOY_TRACE("JOY R4017 computer-mode ret=%02X sb2kStdJoy=%d", data, sb2k_std_joy_enabled);
+		return data;
 	}
 
 	if (bMouseActived) {
@@ -333,6 +375,8 @@ unsigned char Joy_Read4017(void)
 		// joy stick 2
 		data |= nJoy2Status & 1;
 		nJoy2Status >>= 1;
+		JOY_TRACE("JOY R4017 ret=%02X remain2=%02X joy2=%02X readCount=%d sb2kStdJoy=%d",
+			data, nJoy2Status, joy2_status & 0xFF, nRead$4017Count, sb2k_std_joy_enabled);
 	}
 
 #ifdef WIN32
@@ -676,10 +720,6 @@ unsigned char Joy_Read4017(void)
 			break;
 	}
 #endif
-
-	if (JOY_IS_SB2K_MACHINE()) {
-		data = (unsigned char)((data & 0xF3) | JOY_SB2K_PRINTER_STATUS());
-	}
 
 	return data;
 }

@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <cstdint>
+#include <cstdio>
 
 #include "ergo/ergo_core_stub.h"
 
@@ -41,6 +42,8 @@ extern "C" const char* bbk_nsf_last_error(void);
 extern "C" int bbk_bbk_img_music_sample_rate(void);
 extern "C" int bbk_bbk_img_music_load_path(const char* path);
 extern "C" int bbk_bbk_img_music_start(int track);
+extern "C" int bbk_bbk_img_music_track_count(void);
+extern "C" const char* bbk_bbk_img_music_track_label(int track);
 extern "C" void bbk_bbk_img_music_stop(void);
 extern "C" void bbk_bbk_img_music_release(void);
 extern "C" int bbk_bbk_img_music_read_audio(short* out, int max_samples);
@@ -49,6 +52,9 @@ extern "C" int bbk_bbk_img_music_read_pulse_timers(int* out, int max_count);
 extern "C" int bbk_bbk_img_music_read_apu_telemetry(int* out, int max_count);
 extern "C" void bbk_bbk_img_music_set_muted_channels(int mask);
 extern "C" const char* bbk_bbk_img_music_last_error(void);
+extern "C" int bbk_nes_nsf_rip_path(
+        const char* nes_path, const char* nsf_output_path, char* report, int report_bytes);
+extern "C" const char* bbk_nes_nsf_last_error(void);
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeStatus(JNIEnv* env, jclass) {
@@ -275,6 +281,17 @@ Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicStart(JNIEnv*, jclass
     return bbk_bbk_img_music_start(track) ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicTrackCount(JNIEnv*, jclass) {
+    return bbk_bbk_img_music_track_count();
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicTrackLabel(
+        JNIEnv* env, jclass, jint track) {
+    return env->NewStringUTF(bbk_bbk_img_music_track_label(track));
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicStop(JNIEnv*, jclass) {
     bbk_bbk_img_music_stop();
@@ -355,6 +372,30 @@ Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicSetMutedChannels(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeBbkImgMusicLastError(JNIEnv* env, jclass) {
     return env->NewStringUTF(bbk_bbk_img_music_last_error());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNesNsfRip(
+        JNIEnv* env, jclass, jstring nesPath, jstring nsfOutputPath) {
+    const char* native_nes = nesPath ? env->GetStringUTFChars(nesPath, nullptr) : nullptr;
+    const char* native_nsf = nsfOutputPath
+            ? env->GetStringUTFChars(nsfOutputPath, nullptr)
+            : nullptr;
+    char report[1024] = {};
+    const int result = bbk_nes_nsf_rip_path(native_nes, native_nsf, report, sizeof(report));
+    if (nesPath && native_nes) env->ReleaseStringUTFChars(nesPath, native_nes);
+    if (nsfOutputPath && native_nsf) env->ReleaseStringUTFChars(nsfOutputPath, native_nsf);
+    if (report[0] == '\0') {
+        std::snprintf(report, sizeof(report), "%s", bbk_nes_nsf_last_error());
+    }
+    char output[1100];
+    std::snprintf(output, sizeof(output), "%s|%s", result ? "OK" : "NO", report);
+    return env->NewStringUTF(output);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeNesNsfLastError(JNIEnv* env, jclass) {
+    return env->NewStringUTF(bbk_nes_nsf_last_error());
 }
 
 extern "C" JNIEXPORT jstring JNICALL

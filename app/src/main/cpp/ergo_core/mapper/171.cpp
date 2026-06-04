@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include "nes_main.h"
 #include "nes_mapper.h"
 #ifndef WIN32
@@ -12,6 +13,10 @@
 
 #include "nes_fdc.h"
 #include "LPC_D6_SYNTH.H"
+
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+extern void bbk_android_debug_log_write(const char* text);
+#endif
 
 #define LPC_ENABLE
 //int dbg_dump_cpu_memory = 0;
@@ -45,8 +50,6 @@ extern int MapperVariant;
 extern void bbk_android_printer_data(unsigned char data);
 extern void bbk_android_printer_control(unsigned char data);
 extern unsigned char bbk_android_printer_status(void);
-extern void bbk_android_printer_sb2k_eio_control(unsigned char data);
-extern unsigned char bbk_android_printer_sb2k_eio_status(unsigned char reg4026);
 #endif
 
 // inno asic
@@ -372,6 +375,19 @@ void MAP171_GetLpcDebugStats(char* buffer, int buffer_size)
 
 #undef EVRAM
 #undef EDRAM
+#if defined(BBK_ANDROID) && !defined(NDEBUG)
+static void sb2k_android_trace(const char* format, ...)
+{
+	char line[1536];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	line[sizeof(line) - 1] = '\0';
+	sysprintf("%s", line);
+	bbk_android_debug_log_write(line);
+}
+#endif
 #include "171_sb2k.inc"
 #define EVRAM thiz->VRAM
 #define EDRAM thiz->DRAM

@@ -12,7 +12,7 @@
 
 #if defined(BBK_ANDROID) && !defined(NDEBUG)
 static int sb2k_trace_budget;
-#define SB2K_TRACE(...) do { if (sb2k_trace_budget-- > 0) sysprintf(__VA_ARGS__); } while (0)
+#define SB2K_TRACE(...) do { if (sb2k_trace_budget-- > 0) sb2k_android_trace(__VA_ARGS__); } while (0)
 #define SB2K_TRACE_RESET() do { sb2k_trace_budget = 4000; } while (0)
 #else
 #define SB2K_TRACE(...) do {} while (0)
@@ -27,6 +27,7 @@ extern signed short mouse_delta_x;
 extern signed short mouse_delta_y;
 extern int sb2k_std_joy_enabled;
 extern R6502 R;
+void Joy_Reset(void);
 void VPPU_GetUM6576DebugState(BYTE* reg2000, BYTE* reg2001, BYTE* pos_x, BYTE* pos_y, BYTE* reg2008);
 void VPPU_GetStdDebugState(BYTE* reg2000, BYTE* reg2001, BYTE* reg2002, BYTE* reg2003, WORD* v, WORD* t, WORD* x);
 void VPPU_SwitchToStdFromUMState(void);
@@ -796,11 +797,7 @@ static unsigned char MAP171_SB2K_ExRead(uint16 addr)
 		case 0x4023: data = thiz->reg4023 & 1; break;
 		case 0x4024: data = thiz->reg4024; break;
 		case 0x4026:
-#ifdef BBK_ANDROID
-			data = bbk_android_printer_sb2k_eio_status(thiz->reg4026);
-#else
 			data = (thiz->reg4026 | 0x28) & 0xEF;
-#endif
 			break;
 		case 0x4032: data = thiz->reg4032; break;
 		case 0x4033: data = thiz->reg4033; break;
@@ -1062,9 +1059,6 @@ static void MAP171_SB2K_ExWrite(uint16 addr, uint8 data)
 			thiz->reg4023 = data & 1;
 			break;
 		case 0x4025:
-#ifdef BBK_ANDROID
-			bbk_android_printer_data(data);
-#endif
 			break;
 		case 0x4026:
 			if (((thiz->reg4026 ^ data) & 0x02) && (data & 0x02)) {
@@ -1077,9 +1071,6 @@ static void MAP171_SB2K_ExWrite(uint16 addr, uint8 data)
 				thiz->speech_end = 0;
 			}
 			thiz->reg4026 = data & 0x7F;
-#ifdef BBK_ANDROID
-			bbk_android_printer_sb2k_eio_control(thiz->reg4026);
-#endif
 			break;
 		case 0x4027:
 			sb2k_push_dac_sample(thiz, data);
@@ -1254,6 +1245,7 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 			sb2k_dpp_init(&thiz->dac_dpp);
 			sb2k_dac_debug_reset();
 			sb2k_expad_reset(&thiz->expad);
+			Joy_Reset();
 			thiz->ram_boot_trace_frames = 90;
 			VPPU_SwitchToStdFromUMState();
 			cpu6502_reset();
@@ -1275,7 +1267,7 @@ void MAP171_SB2K_WriteLow(uint16 addr, uint8 data)
 				sb2k_debug_chr_state(thiz, chr, sig, vchr, vsig, rawchr, rawsig);
 				VPPU_GetStdDebugState(&post2000, &post2001, &post2002, &post2003, &post_v, &post_t, &post_x);
 				SB2K_TRACE(
-					"SB2K ram_boot normalize: old_vbank=%u new_vbank=%u ppu=std_um disp=%u nmi=%u pc=%04X stdppu=%02X,%02X,%02X,%02X v=%04X t=%04X x=%04X c3sel=%02X c3=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X chr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X sig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X rawchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X rawsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X vchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X vsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X cram=%04X,%04X,%04X,%04X,%04X,%04X",
+					"SB2K ram_boot normalize: old_vbank=%u new_vbank=%u ppu=std disp=%u nmi=%u pc=%04X stdppu=%02X,%02X,%02X,%02X v=%04X t=%04X x=%04X c3sel=%02X c3=%02X,%02X,%02X,%02X,%02X,%02X,%02X,%02X chr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X sig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X rawchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X rawsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X vchr=%03X,%03X,%03X,%03X,%03X,%03X,%03X,%03X vsig=%04X,%04X,%04X,%04X,%04X,%04X,%04X,%04X cram=%04X,%04X,%04X,%04X,%04X,%04X",
 					old_vbank, thiz->vbank, VPPU_IsDispON() ? 1 : 0, VPPU_IsNMIEnabled() ? 1 : 0,
 					R.PC, post2000, post2001, post2002, post2003, post_v, post_t, post_x,
 					thiz->c3_sel,

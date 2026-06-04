@@ -5,6 +5,7 @@ add_library(bbk_native SHARED
     native_bridge.cpp
     bbk_img_music_engine.cpp
     nsf_engine.cpp
+    nes_nsf_ripper.cpp
     ergo/ergo_core_stub.cpp
     ergo_core/android_nes_runtime.cpp
     ergo_core/LPC_D6_SYNTH.C
