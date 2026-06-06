@@ -2,3 +2,7 @@
 -keep class com.garylab.bbkemulator.MainActivity {
     native <methods>;
 }
+
+# LPC Lab uses sherpa-onnx through reflection so Release obfuscation must keep names.
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**

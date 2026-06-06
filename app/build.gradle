@@ -12,6 +12,35 @@ def hasReleaseSigningConfig = releaseSigningPropertiesFile.exists()
         && releaseSigningProperties["storePassword"]
         && releaseSigningProperties["keyAlias"]
         && releaseSigningProperties["keyPassword"]
+def sherpaRuleSplitDir = file("src/main/sherpa-onnx-tts-split/vits-icefall-zh-aishell3")
+def generatedSherpaAssetsDir = file("$buildDir/generated/sherpa-assets")
+def generatedSherpaRuleFar = file("$generatedSherpaAssetsDir/sherpa-onnx-tts/vits-icefall-zh-aishell3/rule.far")
+
+tasks.register("mergeSherpaRuleFar") {
+    def parts = fileTree(sherpaRuleSplitDir) {
+        include "rule.far.part*"
+    }
+    inputs.files(parts)
+    outputs.file(generatedSherpaRuleFar)
+
+    doLast {
+        def sortedParts = parts.files.sort { a, b -> a.name <=> b.name }
+        if (sortedParts.isEmpty()) {
+            throw new GradleException("缺少 sherpa rule.far 分片：${sherpaRuleSplitDir}")
+        }
+        generatedSherpaRuleFar.parentFile.mkdirs()
+        generatedSherpaRuleFar.withOutputStream { output ->
+            sortedParts.each { part ->
+                part.withInputStream { input ->
+                    input.transferTo(output)
+                }
+            }
+        }
+        if (generatedSherpaRuleFar.length() <= 0L) {
+            throw new GradleException("合并 sherpa rule.far 失败：输出为空")
+        }
+    }
+}
 
 android {
     namespace "com.garylab.bbkemulator"
@@ -25,8 +54,8 @@ android {
         applicationId "com.garylab.bbkemulator"
         minSdk 26
         targetSdk 36
-        versionCode 10004
-        versionName "1.0.4"
+        versionCode 10005
+        versionName "1.0.5"
 
         externalNativeBuild {
             cmake {
@@ -68,4 +97,21 @@ android {
             }
         }
     }
+
+    sourceSets {
+        main {
+            assets.srcDir generatedSherpaAssetsDir
+        }
+    }
+}
+
+tasks.matching { task ->
+    (task.name.startsWith("merge") && task.name.endsWith("Assets"))
+            || task.name.toLowerCase().contains("lint")
+}.configureEach {
+    dependsOn tasks.named("mergeSherpaRuleFar")
+}
+
+dependencies {
+    implementation files("libs/sherpa-onnx-1.13.2.aar")
 }

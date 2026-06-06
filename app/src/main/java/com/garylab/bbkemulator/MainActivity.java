@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.AssetManager;
 import android.content.res.Configuration;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -22,6 +23,7 @@ import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfDocument;
 import android.media.AudioAttributes;
@@ -33,7 +35,7 @@ import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
-import android.media.MediaRecorder;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
@@ -64,7 +66,6 @@ import android.view.InputDevice;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
-import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -75,7 +76,9 @@ import android.widget.FrameLayout;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.CheckBox;
@@ -87,12 +90,14 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.security.MessageDigest;
 import java.security.KeyStore;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -126,6 +131,8 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_LEGACY_STORAGE = 1005;
     private static final int REQUEST_APU_NSF_SCAN_TREE = 1006;
     private static final int REQUEST_8BIT_MEDIA = 1007;
+    private static final int REQUEST_GRA_IMAGE = 1008;
+    private static final int REQUEST_LPC_LAB_WAV = 1009;
     private static final long RENDER_DELAY_MS = 20;
     private static final long EMULATION_FRAME_NS = 20_000_000L;
     private static final float SB2K_REQUESTED_FRAME_RATE = 50f;
@@ -151,6 +158,8 @@ public final class MainActivity extends Activity {
     private static final String SCREEN_RECORDING_DIR = "screen recording";
     private static final String PRINT_DIR = "Print";
     private static final String EIGHT_BIT_MEDIA_DIR = "8bit-media";
+    private static final String APU_EXPORT_DIR = "WAV";
+    private static final String LPC_LAB_DIR = "LPC Lab";
     private static final long DEBUG_LOG_MAX_BYTES = 4L * 1024L * 1024L;
     private static final long BASIC_LOG_MAX_BYTES = 1024L * 1024L;
     private static final int PRINTER_EVENT_DATA = 1;
@@ -191,15 +200,50 @@ public final class MainActivity extends Activity {
     private static final String APU_CATEGORY_BBK_INDEX = "BBK索引失败";
     private static final String APU_CATEGORY_NSF = "NSF 音乐文件";
     private static final String MEDIA_MIME_AVC = "video/avc";
+    private static final String MEDIA_MIME_AAC = "audio/mp4a-latm";
+    private static final int SCREEN_RECORDING_AUDIO_BIT_RATE = 64_000;
+    private static final int APU_EXPORT_MAX_SECONDS = 180;
+    private static final int APU_EXPORT_MIN_SECONDS = 8;
+    private static final int APU_EXPORT_TRAILING_SILENCE_SECONDS = 4;
     private static final int EIGHT_BIT_VIDEO_FPS = 15;
     private static final int EIGHT_BIT_WORKER_WINDOW_MULTIPLIER = 2;
-    private static final String BBK_DEMO_TEMPLATE_ASSET = "步步高DEMO演示系统.IMG";
+    private static final String[] BBK_DEMO_TEMPLATE_ASSETS = {
+            "bbk-img-pack/步步高Demo演示系统.IMG",
+            "bbk-img-pack/Debug诊断盘2026.IMG"
+    };
+    private static final String BBK_GRA_DEMO_TEMPLATE_ASSET =
+            "8位机课堂-6502与红白机硬核原理解析.IMG";
+    private static final int BBK_GRA_DEMO_FRAME_COUNT = 17;
     private static final int BBK_DEMO_DISK_BYTES = 1440 * 1024;
     private static final int BBK_DEMO_SYSTEM_RESERVE_BYTES = 320 * 1024;
     private static final int BBK_DEMO_CMD_LOAD_ADDR = 0x8000;
     private static final int BBK_DEMO_CMD_MAX_BYTES = 0x7D00;
+    private static final int LPC_LAB_PREVIEW_SAMPLE_RATE = 48000;
+    private static final int LPC_LAB_PREVIEW_MAX_SECONDS = 16;
+    private static final int LPC_LAB_WAV_MAX_SECONDS = 20;
+    private static final String LPC_LAB_KIND_TTS = "TTS";
+    private static final String LPC_LAB_KIND_WAV = "WAV";
+    private static final String LPC_LAB_KIND_RAW = "RAW";
+    private static final String LPC_LAB_D6_PREVIEW_SUFFIX = "-D6预览";
+    private static final String LPC_LAB_TTS_SOURCE_SUFFIX = "-真人原声";
+    private static final String LPC_LAB_WAV_SOURCE_SUFFIX = "-导入原声";
+    private static final String LPC_LAB_RAW_SUFFIX = "-原始声码";
+    private static final String LPC_LAB_TTS_MODEL_DIR =
+            "sherpa-onnx-tts/vits-icefall-zh-aishell3";
     private static final int BBK_DEMO_SCREEN_WIDTH = 256;
     private static final int BBK_DEMO_SCREEN_HEIGHT = 240;
+    private static final int GRA_SCREEN_WIDTH = 256;
+    private static final int GRA_SCREEN_HEIGHT = 240;
+    private static final int GRA_TILE_BYTES = 16;
+    private static final int GRA_TILE_COLUMNS = 32;
+    private static final int GRA_TILE_ROWS = 30;
+    private static final int GRA_HEADER_BYTES = 32;
+    private static final int GRA_ATTRIBUTE_BYTES = 64;
+    private static final int GRA_TILE_DATA_OFFSET = GRA_HEADER_BYTES + GRA_ATTRIBUTE_BYTES;
+    private static final int GRA_PIXEL_BYTES = GRA_TILE_COLUMNS * GRA_TILE_ROWS * GRA_TILE_BYTES;
+    private static final int GRA_PALETTE_OFFSET = 16;
+    private static final int GRA_PALETTE_BYTES = 16;
+    private static final int TOP_BUTTON_PIXEL_LABEL_COLUMNS = 23;
     private static final int BBK_DEMO_TILE_COUNT = 256;
     private static final int BBK_DEMO_NAMETABLE_BYTES = 1024;
     private static final int BBK_DEMO_VISIBLE_TILES = 32 * 30;
@@ -234,7 +278,10 @@ public final class MainActivity extends Activity {
     private static final String LOG_PREFS = "app-logs";
     private static final String LOG_RELEASE_BASIC_ENABLED = "release_basic_log_enabled";
     private static final long AUTH_WINDOW_MS = 30L * 60L * 1000L;
-    private static final long AUTH_LEGACY_1_0_3_WINDOW_MS = 5L * 60L * 1000L;
+    private static final int AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES = 30;
+    private static final int AUTH_GLOBAL_MIN_WINDOW_MINUTES = 1;
+    private static final int AUTH_GLOBAL_MAX_WINDOW_MINUTES = 1440;
+    private static final int AUTH_GLOBAL_FUTURE_SLOT_ACCEPT = 12;
     private static final long AUTH_ROLLBACK_GRACE_MS = 10L * 60L * 1000L;
     private static final long AUTH_NOT_BEFORE_MS = 1780416000000L; // 2026-06-03 00:00 Asia/Shanghai
     private static final int[] AUTH_SECRET_MASKED = {
@@ -244,8 +291,7 @@ public final class MainActivity extends Activity {
             206, 149, 89, 15, 163, 127, 49
     };
     private static final DebugAuthVersion[] DEBUG_AUTH_VERSIONS = {
-            new DebugAuthVersion("V1.0.4", 10004, AUTH_WINDOW_MS, true, true),
-            new DebugAuthVersion("V1.0.3", 10003, AUTH_LEGACY_1_0_3_WINDOW_MS, false, false)
+            new DebugAuthVersion("V1.0.5", 10005, AUTH_WINDOW_MS, true, true)
     };
 
     private static final DeviceProfile BBK_PROFILE = new DeviceProfile(
@@ -309,6 +355,9 @@ public final class MainActivity extends Activity {
     private static final int MODE_GAMEPAD = 0;
     private static final int MODE_KEYBOARD = 1;
     private static final int MODE_MOUSE = 2;
+    private static final int SPECIAL_USAGE_MODE_SWITCH = 0x100;
+    private static final int KEY_TONE_WHITE = 0;
+    private static final int KEY_TONE_GRAY = 1;
 
     private static final int MOUSE_LEFT = 1;
     private static final int MOUSE_RIGHT = 1 << 1;
@@ -331,7 +380,7 @@ public final class MainActivity extends Activity {
                     + "B站： https://b23.tv/aCwsuCc\n"
                     + "特别致谢：钳工\n"
                     + "鸣谢：BaNuI、重庆仔、轻舞飘扬、VB 步步高、富安华科电子、STAR、"
-                    + "汤圆、花生壳、天の邪鬼、惊风";
+                    + "汤圆、花生壳、天の邪鬼、惊风、射手座";
     private static final String PRIVACY_TEXT =
             "权限说明\n"
                     + "本应用用于本地运行6502学生电脑模拟器，不包含付费、内购和广告逻辑，也不会主动上传用户镜像、日志或个人文件。\n\n"
@@ -407,6 +456,8 @@ public final class MainActivity extends Activity {
     private static native String nativeBbkImgMusicLastError();
     private static native String nativeNesNsfRip(String nesPath, String nsfOutputPath);
     private static native String nativeNesNsfLastError();
+    private static native int nativeLpcD6Decode(byte[] hardwareBytes, short[] target,
+                                                int maxSamples, int variant);
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private EmulatorView emulatorView;
@@ -416,14 +467,18 @@ public final class MainActivity extends Activity {
     private DiskSaveButton diskSaveButton;
     private CaptureButton captureButton;
     private PrinterButton printerButton;
-    private TextView currentImageLabel;
+    private ImageStatusPixelView currentImageLabel;
     private ApuPixelStatusView apuPlayerNowLabel;
     private TextView apuPlayerStatusLabel;
     private TextView apuPlayerPlayButton;
     private TextView apuPlayerTimeLabel;
     private ApuWaveformView apuWaveformView;
     private ApuProgressView apuProgressView;
-    private LinearLayout topBar;
+    private ImageView graPreviewImageView;
+    private TextView graStatusView;
+    private LinearLayout graListView;
+    private Bitmap graPreviewBitmap;
+    private ViewGroup topBar;
     private AudioOutput audioOutput;
     private NsfAudioOutput nsfAudioOutput;
     private BbkImgMusicAudioOutput bbkImgMusicAudioOutput;
@@ -462,13 +517,19 @@ public final class MainActivity extends Activity {
     private final HashSet<String> apuExpandedCategories = new HashSet<>();
     private final Object apuNativeProbeLock = new Object();
     private int apuPlaylistIndex = -1;
+    private ApuPlaylistItem currentApuItem;
+    private Thread apuExportThread;
     private int apuMutedChannels;
     private long apuPlaybackStartedAtMs;
     private boolean apuPlaybackClockActive;
+    private volatile boolean apuExportActive;
     private final Runnable apuProgressTicker = this::tickApuPlaybackClock;
+    private final ArrayList<GraEntry> graEntries = new ArrayList<>();
+    private int graSelectedIndex = -1;
     private LinearLayout apuLibraryListView;
     private TextView apuLibraryStatusView;
     private TextView eightBitMediaStatusView;
+    private LinearLayout eightBitMediaListView;
     private ImageView eightBitPreviewImageView;
     private VideoView eightBitPreviewVideoView;
     private TextView eightBitPreviewLabelView;
@@ -477,6 +538,26 @@ public final class MainActivity extends Activity {
     private String eightBitLastOutputKind;
     private volatile boolean eightBitMediaCancel;
     private Thread eightBitMediaThread;
+    private TextView lpcLabStatusView;
+    private EditText lpcLabInputView;
+    private LinearLayout lpcLabOutputListView;
+    private ProgressBar lpcLabProgressBar;
+    private TextView lpcLabProgressLabel;
+    private SeekBar lpcLabPlayerSeekBar;
+    private TextView lpcLabPlayerTimeView;
+    private TextView lpcLabPlayerTitleView;
+    private LpcLabResult lpcLabLastResult;
+    private LpcLabPlaybackItem lpcLabCurrentPlayback;
+    private volatile boolean lpcLabCancel;
+    private Thread lpcLabWorkerThread;
+    private Thread lpcLabPreviewThread;
+    private AudioTrack lpcLabPreviewTrack;
+    private SherpaTtsBridge lpcLabTtsBridge;
+    private HashMap<String, String> lpcLabPinyinLexicon;
+    private int lpcLabPinyinLexiconMaxKeyLength;
+    private volatile int lpcLabPlaybackSamplePosition;
+    private volatile boolean lpcLabPlayerTickerActive;
+    private final Runnable lpcLabPlayerTicker = this::tickLpcLabPlayer;
     private boolean autoMouseSwitchDone;
     private boolean userSelectedInputMode;
     private volatile boolean running;
@@ -719,14 +800,16 @@ public final class MainActivity extends Activity {
         final int frameCount;
         final int delayFrames;
         final int cmdBytes;
+        final int graBytes;
         final String modeLabel;
 
         EightBitDemoDiskResult(File output, int frameCount, int delayFrames,
-                               int cmdBytes, String modeLabel) {
+                               int cmdBytes, int graBytes, String modeLabel) {
             this.output = output;
             this.frameCount = frameCount;
             this.delayFrames = delayFrames;
             this.cmdBytes = cmdBytes;
+            this.graBytes = graBytes;
             this.modeLabel = modeLabel;
         }
     }
@@ -959,16 +1042,23 @@ public final class MainActivity extends Activity {
         void ldyImm(int value) { byteValue(0xA0); byteValue(value); }
         void ldaZp(int addr) { byteValue(0xA5); byteValue(addr); }
         void ldxZp(int addr) { byteValue(0xA6); byteValue(addr); }
+        void ldyZp(int addr) { byteValue(0xA4); byteValue(addr); }
         void staZp(int addr) { byteValue(0x85); byteValue(addr); }
+        void stxZp(int addr) { byteValue(0x86); byteValue(addr); }
+        void styZp(int addr) { byteValue(0x84); byteValue(addr); }
         void incZp(int addr) { byteValue(0xE6); byteValue(addr); }
         void decZp(int addr) { byteValue(0xC6); byteValue(addr); }
         void ldaIndY(int addr) { byteValue(0xB1); byteValue(addr); }
         void ldaAbsXLabel(String label) { byteValue(0xBD); absFixup(label); }
         void staAbs(int addr) { byteValue(0x8D); word(addr); }
         void bitAbs(int addr) { byteValue(0x2C); word(addr); }
+        void jsrAbs(int addr) { byteValue(0x20); word(addr); }
         void jsrLabel(String label) { byteValue(0x20); absFixup(label); }
         void jmpLabel(String label) { byteValue(0x4C); absFixup(label); }
         void cmpImm(int value) { byteValue(0xC9); byteValue(value); }
+        void oraZp(int addr) { byteValue(0x05); byteValue(addr); }
+        void tax() { byteValue(0xAA); }
+        void dey() { byteValue(0x88); }
         void beq(String label) { byteValue(0xF0); relFixup(label); }
         void bne(String label) { byteValue(0xD0); relFixup(label); }
         void bpl(String label) { byteValue(0x10); relFixup(label); }
@@ -983,6 +1073,1066 @@ public final class MainActivity extends Activity {
             this.pos = pos;
             this.label = label;
             this.kind = kind;
+        }
+    }
+
+    private interface LpcLabTask {
+        void run() throws Exception;
+    }
+
+    private static final class LpcLabFiles {
+        final File d6File;
+        final File d6PreviewWavFile;
+        final File sourceWavFile;
+        final File rawD6File;
+        final File rawPreviewWavFile;
+
+        LpcLabFiles(File d6File, File d6PreviewWavFile, File sourceWavFile) {
+            this(d6File, d6PreviewWavFile, sourceWavFile, null, null);
+        }
+
+        LpcLabFiles(File d6File, File d6PreviewWavFile, File sourceWavFile,
+                    File rawD6File, File rawPreviewWavFile) {
+            this.d6File = d6File;
+            this.d6PreviewWavFile = d6PreviewWavFile;
+            this.sourceWavFile = sourceWavFile;
+            this.rawD6File = rawD6File;
+            this.rawPreviewWavFile = rawPreviewWavFile;
+        }
+    }
+
+    private static final class LpcLabOutputGroup {
+        final String key;
+        File d6File;
+        File d6PreviewWavFile;
+        File sourceWavFile;
+        File rawD6File;
+        File rawPreviewWavFile;
+        File imgFile;
+        long lastModified;
+        boolean rawVoice;
+
+        LpcLabOutputGroup(String key) {
+            this.key = key;
+            this.rawVoice = key.contains("-RAW-") || key.contains("-原始声码-");
+        }
+
+        void attach(File file, String kind) {
+            if ("d6".equals(kind)) {
+                d6File = file;
+            } else if ("d6wav".equals(kind)) {
+                d6PreviewWavFile = file;
+            } else if ("sourcewav".equals(kind)) {
+                sourceWavFile = file;
+            } else if ("rawd6".equals(kind)) {
+                rawD6File = file;
+            } else if ("rawwav".equals(kind)) {
+                rawPreviewWavFile = file;
+            } else if ("img".equals(kind)) {
+                imgFile = file;
+            }
+            if (file != null) {
+                lastModified = Math.max(lastModified, file.lastModified());
+            }
+        }
+    }
+
+    private static final class LpcLabResult {
+        final String sourceName;
+        final byte[] logicalBytes;
+        final byte[] hardwareBytes;
+        final int frameCount;
+        final String line1;
+        final String line2;
+        short[] previewPcm;
+        String sourceKind;
+        byte[] sourceWavBytes;
+        float[] sourceFloatSamples;
+        int sourceSampleRate;
+
+        LpcLabResult(String sourceName, byte[] logicalBytes, byte[] hardwareBytes,
+                     int frameCount, String line1, String line2) {
+            this.sourceName = sourceName;
+            this.logicalBytes = logicalBytes;
+            this.hardwareBytes = hardwareBytes;
+            this.frameCount = frameCount;
+            this.line1 = line1;
+            this.line2 = line2;
+            this.sourceKind = LPC_LAB_KIND_RAW;
+        }
+    }
+
+    private static final class SherpaTtsAudio {
+        final float[] samples;
+        final int sampleRate;
+
+        SherpaTtsAudio(float[] samples, int sampleRate) {
+            this.samples = samples;
+            this.sampleRate = sampleRate;
+        }
+    }
+
+    private static final class LpcLabPcm {
+        final short[] samples;
+        final int sampleRate;
+
+        LpcLabPcm(short[] samples, int sampleRate) {
+            this.samples = samples;
+            this.sampleRate = sampleRate;
+        }
+    }
+
+    private static final class LpcLabPlaybackItem {
+        final String title;
+        final short[] samples;
+        final int sampleRate;
+
+        LpcLabPlaybackItem(String title, short[] samples, int sampleRate) {
+            this.title = title;
+            this.samples = samples;
+            this.sampleRate = sampleRate;
+        }
+
+        int durationMs() {
+            if (samples == null || sampleRate <= 0) return 0;
+            return (int) Math.max(0L, (long) samples.length * 1000L / sampleRate);
+        }
+    }
+
+    private static final class SherpaTtsBridge {
+        private Object tts;
+        private Class<?> generationConfigClass;
+        private java.lang.reflect.Method generateWithConfigMethod;
+        private java.lang.reflect.Method getSamplesMethod;
+        private java.lang.reflect.Method getSampleRateMethod;
+
+        synchronized SherpaTtsAudio synthesize(AssetManager assetManager, String text,
+                                               int speakerId, float speed) throws Exception {
+            try {
+                ensureLoaded(assetManager);
+                Object generationConfig = generationConfigClass.getConstructor().newInstance();
+                setFloat(generationConfig, "setSilenceScale", 0.12f);
+                setFloat(generationConfig, "setSpeed", speed);
+                setInt(generationConfig, "setSid", Math.max(0, speakerId));
+                Object audio = generateWithConfigMethod.invoke(tts, text, generationConfig);
+                if (audio == null) {
+                    throw new IllegalStateException("sherpa-onnx 没有返回音频。");
+                }
+                float[] samples = (float[]) getSamplesMethod.invoke(audio);
+                int sampleRate = (Integer) getSampleRateMethod.invoke(audio);
+                if (samples == null || samples.length == 0 || sampleRate <= 0) {
+                    throw new IllegalStateException("sherpa-onnx 返回了空音频。");
+                }
+                return new SherpaTtsAudio(samples, sampleRate);
+            } catch (Throwable t) {
+                if (t instanceof Exception && !(t instanceof java.lang.reflect.InvocationTargetException)) {
+                    throw (Exception) t;
+                }
+                Throwable cause = t instanceof java.lang.reflect.InvocationTargetException
+                        && ((java.lang.reflect.InvocationTargetException) t).getCause() != null
+                        ? ((java.lang.reflect.InvocationTargetException) t).getCause() : t;
+                throw new IllegalStateException("sherpa-onnx TTS 初始化或合成失败："
+                        + throwableMessage(cause), cause);
+            }
+        }
+
+        synchronized void release() {
+            Object oldTts = tts;
+            tts = null;
+            if (oldTts == null) return;
+            try {
+                oldTts.getClass().getMethod("release").invoke(oldTts);
+            } catch (Exception ignored) {
+            }
+        }
+
+        private void ensureLoaded(AssetManager assetManager) throws Exception {
+            if (tts != null) return;
+            Class<?> vitsClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig");
+            Object vits = vitsClass.getConstructor().newInstance();
+            setString(vits, "setModel", LPC_LAB_TTS_MODEL_DIR + "/model.onnx");
+            setString(vits, "setLexicon", LPC_LAB_TTS_MODEL_DIR + "/lexicon.txt");
+            setString(vits, "setTokens", LPC_LAB_TTS_MODEL_DIR + "/tokens.txt");
+            setFloat(vits, "setNoiseScale", 0.667f);
+            setFloat(vits, "setNoiseScaleW", 0.8f);
+            setFloat(vits, "setLengthScale", 1.0f);
+
+            Class<?> modelClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsModelConfig");
+            Object model = modelClass.getConstructor().newInstance();
+            modelClass.getMethod("setVits", vitsClass).invoke(model, vits);
+            setInt(model, "setNumThreads", 2);
+            setBoolean(model, "setDebug", false);
+            setString(model, "setProvider", "cpu");
+
+            Class<?> configClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTtsConfig");
+            Object config = configClass.getConstructor().newInstance();
+            configClass.getMethod("setModel", modelClass).invoke(config, model);
+            setString(config, "setRuleFars", LPC_LAB_TTS_MODEL_DIR + "/rule.far");
+            setInt(config, "setMaxNumSentences", 2);
+            setFloat(config, "setSilenceScale", 0.12f);
+
+            Class<?> offlineTtsClass = Class.forName("com.k2fsa.sherpa.onnx.OfflineTts");
+            generationConfigClass = Class.forName("com.k2fsa.sherpa.onnx.GenerationConfig");
+            Class<?> generatedAudioClass = Class.forName("com.k2fsa.sherpa.onnx.GeneratedAudio");
+            generateWithConfigMethod = offlineTtsClass.getMethod("generateWithConfig",
+                    String.class, generationConfigClass);
+            getSamplesMethod = generatedAudioClass.getMethod("getSamples");
+            getSampleRateMethod = generatedAudioClass.getMethod("getSampleRate");
+            tts = offlineTtsClass.getConstructor(AssetManager.class, configClass)
+                    .newInstance(assetManager, config);
+        }
+
+        private static void setString(Object target, String method, String value) throws Exception {
+            target.getClass().getMethod(method, String.class).invoke(target, value);
+        }
+
+        private static void setInt(Object target, String method, int value) throws Exception {
+            target.getClass().getMethod(method, int.class).invoke(target, value);
+        }
+
+        private static void setFloat(Object target, String method, float value) throws Exception {
+            target.getClass().getMethod(method, float.class).invoke(target, value);
+        }
+
+        private static void setBoolean(Object target, String method, boolean value) throws Exception {
+            target.getClass().getMethod(method, boolean.class).invoke(target, value);
+        }
+
+        private static String throwableMessage(Throwable t) {
+            if (t == null) return "unknown";
+            String message = t.getMessage();
+            return message == null || message.isEmpty() ? t.toString() : message;
+        }
+    }
+
+    private static final class LpcLabCodec {
+        private static final int SAMPLE_RATE = 10000;
+        private static final int FRAME_SAMPLES = 200;
+        private static final int LPC_ORDER = 10;
+        private static final int[] PITCH_TABLE = {
+                0x0000, 0x0100, 0x0104, 0x0108, 0x0110, 0x0114, 0x0118, 0x011C,
+                0x0124, 0x0128, 0x012C, 0x0134, 0x0138, 0x0140, 0x0144, 0x014C,
+                0x0150, 0x0158, 0x015C, 0x0164, 0x016C, 0x0170, 0x0178, 0x0180,
+                0x0184, 0x018C, 0x0194, 0x019C, 0x01A4, 0x01AC, 0x01B4, 0x01BC,
+                0x01C4, 0x01CC, 0x01D4, 0x01DC, 0x01E4, 0x01F0, 0x01F8, 0x0200,
+                0x020C, 0x0214, 0x021C, 0x0228, 0x0230, 0x023C, 0x0248, 0x0250,
+                0x025C, 0x0268, 0x0274, 0x0280, 0x028C, 0x0298, 0x02A4, 0x02B0,
+                0x02BC, 0x02C8, 0x02D4, 0x02E4, 0x02F0, 0x0300, 0x030C, 0x031C,
+                0x0328, 0x0338, 0x0348, 0x0358, 0x0368, 0x0378, 0x0388, 0x0398,
+                0x03A8, 0x03BC, 0x03CC, 0x03DC, 0x03F0, 0x0404, 0x0414, 0x0428,
+                0x043C, 0x0450, 0x0464, 0x0478, 0x0490, 0x04A4, 0x04BC, 0x04D0,
+                0x04E8, 0x0500, 0x0514, 0x052C, 0x0548, 0x0560, 0x0578, 0x0594,
+                0x05AC, 0x05C8, 0x05E4, 0x0600, 0x061C, 0x0638, 0x0654, 0x0674,
+                0x0690, 0x06B0, 0x06D0, 0x06F0, 0x0710, 0x0734, 0x0754, 0x0778,
+                0x079C, 0x07C0, 0x07E4, 0x0808, 0x082C, 0x0854, 0x087C, 0x08A4,
+                0x08CC, 0x08F8, 0x0920, 0x094C, 0x0978, 0x09A4, 0x09D0, 0x0A00
+        };
+        private static final int[][] K_TABLES_Q15 = {
+                {
+                        0x8100, 0x8240, 0x8340, 0x8480, 0x85C0, 0x8700, 0x8840, 0x89C0,
+                        0x8B40, 0x8CC0, 0x8E40, 0x9000, 0x91C0, 0x9380, 0x9580, 0x9740,
+                        0x9980, 0x9B80, 0x9D80, 0x9FC0, 0xA200, 0xA440, 0xA6C0, 0xA940,
+                        0xAB80, 0xAE00, 0xB0C0, 0xB380, 0xB640, 0xB900, 0xBC00, 0xBF40,
+                        0xC240, 0xC580, 0xC8C0, 0xCC40, 0xCFC0, 0xD380, 0xD780, 0xDB40,
+                        0xDF40, 0xE380, 0xE7C0, 0xEC00, 0xF040, 0xF4C0, 0xF9C0, 0xFEC0,
+                        0x0440, 0x09C0, 0x0F40, 0x1580, 0x1C80, 0x2380, 0x2AC0, 0x3280,
+                        0x3A80, 0x42C0, 0x4B80, 0x5400, 0x5C40, 0x6500, 0x6E00, 0x7880
+                },
+                {
+                        0x8A00, 0x9800, 0xA3C0, 0xADC0, 0xB480, 0xBA80, 0xC000, 0xC500,
+                        0xC9C0, 0xCE40, 0xD2C0, 0xD6C0, 0xDAC0, 0xDE80, 0xE200, 0xE5C0,
+                        0xE940, 0xECC0, 0xF000, 0xF340, 0xF680, 0xF9C0, 0xFD00, 0x0000,
+                        0x0340, 0x0640, 0x0940, 0x0C40, 0x0F40, 0x1280, 0x1580, 0x1880,
+                        0x1B80, 0x1E80, 0x2180, 0x24C0, 0x27C0, 0x2AC0, 0x2DC0, 0x30C0,
+                        0x3400, 0x3700, 0x3A40, 0x3D00, 0x4000, 0x4300, 0x4600, 0x4900,
+                        0x4C00, 0x4F40, 0x5240, 0x5540, 0x5840, 0x5B40, 0x5E00, 0x6100,
+                        0x63C0, 0x6680, 0x6940, 0x6C00, 0x6F00, 0x7200, 0x7640, 0x7C00
+                },
+                {
+                        0x8B00, 0x9A00, 0xA200, 0xA900, 0xAF00, 0xB500, 0xBB00, 0xC000,
+                        0xC500, 0xCA00, 0xCF00, 0xD400, 0xD900, 0xDE00, 0xE200, 0xE700,
+                        0xEC00, 0xF100, 0xF600, 0xFB00, 0x0100, 0x0700, 0x0D00, 0x1400,
+                        0x1A00, 0x2200, 0x2900, 0x3200, 0x3B00, 0x4500, 0x5300, 0x6D00
+                },
+                {
+                        0x9400, 0xB000, 0xC200, 0xCB00, 0xD300, 0xD900, 0xDF00, 0xE500,
+                        0xEA00, 0xEF00, 0xF400, 0xF900, 0xFE00, 0x0300, 0x0700, 0x0C00,
+                        0x1100, 0x1500, 0x1A00, 0x1F00, 0x2400, 0x2900, 0x2E00, 0x3300,
+                        0x3800, 0x3E00, 0x4400, 0x4B00, 0x5300, 0x5A00, 0x6400, 0x7400
+                },
+                {0xA300, 0xC500, 0xD400, 0xE000, 0xEA00, 0xF300, 0xFC00, 0x0400,
+                        0x0C00, 0x1500, 0x1E00, 0x2700, 0x3100, 0x3D00, 0x4C00, 0x6600},
+                {0xAA00, 0xD700, 0xE700, 0xF200, 0xFC00, 0x0500, 0x0D00, 0x1400,
+                        0x1C00, 0x2400, 0x2D00, 0x3600, 0x4000, 0x4A00, 0x5500, 0x6A00},
+                {0xA300, 0xC800, 0xD700, 0xE300, 0xED00, 0xF500, 0xFD00, 0x0500,
+                        0x0D00, 0x1400, 0x1D00, 0x2600, 0x3100, 0x3C00, 0x4B00, 0x6700},
+                {0xC500, 0xE400, 0xF600, 0x0500, 0x1400, 0x2700, 0x3E00, 0x5800},
+                {0xB900, 0xDC00, 0xEC00, 0xF900, 0x0400, 0x1000, 0x1F00, 0x4500},
+                {0xC300, 0xE600, 0xF300, 0xFD00, 0x0600, 0x1100, 0x1E00, 0x4300}
+        };
+        private static final String[] INITIALS = {
+                "zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l",
+                "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w"
+        };
+
+        static LpcLabResult synthesizeText(String text) throws Exception {
+            return synthesizePinyinText(text, normalizeText(text));
+        }
+
+        static LpcLabResult synthesizePinyinText(String text, String pinyin) throws Exception {
+            ArrayList<LpcFrame> frames = new ArrayList<>();
+            String[] tokens = pinyin.split("[^a-zv1-5]+");
+            for (String token : tokens) {
+                if (token == null || token.isEmpty()) continue;
+                PinyinParts parts = splitPinyin(token);
+                ArrayList<Unit> units = new ArrayList<>();
+                addInitialUnits(units, parts.initial);
+                addFinalUnits(units, parts.initial, parts.finalPart);
+                appendUnits(frames, units, parts.tone);
+                int pause = parts.tone == 5 ? 1 : 2;
+                for (int i = 0; i < pause; i++) frames.add(LpcFrame.silent());
+            }
+            if (frames.isEmpty()) {
+                for (int i = 0; i < 10; i++) frames.add(LpcFrame.silent());
+            }
+            byte[] logical = streamFromFrames(frames);
+            String[] lines = asciiLines(text, pinyin);
+            return new LpcLabResult(text, logical, hardwareBytes(logical),
+                    frames.size(), lines[0], lines[1]);
+        }
+
+        static LpcLabResult encodeWavToResult(String name, byte[] wav) throws Exception {
+            WavPcm pcm = readPcm16Wav(wav);
+            EncodedLpcStream encoded = encodePcmToLogicalStream(pcm);
+            String safe = safeAscii(name).toUpperCase(Locale.US);
+            String line2 = safe.length() > 28 ? safe.substring(0, 28) : safe;
+            return new LpcLabResult(name, encoded.logicalBytes, hardwareBytes(encoded.logicalBytes),
+                    encoded.frameCount, "WAV TO BBK D6", line2);
+        }
+
+        static LpcLabResult encodeFloatPcmToResult(String name, float[] inputSamples,
+                                                   int sampleRate) throws Exception {
+            if (inputSamples == null || inputSamples.length == 0 || sampleRate <= 0) {
+                throw new IllegalStateException("TTS 没有生成有效 PCM。");
+            }
+            int maxFrames = Math.min(inputSamples.length, sampleRate * LPC_LAB_WAV_MAX_SECONDS);
+            double[] mono = new double[maxFrames];
+            for (int i = 0; i < maxFrames; i++) {
+                mono[i] = Math.max(-1.0, Math.min(1.0, inputSamples[i]));
+            }
+            mono = normalizeTtsPcmForLpc(mono);
+            EncodedLpcStream encoded = encodePcmToLogicalStream(new WavPcm(sampleRate, mono));
+            String[] lines = asciiLines(name, "SHERPA ONNX TTS");
+            return new LpcLabResult(name, encoded.logicalBytes, hardwareBytes(encoded.logicalBytes),
+                    encoded.frameCount, lines[0], lines[1]);
+        }
+
+        static LpcLabPcm decodeWavForPreview(byte[] wav) throws Exception {
+            WavPcm pcm = readPcm16Wav(wav);
+            short[] samples = new short[pcm.samples.length];
+            for (int i = 0; i < pcm.samples.length; i++) {
+                double v = Math.max(-1.0, Math.min(1.0, pcm.samples[i]));
+                samples[i] = (short) Math.round(v * 32767.0);
+            }
+            return new LpcLabPcm(samples, pcm.sampleRate);
+        }
+
+        private static double[] normalizeTtsPcmForLpc(double[] input) {
+            if (input == null || input.length == 0) return input;
+            double mean = 0.0;
+            for (double v : input) mean += v;
+            mean /= input.length;
+            double energy = 0.0;
+            for (double v : input) {
+                double centered = v - mean;
+                energy += centered * centered;
+            }
+            double rms = Math.sqrt(energy / Math.max(1, input.length));
+            if (rms < 1.0e-6) return input;
+            double gain = Math.max(1.0, Math.min(6.0, 0.20 / rms));
+            double[] out = new double[input.length];
+            double clipDen = Math.tanh(1.35);
+            for (int i = 0; i < input.length; i++) {
+                double v = (input[i] - mean) * gain;
+                out[i] = Math.tanh(v * 1.35) / clipDen;
+            }
+            return out;
+        }
+
+        private static EncodedLpcStream encodePcmToLogicalStream(WavPcm pcm) {
+            double[] samples = resampleTo10k(pcm);
+            int maxSamples = Math.min(samples.length, SAMPLE_RATE * LPC_LAB_WAV_MAX_SECONDS);
+            int framesCount = Math.max(1, maxSamples / FRAME_SAMPLES);
+            ArrayList<LpcFrame> frames = new ArrayList<>();
+            for (int frame = 0; frame < framesCount; frame++) {
+                frames.add(encodePcmFrame(samples, frame * FRAME_SAMPLES));
+            }
+            smoothPcmEncodedFrames(frames);
+            for (int i = 0; i < 4; i++) frames.add(LpcFrame.silent());
+            return new EncodedLpcStream(streamFromFrames(frames), frames.size());
+        }
+
+        private static void smoothPcmEncodedFrames(ArrayList<LpcFrame> frames) {
+            if (frames == null || frames.size() < 4) return;
+            int i = 1;
+            while (i < frames.size() - 1) {
+                if (!isNoiseFrame(frames.get(i))) {
+                    i++;
+                    continue;
+                }
+                int start = i;
+                while (i < frames.size() && isNoiseFrame(frames.get(i))) i++;
+                int end = i;
+                int length = end - start;
+                LpcFrame prev = start > 0 ? frames.get(start - 1) : null;
+                LpcFrame next = end < frames.size() ? frames.get(end) : null;
+                if (length <= 2 && isVoicedFrame(prev) && isVoicedFrame(next)) {
+                    int energy = Math.max(1, (prev.energy + next.energy) / 2 - 1);
+                    int pitch = prev.pitch > 0 ? prev.pitch : next.pitch;
+                    for (int j = start; j < end; j++) {
+                        frames.set(j, LpcFrame.repeat(energy, pitch));
+                    }
+                } else if (length <= 4 && isVoicedFrame(prev)
+                        && (next == null || isQuietFrame(next))) {
+                    for (int j = start; j < end; j++) {
+                        int pos = j - start;
+                        if (pos == 0) {
+                            frames.set(j, LpcFrame.repeat(Math.max(1, prev.energy - 3),
+                                    prev.pitch));
+                        } else {
+                            frames.set(j, LpcFrame.silent());
+                        }
+                    }
+                }
+            }
+        }
+
+        private static boolean isVoicedFrame(LpcFrame frame) {
+            return frame != null && frame.energy > 0 && frame.energy < 15 && frame.pitch > 0;
+        }
+
+        private static boolean isNoiseFrame(LpcFrame frame) {
+            return frame != null && frame.energy > 0 && frame.energy < 15
+                    && frame.pitch == 0 && frame.energy <= 10;
+        }
+
+        private static boolean isQuietFrame(LpcFrame frame) {
+            return frame == null || frame.energy == 0 || frame.energy <= 2;
+        }
+
+        private static String normalizeText(String text) throws Exception {
+            String trimmed = text == null ? "" : text.trim();
+            String compact = trimmed.replace("，", "").replace(",", "")
+                    .replace("？", "").replace("?", "");
+            if ("我是盖瑞同学你也喜欢步步高么".equals(compact)) {
+                return "wo3 shi4 gai4 rui4 tong2 xue2 ni3 ye3 xi3 huan1 bu4 bu4 gao1 ma1";
+            }
+            String ascii = trimmed.toLowerCase(Locale.US)
+                    .replace('ü', 'v')
+                    .replaceAll("[^a-zv1-5]+", " ")
+                    .trim();
+            if (ascii.matches(".*[a-zv].*")) {
+                return ascii;
+            }
+            throw new IllegalStateException("当前内置规则还不能给任意中文自动注音。请输入拼音，或用 TTS 导出 WAV 后导入。");
+        }
+
+        private static PinyinParts splitPinyin(String token) throws Exception {
+            token = token.toLowerCase(Locale.US).replace('ü', 'v');
+            int tone = 5;
+            char last = token.charAt(token.length() - 1);
+            if (last >= '1' && last <= '5') {
+                tone = last - '0';
+                token = token.substring(0, token.length() - 1);
+            }
+            String initial = "";
+            String finalPart = token;
+            for (String candidate : INITIALS) {
+                if (token.startsWith(candidate)) {
+                    initial = candidate;
+                    finalPart = token.substring(candidate.length());
+                    break;
+                }
+            }
+            if ("w".equals(initial) && "o".equals(finalPart)) finalPart = "uo";
+            if ("y".equals(initial) && "u".equals(finalPart)) finalPart = "v";
+            if ("y".equals(initial) && "ue".equals(finalPart)) finalPart = "ue";
+            if (("zh".equals(initial) || "ch".equals(initial) || "sh".equals(initial)
+                    || "r".equals(initial) || "z".equals(initial)
+                    || "c".equals(initial) || "s".equals(initial))
+                    && "i".equals(finalPart)) {
+                finalPart = "ih";
+            }
+            if (finalPart.isEmpty()) {
+                throw new IllegalStateException("拼音缺少韵母：" + token);
+            }
+            return new PinyinParts(initial, finalPart, tone);
+        }
+
+        private static void addInitialUnits(ArrayList<Unit> out, String initial) {
+            if (initial == null || initial.isEmpty()) return;
+            switch (initial) {
+                case "b":
+                case "d":
+                    out.add(new Unit("silence", 1, 0, false));
+                    out.add(new Unit("burst", 1, 7, false));
+                    break;
+                case "g":
+                    out.add(new Unit("silence", 1, 0, false));
+                    out.add(new Unit("velar", 1, 7, false));
+                    break;
+                case "p":
+                case "t":
+                    out.add(new Unit("silence", 1, 0, false));
+                    out.add(new Unit("burst", 1, 7, false));
+                    out.add(new Unit("h", 2, 5, false));
+                    break;
+                case "k":
+                    out.add(new Unit("silence", 1, 0, false));
+                    out.add(new Unit("velar", 1, 7, false));
+                    out.add(new Unit("h", 2, 5, false));
+                    break;
+                case "z":
+                    out.add(new Unit("burst", 1, 7, false));
+                    out.add(new Unit("s", 2, 6, false));
+                    break;
+                case "c":
+                    out.add(new Unit("burst", 1, 7, false));
+                    out.add(new Unit("s", 3, 6, false));
+                    break;
+                case "zh":
+                    out.add(new Unit("burst", 1, 7, false));
+                    out.add(new Unit("sh", 2, 6, false));
+                    break;
+                case "ch":
+                    out.add(new Unit("burst", 1, 7, false));
+                    out.add(new Unit("sh", 3, 6, false));
+                    break;
+                case "j":
+                    out.add(new Unit("burst", 1, 7, false));
+                    out.add(new Unit("x", 2, 6, false));
+                    break;
+                case "q":
+                    out.add(new Unit("burst", 1, 7, false));
+                    out.add(new Unit("x", 3, 6, false));
+                    break;
+                case "f":
+                case "h":
+                case "s":
+                case "sh":
+                case "x":
+                    out.add(new Unit(initial, 3, 6, false));
+                    break;
+                case "m":
+                case "n":
+                case "l":
+                case "r":
+                    out.add(new Unit(initial, 2, 6, true));
+                    break;
+                case "y":
+                    out.add(new Unit("i", 2, 6, true));
+                    break;
+                case "w":
+                    out.add(new Unit("u", 2, 6, true));
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        private static void addFinalUnits(ArrayList<Unit> out, String initial, String finalPart) {
+            if ("ih".equals(finalPart)) {
+                out.add(new Unit("ih", 5, 8, true));
+                return;
+            }
+            switch (finalPart) {
+                case "a": out.add(new Unit("a", 6, 8, true)); break;
+                case "o": out.add(new Unit("o", 6, 8, true)); break;
+                case "e": out.add(new Unit("e", 6, 8, true)); break;
+                case "i": out.add(new Unit("i", 6, 8, true)); break;
+                case "u": out.add(new Unit("u", 6, 8, true)); break;
+                case "v":
+                case "ü": out.add(new Unit("v", 6, 8, true)); break;
+                case "ai": out.add(new Unit("a", 3, 8, true)); out.add(new Unit("i", 4, 8, true)); break;
+                case "ei": out.add(new Unit("e", 3, 8, true)); out.add(new Unit("i", 4, 8, true)); break;
+                case "ao": out.add(new Unit("a", 3, 8, true)); out.add(new Unit("o", 4, 8, true)); break;
+                case "ou": out.add(new Unit("o", 3, 8, true)); out.add(new Unit("u", 4, 8, true)); break;
+                case "an": out.add(new Unit("a", 5, 8, true)); out.add(new Unit("n", 3, 8, true)); break;
+                case "en": out.add(new Unit("e", 5, 8, true)); out.add(new Unit("n", 3, 8, true)); break;
+                case "ang": out.add(new Unit("a", 5, 8, true)); out.add(new Unit("ng", 4, 8, true)); break;
+                case "eng": out.add(new Unit("e", 5, 8, true)); out.add(new Unit("ng", 4, 8, true)); break;
+                case "ong": out.add(new Unit("o", 4, 8, true)); out.add(new Unit("ng", 4, 8, true)); break;
+                case "er": out.add(new Unit("e", 3, 8, true)); out.add(new Unit("r", 4, 7, true)); break;
+                case "ia": out.add(new Unit("i", 2, 8, true)); out.add(new Unit("a", 5, 8, true)); break;
+                case "ian": out.add(new Unit("i", 2, 8, true)); out.add(new Unit("a", 4, 8, true)); out.add(new Unit("n", 3, 8, true)); break;
+                case "iang": out.add(new Unit("i", 2, 8, true)); out.add(new Unit("a", 4, 8, true)); out.add(new Unit("ng", 4, 8, true)); break;
+                case "iao": out.add(new Unit("i", 2, 8, true)); out.add(new Unit("a", 3, 8, true)); out.add(new Unit("o", 4, 8, true)); break;
+                case "ie": out.add(new Unit("i", 2, 8, true)); out.add(new Unit("e", 5, 8, true)); break;
+                case "in": out.add(new Unit("i", 5, 8, true)); out.add(new Unit("n", 3, 8, true)); break;
+                case "ing": out.add(new Unit("i", 5, 8, true)); out.add(new Unit("ng", 4, 8, true)); break;
+                case "iong": out.add(new Unit("i", 2, 8, true)); out.add(new Unit("o", 3, 8, true)); out.add(new Unit("ng", 4, 8, true)); break;
+                case "iu": out.add(new Unit("i", 3, 8, true)); out.add(new Unit("u", 4, 8, true)); break;
+                case "ua": out.add(new Unit("u", 2, 8, true)); out.add(new Unit("a", 5, 8, true)); break;
+                case "uai": out.add(new Unit("u", 2, 8, true)); out.add(new Unit("a", 3, 8, true)); out.add(new Unit("i", 4, 8, true)); break;
+                case "uan": out.add(new Unit("u", 2, 8, true)); out.add(new Unit("a", 4, 8, true)); out.add(new Unit("n", 3, 8, true)); break;
+                case "uang": out.add(new Unit("u", 2, 8, true)); out.add(new Unit("a", 4, 8, true)); out.add(new Unit("ng", 4, 8, true)); break;
+                case "ue": out.add(new Unit("v", 2, 8, true)); out.add(new Unit("e", 5, 8, true)); break;
+                case "ui": out.add(new Unit("u", 2, 8, true)); out.add(new Unit("e", 2, 8, true)); out.add(new Unit("i", 4, 8, true)); break;
+                case "un": out.add(new Unit("u", 4, 8, true)); out.add(new Unit("n", 3, 8, true)); break;
+                case "uo": out.add(new Unit("u", 2, 8, true)); out.add(new Unit("o", 5, 8, true)); break;
+                default: out.add(new Unit("a", 5, 8, true)); break;
+            }
+        }
+
+        private static void appendUnits(ArrayList<LpcFrame> frames, ArrayList<Unit> units, int tone) {
+            int voicedTotal = 0;
+            for (Unit unit : units) if (unit.voiced) voicedTotal += unit.count;
+            int voicedIndex = 0;
+            String previous = null;
+            for (Unit unit : units) {
+                for (int i = 0; i < unit.count; i++) {
+                    if ("silence".equals(unit.formant) || unit.energy <= 0) {
+                        frames.add(LpcFrame.silent());
+                        previous = null;
+                        continue;
+                    }
+                    double pitch = unit.voiced ? tonePitchHz(tone, voicedIndex, voicedTotal) : 0.0;
+                    if (unit.voiced) voicedIndex++;
+                    if (unit.formant.equals(previous) && i > 0) {
+                        frames.add(LpcFrame.repeat(unit.energy, pitchIndexForHz(pitch)));
+                    } else {
+                        frames.add(LpcFrame.full(unit.energy, pitchIndexForHz(pitch), coeffs(unit.formant)));
+                        previous = unit.formant;
+                    }
+                }
+            }
+        }
+
+        private static LpcFrame encodePcmFrame(double[] samples, int offset) {
+            double[] frame = new double[FRAME_SAMPLES];
+            double energySum = 0.0;
+            int zeroCross = 0;
+            double prev = 0.0;
+            for (int i = 0; i < FRAME_SAMPLES; i++) {
+                int index = offset + i;
+                double sample = index < samples.length ? samples[index] : 0.0;
+                sample = sample - 0.92 * prev;
+                prev = index < samples.length ? samples[index] : 0.0;
+                double window = 0.54 - 0.46 * Math.cos(2.0 * Math.PI * i / (FRAME_SAMPLES - 1));
+                frame[i] = sample * window;
+                energySum += frame[i] * frame[i];
+                if (i > 0 && ((frame[i - 1] < 0 && frame[i] >= 0)
+                        || (frame[i - 1] >= 0 && frame[i] < 0))) {
+                    zeroCross++;
+                }
+            }
+            double rms = Math.sqrt(energySum / FRAME_SAMPLES);
+            if (rms < 0.0025) return LpcFrame.silent();
+            PitchGuess pitch = estimatePitch(samples, offset);
+            boolean voiced = pitch.correlation > 0.28 && zeroCross < 48;
+            int energy = Math.max(1, Math.min(14,
+                    1 + (int) Math.round(Math.log10(1.0 + rms * 120.0) * 8.5)));
+            int[] k = quantizeReflectionCoefficients(frame);
+            return LpcFrame.full(energy, voiced ? pitchIndexForLag(pitch.lag) : 0, k);
+        }
+
+        private static PitchGuess estimatePitch(double[] samples, int offset) {
+            int bestLag = 64;
+            double best = 0.0;
+            double baseEnergy = 0.0;
+            for (int i = 0; i < FRAME_SAMPLES; i++) {
+                double v = offset + i < samples.length ? samples[offset + i] : 0.0;
+                baseEnergy += v * v;
+            }
+            if (baseEnergy <= 1.0e-9) return new PitchGuess(bestLag, 0.0);
+            for (int lag = 25; lag <= 140; lag++) {
+                double corr = 0.0;
+                double lagEnergy = 0.0;
+                for (int i = 0; i < FRAME_SAMPLES - lag; i++) {
+                    double a = offset + i < samples.length ? samples[offset + i] : 0.0;
+                    double b = offset + i + lag < samples.length ? samples[offset + i + lag] : 0.0;
+                    corr += a * b;
+                    lagEnergy += b * b;
+                }
+                double norm = corr / Math.sqrt(Math.max(1.0e-12, baseEnergy * lagEnergy));
+                if (norm > best) {
+                    best = norm;
+                    bestLag = lag;
+                }
+            }
+            return new PitchGuess(bestLag, best);
+        }
+
+        private static int[] quantizeReflectionCoefficients(double[] frame) {
+            double[] r = new double[LPC_ORDER + 1];
+            for (int lag = 0; lag <= LPC_ORDER; lag++) {
+                double sum = 0.0;
+                for (int i = 0; i < FRAME_SAMPLES - lag; i++) {
+                    sum += frame[i] * frame[i + lag];
+                }
+                r[lag] = sum;
+            }
+            if (r[0] <= 1.0e-9) return coeffs("a");
+            double[] a = new double[LPC_ORDER + 1];
+            double[] reflection = new double[LPC_ORDER];
+            double error = r[0];
+            for (int order = 1; order <= LPC_ORDER; order++) {
+                double acc = r[order];
+                for (int i = 1; i < order; i++) {
+                    acc += a[i] * r[order - i];
+                }
+                double k = -acc / Math.max(1.0e-12, error);
+                k = Math.max(-0.96, Math.min(0.96, k));
+                reflection[order - 1] = k;
+                double[] next = Arrays.copyOf(a, a.length);
+                next[order] = k;
+                for (int i = 1; i < order; i++) {
+                    next[i] = a[i] + k * a[order - i];
+                }
+                a = next;
+                error *= Math.max(0.02, 1.0 - k * k);
+            }
+            int[] out = new int[LPC_ORDER];
+            for (int i = 0; i < LPC_ORDER; i++) {
+                out[i] = nearestKIndex(K_TABLES_Q15[i], reflection[i]);
+            }
+            return out;
+        }
+
+        private static int nearestKIndex(int[] table, double target) {
+            int targetQ15 = (int) Math.round(Math.max(-0.98, Math.min(0.98, target)) * 32768.0);
+            int best = 0;
+            int bestDiff = Integer.MAX_VALUE;
+            for (int i = 0; i < table.length; i++) {
+                int value = table[i];
+                if ((value & 0x8000) != 0) value -= 0x10000;
+                int diff = Math.abs(value - targetQ15);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    best = i;
+                }
+            }
+            return best;
+        }
+
+        private static WavPcm readPcm16Wav(byte[] data) throws Exception {
+            if (data.length < 44 || !chunk(data, 0, "RIFF") || !chunk(data, 8, "WAVE")) {
+                throw new IllegalStateException("请选择 PCM 16-bit WAV。");
+            }
+            int offset = 12;
+            int channels = 0;
+            int sampleRate = 0;
+            int bits = 0;
+            int dataOffset = -1;
+            int dataSize = 0;
+            while (offset + 8 <= data.length) {
+                String id = new String(data, offset, 4, StandardCharsets.US_ASCII);
+                int size = le32(data, offset + 4);
+                int payload = offset + 8;
+                if (payload + size > data.length) break;
+                if ("fmt ".equals(id)) {
+                    int format = le16(data, payload);
+                    channels = le16(data, payload + 2);
+                    sampleRate = le32(data, payload + 4);
+                    bits = le16(data, payload + 14);
+                    if (format != 1 || bits != 16 || channels < 1 || channels > 2) {
+                        throw new IllegalStateException("只支持 PCM 16-bit mono/stereo WAV。");
+                    }
+                } else if ("data".equals(id)) {
+                    dataOffset = payload;
+                    dataSize = size;
+                    break;
+                }
+                offset = payload + size + (size & 1);
+            }
+            if (sampleRate <= 0 || dataOffset < 0) {
+                throw new IllegalStateException("WAV 缺少 fmt/data 块。");
+            }
+            int frameBytes = channels * 2;
+            int maxFrames = Math.min(dataSize / frameBytes, sampleRate * LPC_LAB_WAV_MAX_SECONDS);
+            double[] mono = new double[maxFrames];
+            for (int i = 0; i < maxFrames; i++) {
+                int pos = dataOffset + i * frameBytes;
+                int left = (short) le16(data, pos);
+                int sample = left;
+                if (channels == 2) {
+                    int right = (short) le16(data, pos + 2);
+                    sample = (left + right) / 2;
+                }
+                mono[i] = sample / 32768.0;
+            }
+            return new WavPcm(sampleRate, mono);
+        }
+
+        private static double[] resampleTo10k(WavPcm pcm) {
+            if (pcm.sampleRate == SAMPLE_RATE) return pcm.samples;
+            int outCount = Math.max(1, (int) ((long) pcm.samples.length * SAMPLE_RATE / pcm.sampleRate));
+            double[] out = new double[outCount];
+            for (int i = 0; i < outCount; i++) {
+                double sourcePos = (double) i * pcm.sampleRate / SAMPLE_RATE;
+                int base = (int) sourcePos;
+                double frac = sourcePos - base;
+                double a = base < pcm.samples.length ? pcm.samples[base] : 0.0;
+                double b = base + 1 < pcm.samples.length ? pcm.samples[base + 1] : a;
+                out[i] = a + (b - a) * frac;
+            }
+            return out;
+        }
+
+        private static byte[] streamFromFrames(ArrayList<LpcFrame> frames) {
+            BitWriter writer = new BitWriter();
+            writer.put(0x6B, 8);
+            for (LpcFrame frame : frames) {
+                writer.put(frame.energy, 4);
+                if (frame.energy == 0 || frame.energy == 15) continue;
+                writer.put(frame.repeat, 1);
+                writer.put(frame.pitch, 7);
+                if (frame.repeat != 0) continue;
+                writer.put(frame.k[0], 6);
+                writer.put(frame.k[1], 6);
+                writer.put(frame.k[2], 5);
+                writer.put(frame.k[3], 5);
+                if (frame.pitch != 0) {
+                    writer.put(frame.k[4], 4);
+                    writer.put(frame.k[5], 4);
+                    writer.put(frame.k[6], 4);
+                    writer.put(frame.k[7], 3);
+                    writer.put(frame.k[8], 3);
+                    writer.put(frame.k[9], 3);
+                }
+            }
+            writer.put(15, 4);
+            return writer.toByteArray();
+        }
+
+        private static byte[] hardwareBytes(byte[] logical) {
+            byte[] out = new byte[logical.length];
+            for (int i = 0; i < logical.length; i++) {
+                out[i] = (byte) bitReverse(logical[i] & 0xFF);
+            }
+            return out;
+        }
+
+        private static int bitReverse(int value) {
+            value = ((value >> 4) | (value << 4)) & 0xFF;
+            value = ((value & 0xCC) >> 2) | ((value & 0x33) << 2);
+            value = ((value & 0xAA) >> 1) | ((value & 0x55) << 1);
+            return value & 0xFF;
+        }
+
+        private static int pitchIndexForHz(double hz) {
+            if (hz <= 0.0) return 0;
+            double target = (SAMPLE_RATE / hz) * 16.0;
+            return nearestPitchIndex(target);
+        }
+
+        private static int pitchIndexForLag(int lag) {
+            return nearestPitchIndex(lag * 16.0);
+        }
+
+        private static int nearestPitchIndex(double target) {
+            int best = 1;
+            double diff = Double.MAX_VALUE;
+            for (int i = 1; i < PITCH_TABLE.length; i++) {
+                double next = Math.abs(PITCH_TABLE[i] - target);
+                if (next < diff) {
+                    diff = next;
+                    best = i;
+                }
+            }
+            return best;
+        }
+
+        private static double tonePitchHz(int tone, int index, int total) {
+            double pos = total <= 1 ? 0.0 : (double) index / (total - 1);
+            if (tone == 1) return 188.0;
+            if (tone == 2) return 145.0 + 58.0 * pos;
+            if (tone == 3) {
+                if (pos < 0.55) return 155.0 - 35.0 * (pos / 0.55);
+                return 120.0 + 42.0 * ((pos - 0.55) / 0.45);
+            }
+            if (tone == 4) return 215.0 - 78.0 * pos;
+            return 155.0;
+        }
+
+        private static int[] coeffs(String name) {
+            switch (name) {
+                case "a": return new int[]{49, 25, 20, 21, 11, 7, 6, 4, 6, 7};
+                case "burst": return new int[]{63, 63, 31, 27, 13, 11, 11, 5, 6, 4};
+                case "e": return new int[]{31, 22, 21, 16, 8, 5, 6, 3, 6, 7};
+                case "f": return new int[]{63, 61, 30, 19, 9, 8, 8, 5, 6, 5};
+                case "h": return new int[]{63, 30, 18, 19, 9, 7, 8, 4, 6, 5};
+                case "i": return new int[]{60, 44, 19, 6, 1, 1, 5, 4, 7, 7};
+                case "ih": return new int[]{48, 20, 15, 7, 4, 4, 7, 4, 6, 7};
+                case "l": return new int[]{31, 12, 19, 17, 7, 4, 5, 3, 6, 7};
+                case "m": return new int[]{4, 44, 22, 17, 5, 5, 5, 3, 5, 7};
+                case "n": return new int[]{10, 18, 22, 15, 7, 4, 6, 3, 6, 7};
+                case "ng": return new int[]{4, 34, 23, 17, 6, 4, 5, 3, 5, 7};
+                case "o": return new int[]{13, 33, 27, 24, 9, 3, 4, 3, 6, 7};
+                case "r": return new int[]{23, 42, 15, 8, 6, 6, 8, 3, 5, 7};
+                case "s": return new int[]{63, 63, 31, 31, 15, 15, 15, 7, 7, 5};
+                case "sh": return new int[]{63, 62, 31, 26, 13, 12, 12, 6, 6, 5};
+                case "u": return new int[]{5, 52, 24, 14, 7, 3, 6, 3, 6, 7};
+                case "v": return new int[]{42, 17, 15, 8, 4, 4, 7, 4, 6, 7};
+                case "velar": return new int[]{63, 49, 22, 16, 8, 7, 8, 4, 6, 5};
+                case "x": return new int[]{63, 63, 31, 30, 15, 13, 14, 7, 7, 5};
+                default: return new int[]{49, 25, 20, 21, 11, 7, 6, 4, 6, 7};
+            }
+        }
+
+        private static String[] asciiLines(String source, String pinyin) {
+            String compact = source == null ? "" : source.replace("，", "").replace(",", "")
+                    .replace("？", "").replace("?", "").trim();
+            if ("我是盖瑞同学你也喜欢步步高么".equals(compact)) {
+                return new String[]{"WO SHI GAI RUI TONG XUE", "NI YE XI HUAN BBK MA"};
+            }
+            String line = safeAscii(pinyin).toUpperCase(Locale.US);
+            if (line.length() <= 28) return new String[]{line, "BBK LPC D6"};
+            return new String[]{line.substring(0, 28),
+                    line.substring(28, Math.min(line.length(), 56)).trim()};
+        }
+
+        private static String safeAscii(String text) {
+            String raw = text == null ? "" : text;
+            StringBuilder out = new StringBuilder();
+            for (int i = 0; i < raw.length() && out.length() < 56; i++) {
+                char ch = raw.charAt(i);
+                if (ch >= 32 && ch <= 126) {
+                    out.append(ch);
+                } else if (Character.isWhitespace(ch)) {
+                    out.append(' ');
+                }
+            }
+            String result = out.toString().replaceAll("\\s+", " ").trim();
+            return result.isEmpty() ? "LPC LAB" : result;
+        }
+
+        private static boolean chunk(byte[] data, int offset, String text) {
+            if (offset + text.length() > data.length) return false;
+            for (int i = 0; i < text.length(); i++) {
+                if (data[offset + i] != (byte) text.charAt(i)) return false;
+            }
+            return true;
+        }
+
+        private static int le16(byte[] data, int offset) {
+            return (data[offset] & 0xFF) | ((data[offset + 1] & 0xFF) << 8);
+        }
+
+        private static int le32(byte[] data, int offset) {
+            return (data[offset] & 0xFF)
+                    | ((data[offset + 1] & 0xFF) << 8)
+                    | ((data[offset + 2] & 0xFF) << 16)
+                    | ((data[offset + 3] & 0xFF) << 24);
+        }
+
+        private static final class Unit {
+            final String formant;
+            final int count;
+            final int energy;
+            final boolean voiced;
+
+            Unit(String formant, int count, int energy, boolean voiced) {
+                this.formant = formant;
+                this.count = count;
+                this.energy = energy;
+                this.voiced = voiced;
+            }
+        }
+
+        private static final class PinyinParts {
+            final String initial;
+            final String finalPart;
+            final int tone;
+
+            PinyinParts(String initial, String finalPart, int tone) {
+                this.initial = initial;
+                this.finalPart = finalPart;
+                this.tone = tone;
+            }
+        }
+
+        private static final class PitchGuess {
+            final int lag;
+            final double correlation;
+
+            PitchGuess(int lag, double correlation) {
+                this.lag = lag;
+                this.correlation = correlation;
+            }
+        }
+
+        private static final class WavPcm {
+            final int sampleRate;
+            final double[] samples;
+
+            WavPcm(int sampleRate, double[] samples) {
+                this.sampleRate = sampleRate;
+                this.samples = samples;
+            }
+        }
+
+        private static final class EncodedLpcStream {
+            final byte[] logicalBytes;
+            final int frameCount;
+
+            EncodedLpcStream(byte[] logicalBytes, int frameCount) {
+                this.logicalBytes = logicalBytes;
+                this.frameCount = frameCount;
+            }
+        }
+
+        private static final class LpcFrame {
+            final int energy;
+            final int repeat;
+            final int pitch;
+            final int[] k;
+
+            LpcFrame(int energy, int repeat, int pitch, int[] k) {
+                this.energy = Math.max(0, Math.min(15, energy));
+                this.repeat = repeat;
+                this.pitch = Math.max(0, Math.min(127, pitch));
+                this.k = k == null ? new int[LPC_ORDER] : Arrays.copyOf(k, LPC_ORDER);
+            }
+
+            static LpcFrame silent() {
+                return new LpcFrame(0, 0, 0, null);
+            }
+
+            static LpcFrame repeat(int energy, int pitch) {
+                return new LpcFrame(energy, 1, pitch, null);
+            }
+
+            static LpcFrame full(int energy, int pitch, int[] coeffs) {
+                return new LpcFrame(energy, 0, pitch, coeffs);
+            }
+        }
+
+        private static final class BitWriter {
+            private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+            private int current;
+            private int count;
+
+            void put(int value, int bits) {
+                for (int bit = bits - 1; bit >= 0; bit--) {
+                    current = (current << 1) | ((value >> bit) & 1);
+                    count++;
+                    if (count == 8) {
+                        out.write(current & 0xFF);
+                        current = 0;
+                        count = 0;
+                    }
+                }
+            }
+
+            byte[] toByteArray() {
+                if (count > 0) {
+                    out.write((current << (8 - count)) & 0xFF);
+                    current = 0;
+                    count = 0;
+                }
+                return out.toByteArray();
+            }
         }
     }
 
@@ -1207,6 +2357,16 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final class GraEntry {
+        final String name;
+        final byte[] data;
+
+        GraEntry(String name, byte[] data) {
+            this.name = name;
+            this.data = data;
+        }
+    }
+
     private static final class Fat12Layout {
         final int bytesPerSector;
         final int sectorsPerCluster;
@@ -1300,12 +2460,14 @@ public final class MainActivity extends Activity {
 
             if (nativeIsLoaded()) {
                 emulatorView.refreshFromNative();
-                diskLedView.setActive(nativeDiskAccess());
+                boolean diskAccess = diskLedView.setActive(nativeDiskAccess());
+                setCurrentImageLoading(currentDevice.machine == MACHINE_BBK && diskAccess);
                 diskSaveButton.setDirty(nativeDiskDirty());
                 autoSwitchToMouseModeIfRequested();
                 pollVirtualPrinter();
             } else {
                 diskLedView.setActive(false);
+                setCurrentImageLoading(false);
                 diskSaveButton.setDirty(false);
             }
             handler.postDelayed(this, RENDER_DELAY_MS);
@@ -1331,7 +2493,8 @@ public final class MainActivity extends Activity {
                 emulatorView.refreshFromNative(true);
                 long now = SystemClock.uptimeMillis();
                 if (now >= nextSb2kIndicatorMs) {
-                    diskLedView.setActive(nativeDiskAccess());
+                    boolean diskAccess = diskLedView.setActive(nativeDiskAccess());
+                    setCurrentImageLoading(currentDevice.machine == MACHINE_BBK && diskAccess);
                     diskSaveButton.setDirty(nativeDiskDirty());
                     nextSb2kIndicatorMs = now + 100;
                 }
@@ -1339,6 +2502,7 @@ public final class MainActivity extends Activity {
                 pollVirtualPrinter();
             } else {
                 diskLedView.setActive(false);
+                setCurrentImageLoading(false);
                 diskSaveButton.setDirty(false);
                 nextSb2kIndicatorMs = 0;
             }
@@ -1556,18 +2720,28 @@ public final class MainActivity extends Activity {
         footer.addView(links, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(38)));
 
-        RetroLcdTextView version = makeRetroLcdText("V" + getAppVersionName(),
-                0xFF8EA7A0, 8, false, Gravity.CENTER, false);
-        version.setAlpha(0.28f);
+        RetroLcdGlyphTextView version = makeHomeFooterGlyphText("V" + getAppVersionName(),
+                0xFF8EA7A0);
+        version.setAlpha(0.68f);
         footer.addView(version, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(14)));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(16)));
 
-        RetroLcdTextView author = makeRetroLcdText("Gary.Lee",
-                0xFF4AE283, 8, false, Gravity.CENTER, false);
-        author.setAlpha(0.22f);
+        RetroLcdGlyphTextView author = makeHomeFooterGlyphText("GARY LEE",
+                0xFF4AE283);
+        author.setAlpha(0.58f);
         footer.addView(author, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(16)));
         return footer;
+    }
+
+    private RetroLcdGlyphTextView makeHomeFooterGlyphText(String text, int color) {
+        RetroLcdGlyphTextView view = new RetroLcdGlyphTextView(this);
+        view.setText(text);
+        view.setPixelTextColor(color);
+        view.setCellDp(isLandscapeMode() ? 1.55f : 1.75f);
+        view.setGravity(Gravity.CENTER);
+        view.setPadding(0, 0, 0, 0);
+        return view;
     }
 
     private RetroLcdTextView makeRetroFooterButton(String text) {
@@ -1641,11 +2815,11 @@ public final class MainActivity extends Activity {
         content.addView(hint, hintParams);
 
         TextView device = new TextView(this);
-        device.setText("机器码：" + releaseDeviceCode());
+        device.setText("机器码：" + releaseNumericDeviceCode());
         styleRetroTextView(device, 0xFF8EA7A0, 12, false);
         device.setGravity(Gravity.CENTER);
         device.setPadding(0, dp(8), 0, dp(8));
-        device.setOnClickListener(v -> copyToClipboard("机器码", releaseDeviceCode()));
+        device.setOnClickListener(v -> copyToClipboard("机器码", releaseNumericDeviceCode()));
         content.addView(device, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -1710,7 +2884,7 @@ public final class MainActivity extends Activity {
         }
         long now = System.currentTimeMillis();
         long elapsed = SystemClock.elapsedRealtime();
-        if (matchesPermanentReleaseDeviceAuthCode(code, releaseDeviceCode(), BuildConfig.VERSION_CODE)) {
+        if (matchesAnyPermanentReleaseDeviceAuthCode(code, BuildConfig.VERSION_CODE)) {
             if (!storeReleaseLicense(now, elapsed)) {
                 appendBasicLog("授权失败: 保存授权状态失败");
                 return new ReleaseAuthResult(false, "授权保存失败，请重试。");
@@ -1747,15 +2921,17 @@ public final class MainActivity extends Activity {
     }
 
     private String generateReleaseAuthCode(boolean deviceBound, long wallTimeMs) {
-        return generateReleaseAuthCode(deviceBound, wallTimeMs, releaseDeviceCode());
+        return generateReleaseAuthCode(deviceBound, wallTimeMs, releaseNumericDeviceCode());
     }
 
     private String generateReleaseAuthCode(boolean deviceBound, long wallTimeMs, String deviceCode) {
         if (deviceBound) {
             return generatePermanentReleaseDeviceAuthCode(deviceCode, BuildConfig.VERSION_CODE);
         }
-        long slot = Math.max(0L, wallTimeMs / AUTH_WINDOW_MS);
-        return generateReleaseAuthCodeForSlot(deviceBound, slot, deviceCode);
+        long slot = Math.max(0L,
+                wallTimeMs / authWindowMsForMinutes(AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES));
+        return generateWindowedGlobalReleaseAuthCodeForSlot(
+                slot, AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES, BuildConfig.VERSION_CODE);
     }
 
     private String generateReleaseAuthCode(boolean deviceBound, long wallTimeMs,
@@ -1763,35 +2939,18 @@ public final class MainActivity extends Activity {
         if (deviceBound && version != null && version.devicePermanent) {
             return generatePermanentReleaseDeviceAuthCode(deviceCode, version.versionCode);
         }
-        long windowMs = version == null ? AUTH_WINDOW_MS : version.windowMs;
-        long slot = Math.max(0L, wallTimeMs / windowMs);
         int versionCode = version == null ? BuildConfig.VERSION_CODE : version.versionCode;
-        return generateReleaseAuthCodeForSlot(deviceBound, slot, deviceCode, versionCode);
+        long slot = Math.max(0L,
+                wallTimeMs / authWindowMsForMinutes(AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES));
+        return generateWindowedGlobalReleaseAuthCodeForSlot(
+                slot, AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES, versionCode);
     }
 
     private boolean matchesReleaseAuthCode(String code, boolean deviceBound, long wallTimeMs) {
         if (deviceBound) {
-            return matchesPermanentReleaseDeviceAuthCode(code, releaseDeviceCode(), BuildConfig.VERSION_CODE);
+            return matchesAnyPermanentReleaseDeviceAuthCode(code, BuildConfig.VERSION_CODE);
         }
-        long slot = Math.max(0L, wallTimeMs / AUTH_WINDOW_MS);
-        return code.equals(generateReleaseAuthCodeForSlot(deviceBound, slot, releaseDeviceCode()))
-                || code.equals(generateReleaseAuthCodeForSlot(deviceBound, slot + 1L, releaseDeviceCode()));
-    }
-
-    private String generateReleaseAuthCodeForSlot(boolean deviceBound, long slot, String deviceCode) {
-        return generateReleaseAuthCodeForSlot(deviceBound, slot, deviceCode, BuildConfig.VERSION_CODE);
-    }
-
-    private String generateReleaseAuthCodeForSlot(boolean deviceBound, long slot,
-                                                  String deviceCode, int versionCode) {
-        String scope = deviceBound ? "device" : "global";
-        String normalizedDevice = normalizeReleaseDeviceCode(deviceCode);
-        if (normalizedDevice.isEmpty()) normalizedDevice = releaseDeviceCode();
-        String material = "BBK-AUTH|v1|" + scope + "|"
-                + (deviceBound ? normalizedDevice : "ANY") + "|"
-                + slot + "|" + getPackageName() + "|" + versionCode;
-        byte[] mac = hmacSha256(releaseAuthSecret(), material.getBytes(StandardCharsets.UTF_8));
-        return releaseAuthCodeFromMac(mac);
+        return matchesWindowedGlobalReleaseAuthCode(code, wallTimeMs);
     }
 
     private boolean matchesPermanentReleaseDeviceAuthCode(String code, String deviceCode,
@@ -1799,13 +2958,50 @@ public final class MainActivity extends Activity {
         return code.equals(generatePermanentReleaseDeviceAuthCode(deviceCode, versionCode));
     }
 
+    private boolean matchesAnyPermanentReleaseDeviceAuthCode(String code, int versionCode) {
+        return matchesPermanentReleaseDeviceAuthCode(code, releaseNumericDeviceCode(), versionCode)
+                || matchesPermanentReleaseDeviceAuthCode(code, releaseDeviceCode(), versionCode);
+    }
+
     private String generatePermanentReleaseDeviceAuthCode(String deviceCode, int versionCode) {
         String normalizedDevice = normalizeReleaseDeviceCode(deviceCode);
-        if (normalizedDevice.isEmpty()) normalizedDevice = releaseDeviceCode();
+        if (normalizedDevice.isEmpty()) normalizedDevice = releaseNumericDeviceCode();
         String material = "BBK-AUTH|v2|device-permanent|"
                 + normalizedDevice + "|" + getPackageName() + "|" + versionCode;
         byte[] mac = hmacSha256(releaseAuthSecret(), material.getBytes(StandardCharsets.UTF_8));
         return releaseAuthCodeFromMac(mac);
+    }
+
+    private boolean matchesWindowedGlobalReleaseAuthCode(String code, long wallTimeMs) {
+        for (int minutes = AUTH_GLOBAL_MIN_WINDOW_MINUTES;
+             minutes <= AUTH_GLOBAL_MAX_WINDOW_MINUTES; minutes++) {
+            long slot = Math.max(0L, wallTimeMs / authWindowMsForMinutes(minutes));
+            for (int delta = 0; delta <= AUTH_GLOBAL_FUTURE_SLOT_ACCEPT; delta++) {
+                if (code.equals(generateWindowedGlobalReleaseAuthCodeForSlot(
+                        slot + delta, minutes, BuildConfig.VERSION_CODE))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String generateWindowedGlobalReleaseAuthCodeForSlot(long slot, int windowMinutes,
+                                                                int versionCode) {
+        int minutes = clampAuthWindowMinutes(windowMinutes);
+        String material = "BBK-AUTH|v3|global-window|ANY|"
+                + slot + "|" + minutes + "|" + getPackageName() + "|" + versionCode;
+        byte[] mac = hmacSha256(releaseAuthSecret(), material.getBytes(StandardCharsets.UTF_8));
+        return releaseAuthCodeFromMac(mac);
+    }
+
+    private long authWindowMsForMinutes(int minutes) {
+        return (long) clampAuthWindowMinutes(minutes) * 60L * 1000L;
+    }
+
+    private int clampAuthWindowMinutes(int minutes) {
+        return Math.max(AUTH_GLOBAL_MIN_WINDOW_MINUTES,
+                Math.min(AUTH_GLOBAL_MAX_WINDOW_MINUTES, minutes));
     }
 
     private String releaseAuthCodeFromMac(byte[] mac) {
@@ -1859,9 +3055,11 @@ public final class MainActivity extends Activity {
             String encoded = authPrefs().getString(AUTH_LICENSE_BLOB, "");
             if (encoded == null || encoded.isEmpty()) return false;
             JSONObject object = new JSONObject(decryptReleaseAuthText(encoded));
+            String storedDevice = object.optString("device");
             return object.optBoolean("authorized")
                     && getPackageName().equals(object.optString("package"))
-                    && releaseDeviceCode().equals(object.optString("device"))
+                    && (releaseNumericDeviceCode().equals(storedDevice)
+                    || releaseDeviceCode().equals(storedDevice))
                     && releaseSignatureDigest().equals(object.optString("signature"));
         } catch (Exception e) {
             return false;
@@ -1873,7 +3071,7 @@ public final class MainActivity extends Activity {
             JSONObject object = new JSONObject();
             object.put("authorized", true);
             object.put("package", getPackageName());
-            object.put("device", releaseDeviceCode());
+            object.put("device", releaseNumericDeviceCode());
             object.put("signature", releaseSignatureDigest());
             object.put("created", wallTimeMs);
             authPrefs().edit()
@@ -1980,6 +3178,20 @@ public final class MainActivity extends Activity {
         return code.toUpperCase(Locale.US).replaceAll("(.{4})(?=.)", "$1-");
     }
 
+    private String releaseNumericDeviceCode() {
+        String androidId = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID);
+        String hash = sha256("NUMERIC|" + getPackageName() + "|"
+                + (androidId == null ? "unknown" : androidId));
+        long value = 0L;
+        for (int i = 0; i < Math.min(15, hash.length()); i++) {
+            int digit = Character.digit(hash.charAt(i), 16);
+            if (digit < 0) continue;
+            value = ((value << 4) | digit) & 0x7FFFFFFFFFFFFFFFL;
+        }
+        String code = String.format(Locale.US, "%012d", value % 1_000_000_000_000L);
+        return code.replaceAll("(.{4})(?=.)", "$1-");
+    }
+
     private String releaseSignatureDigest() {
         try {
             PackageInfo info = getPackageManager().getPackageInfo(
@@ -2028,7 +3240,9 @@ public final class MainActivity extends Activity {
     }
 
     private void stopToolsRuntime() {
+        stopApuExportThread();
         cancelEightBitMediaTask();
+        stopLpcLabRuntime();
         stopApuPlaybackClock();
         if (apuWaveformView != null) {
             apuWaveformView.setActive(false);
@@ -2039,6 +3253,7 @@ public final class MainActivity extends Activity {
         stopBbkImgMusicAudioOutput();
         nativeBbkImgMusicStop();
         nativeBbkImgMusicRelease();
+        clearGraPreviewBitmap();
     }
 
     private void showTools() {
@@ -2093,20 +3308,1555 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         addDiskSectionHeader(list, "功能", "Tools Home", 0xFF4AE283);
-        addDiskActionRow(list, "APU Player",
+        addToolsHomeActionRow(list, "APU Player",
                 "独立 6502/APU · 真实四通道波形",
                 0xFFE8FFF1,
                 this::showApuPlayer);
-        addDiskActionRow(list, "8bit 影像工坊",
+        addToolsHomeActionRow(list, "LPC Lab",
+                "BBK 真人语音 D6 · 文本/WAV/测试镜像",
+                0xFFE8FFF1,
+                this::showLpcLab);
+        addToolsHomeActionRow(list, "8bit 影像工坊",
                 "图片/视频转 BBK 画幅 · RGB332 抖动",
                 0xFFE8FFF1,
                 this::showEightBitMediaWorkshop);
+        addToolsHomeActionRow(list, "GRA 图片浏览器",
+                "读取 BBK IMG 内的 *.GRA 画面",
+                0xFFE8FFF1,
+                this::showGraBrowser);
 
         setContentView(shell, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         applyRequestedFrameRate(shell, 0f);
         applyToolsSafeAreaInsets(root);
+    }
+
+    private void showLpcLab() {
+        prepareToolsMode();
+        apuPlayerUiActive = false;
+        boolean landscape = isLandscapeMode();
+
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(0xFF05080A);
+        shell.addView(new HomeMatrixRainView(this), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), landscape ? dp(18) : dp(34), dp(18), dp(16));
+        shell.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(top, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
+
+        TextView back = makeToolChromeButton("<");
+        back.setOnClickListener(v -> {
+            stopLpcLabRuntime();
+            showTools();
+        });
+        top.addView(back, new LinearLayout.LayoutParams(dp(74), dp(38)));
+
+        TextView title = new TextView(this);
+        title.setText("LPC Lab");
+        title.setTextColor(0xFFE8FFF1);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        title.setGravity(Gravity.CENTER);
+        title.setIncludeFontPadding(false);
+        top.addView(title, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+
+        TextView wav = makeToolChromeButton("WAV");
+        wav.setOnClickListener(v -> openLpcLabWavPicker());
+        top.addView(wav, new LinearLayout.LayoutParams(dp(74), dp(38)));
+
+        TextView status = new TextView(this);
+        status.setTextColor(0xFF8EA7A0);
+        status.setTextSize(13);
+        status.setTypeface(Typeface.MONOSPACE);
+        status.setSingleLine(false);
+        status.setLineSpacing(dp(2), 1.08f);
+        status.setPadding(dp(2), dp(12), dp(2), dp(8));
+        lpcLabStatusView = status;
+        root.addView(status, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout progressWrap = new LinearLayout(this);
+        progressWrap.setOrientation(LinearLayout.VERTICAL);
+        progressWrap.setPadding(dp(2), dp(2), dp(2), dp(2));
+        lpcLabProgressLabel = makeDiskRowDetail("0% · READY");
+        progressWrap.addView(lpcLabProgressLabel);
+        ProgressBar progress = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setProgress(0);
+        lpcLabProgressBar = progress;
+        progressWrap.addView(progress, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(8)));
+        root.addView(progressWrap, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        EditText input = new EditText(this);
+        input.setText("我是盖瑞同学，你也喜欢步步高么？");
+        input.setTextColor(0xFFE8FFF1);
+        input.setHintTextColor(0xFF5F716B);
+        input.setTextSize(15);
+        input.setTypeface(Typeface.MONOSPACE);
+        input.setSingleLine(false);
+        input.setMinLines(2);
+        input.setMaxLines(4);
+        input.setGravity(Gravity.TOP | Gravity.START);
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(180)});
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setBackground(makeRetroPanelDrawable(0xDD020805, 0x664AE283, dp(6), dp(1)));
+        lpcLabInputView = input;
+        root.addView(input, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, landscape ? dp(76) : dp(96)));
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams controlsParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+        controlsParams.topMargin = dp(8);
+        root.addView(controls, controlsParams);
+        addMiniActionButton(controls, "TTS生成", this::startLpcLabTextSynthesis);
+        addMiniActionButton(controls, "导入WAV", this::openLpcLabWavPicker);
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(list);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        addDiskSectionHeader(list, "工作流", "", 0xFF4AE283);
+        addDiskEmptyRow(list, "TTS生成：读取上方文本，生成真人语音，并同步输出 D6声码和原始声码。");
+        addDiskEmptyRow(list, "D6声码：把真人语音编码成 BBK LPC/D6，适合试听和生成可启动测试镜像。");
+        addDiskEmptyRow(list, "原始声码：按词典拼音和规则参数生成机械声，用来对比原味 LPC 合成效果。");
+        addDiskSectionHeader(list, "生成记录", "", 0xFFFFC857);
+        LinearLayout outputs = new LinearLayout(this);
+        outputs.setOrientation(LinearLayout.VERTICAL);
+        lpcLabOutputListView = outputs;
+        list.addView(outputs);
+        refreshLpcLabOutputs();
+        addLpcLabPlayer(root);
+
+        updateLpcLabStatus("READY · 内置 sherpa-onnx 中文 TTS · 输出 D6/WAV/IMG。");
+        updateLpcLabProgress(0, "READY");
+
+        setContentView(shell, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        applyRequestedFrameRate(shell, 0f);
+        applyToolsSafeAreaInsets(root);
+    }
+
+    private void addLpcLabPlayer(LinearLayout root) {
+        LinearLayout player = new LinearLayout(this);
+        player.setOrientation(LinearLayout.VERTICAL);
+        player.setPadding(dp(12), dp(8), dp(12), dp(8));
+        player.setBackground(makeRetroPanelDrawable(0xEE020805, 0x554AE283, dp(6), dp(1)));
+
+        TextView title = makeDiskRowDetail("播放器 · 尚未选择试听内容");
+        title.setTextColor(0xFFBFEED1);
+        lpcLabPlayerTitleView = title;
+        player.addView(title);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView play = makeToolChromeButton("播放");
+        play.setOnClickListener(v -> playCurrentLpcLabSelection());
+        row.addView(play, new LinearLayout.LayoutParams(dp(58), dp(34)));
+        TextView stop = makeToolChromeButton("停止");
+        stop.setOnClickListener(v -> stopLpcLabPreview());
+        LinearLayout.LayoutParams stopParams = new LinearLayout.LayoutParams(dp(58), dp(34));
+        stopParams.leftMargin = dp(6);
+        row.addView(stop, stopParams);
+
+        TextView time = makeDiskRowDetail("00:00 / 00:00");
+        time.setGravity(Gravity.CENTER);
+        lpcLabPlayerTimeView = time;
+        LinearLayout.LayoutParams timeParams = new LinearLayout.LayoutParams(dp(100), dp(34));
+        timeParams.leftMargin = dp(8);
+        row.addView(time, timeParams);
+
+        SeekBar seek = new SeekBar(this);
+        seek.setMax(1000);
+        seek.setProgress(0);
+        seek.setEnabled(false);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) updateLpcLabPlayerTimeFromProgress(progress);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                LpcLabPlaybackItem item = lpcLabCurrentPlayback;
+                if (item == null) return;
+                int sample = lpcLabSampleForProgress(item, seekBar.getProgress());
+                startLpcLabPlayback(item, sample);
+            }
+        });
+        lpcLabPlayerSeekBar = seek;
+        LinearLayout.LayoutParams seekParams = new LinearLayout.LayoutParams(
+                0, dp(34), 1f);
+        seekParams.leftMargin = dp(6);
+        row.addView(seek, seekParams);
+
+        LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(38));
+        rowParams.topMargin = dp(4);
+        player.addView(row, rowParams);
+
+        LinearLayout.LayoutParams playerParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        playerParams.topMargin = dp(8);
+        root.addView(player, playerParams);
+    }
+
+    private void startLpcLabTextSynthesis() {
+        String text = lpcLabInputView == null ? "" : lpcLabInputView.getText().toString().trim();
+        if (text.isEmpty()) {
+            showDialogMessage("LPC Lab", "请输入中文短句或拼音，例如：wo3 shi4 gai4 rui4 tong2 xue2。");
+            return;
+        }
+        runLpcLabWorker("TTS · " + sanitizeLogText(text, 48), () -> {
+            postLpcLabProgress(5, "准备文本");
+            LpcLabResult result = buildLpcLabTextResult(text);
+            postLpcLabProgress(72, "生成原始声码");
+            LpcLabResult rawResult = buildLpcLabRawTextResult(text);
+            postLpcLabProgress(88, "保存文件");
+            LpcLabFiles files = saveLpcLabTtsBundle(result, rawResult, text);
+            postLpcLabProgress(100, "完成");
+            handler.post(() -> {
+                lpcLabLastResult = result;
+                updateLpcLabStatus("DONE · TTS→D6 · " + result.frameCount + " frames · "
+                        + formatByteSize(result.hardwareBytes.length)
+                        + " · " + files.d6File.getName());
+                refreshLpcLabOutputsSoon();
+                showDialogMessage("LPC Lab 生成完成",
+                        "D6：" + files.d6File.getAbsolutePath()
+                                + "\nD6预览：" + files.d6PreviewWavFile.getAbsolutePath()
+                                + "\n真人原声：" + safeFilePath(files.sourceWavFile)
+                                + "\n原始声码：" + safeFilePath(files.rawD6File)
+                                + "\n\n可在生成记录里试听，或点击“生成镜像”创建可启动 IMG。");
+            });
+        });
+    }
+
+    private void startLpcLabRuleSynthesis() {
+        String text = lpcLabInputView == null ? "" : lpcLabInputView.getText().toString().trim();
+        if (text.isEmpty()) {
+            showDialogMessage("LPC Lab", "请输入拼音或内置短句，例如：wo3 shi4 gai4 rui4 tong2 xue2。");
+            return;
+        }
+        runLpcLabWorker("RULE · " + sanitizeLogText(text, 48), () -> {
+            LpcLabResult result = buildLpcLabRuleTextResult(text);
+            LpcLabFiles files = saveLpcLabResult(result, text);
+            handler.post(() -> {
+                lpcLabLastResult = result;
+                updateLpcLabStatus("DONE · 原始声码→D6 · " + result.frameCount + " frames · "
+                        + files.d6File.getName());
+                refreshLpcLabOutputsSoon();
+                showDialogMessage("LPC Lab 原始声码完成",
+                        "D6：" + files.d6File.getAbsolutePath()
+                                + "\nD6预览：" + files.d6PreviewWavFile.getAbsolutePath()
+                                + "\n\n可在生成记录里试听，或点击“生成镜像”创建可启动 IMG。");
+            });
+        });
+    }
+
+    private void openLpcLabWavPicker() {
+        new AlertDialog.Builder(this)
+                .setTitle("导入 WAV")
+                .setMessage("这个入口不依托上方文本框，也不会读取文本内容。\n\n"
+                        + "它只处理你接下来选择的 WAV 文件本身，适合导入已经录制好、或由其他工具生成好的语音。\n\n"
+                        + "当前支持 PCM 16-bit mono/stereo WAV。导入后会保留原始 WAV 供试听对比，同时生成 BBK LPC/D6 声码和 D6 预览。"
+                        + "\n\n需要启动测试盘时，请在生成记录里点击“生成镜像”，镜像会保存到 /sdcard/"
+                        + APP_PUBLIC_ROOT + "/" + USER_CUSTOM_IMAGE_FOLDER + "。")
+                .setPositiveButton("选择WAV", (dialog, which) -> openLpcLabWavPickerDirect())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void openLpcLabWavPickerDirect() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("audio/*");
+        intent.putExtra("android.content.extra.SHOW_ADVANCED", true);
+        try {
+            startActivityForResult(intent, REQUEST_LPC_LAB_WAV);
+        } catch (Exception e) {
+            showDialogMessage("LPC Lab", e.getMessage());
+        }
+    }
+
+    private void handleLpcLabWavSelected(Uri uri) {
+        String name = importedFileName(uri, "voice.wav");
+        runLpcLabWorker("WAV · " + name, () -> {
+            byte[] wav = readUriBytes(uri, 32 * 1024 * 1024, "WAV 音频");
+            LpcLabResult result = LpcLabCodec.encodeWavToResult(name, wav);
+            result.sourceKind = LPC_LAB_KIND_WAV;
+            result.sourceWavBytes = wav;
+            result.previewPcm = decodeLpcLabPreview(result.hardwareBytes);
+            LpcLabFiles files = saveLpcLabResult(result, name);
+            handler.post(() -> {
+                lpcLabLastResult = result;
+                updateLpcLabStatus("DONE · WAV→D6 · " + result.frameCount + " frames · "
+                        + files.d6File.getName());
+                refreshLpcLabOutputsSoon();
+                showDialogMessage("LPC Lab WAV 编码完成",
+                        "D6：" + files.d6File.getAbsolutePath()
+                                + "\nD6预览：" + files.d6PreviewWavFile.getAbsolutePath()
+                                + "\n导入原声：" + safeFilePath(files.sourceWavFile)
+                                + "\n\n可在生成记录里试听，或点击“生成镜像”创建可启动 IMG。");
+            });
+        });
+    }
+
+    private void runLpcLabWorker(String label, LpcLabTask task) {
+        if (lpcLabWorkerThread != null) {
+            showDialogMessage("LPC Lab", "当前任务还在运行，请稍候。");
+            return;
+        }
+        stopLpcLabPreview();
+        lpcLabCancel = false;
+        updateLpcLabStatus("RUN · " + label);
+        updateLpcLabProgress(0, label);
+        lpcLabWorkerThread = new Thread(() -> {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND);
+                task.run();
+            } catch (Exception e) {
+                String message = e.getMessage() == null ? e.toString() : e.getMessage();
+                handler.post(() -> {
+                    updateLpcLabProgress(0, "失败");
+                    updateLpcLabStatus("ERROR · " + sanitizeLogText(message, 120));
+                    showDialogMessage("LPC Lab", message);
+                });
+            } finally {
+                lpcLabWorkerThread = null;
+            }
+        }, "BBKLpcLab");
+        lpcLabWorkerThread.start();
+    }
+
+    private LpcLabResult buildLpcLabTextResult(String text) throws Exception {
+        handler.post(() -> updateLpcLabStatus("RUN · sherpa-onnx 初始化/合成中..."));
+        postLpcLabProgress(15, "加载 TTS 模型");
+        String ttsText = normalizeLpcLabTtsText(text);
+        postLpcLabProgress(35, "合成真人语音");
+        SherpaTtsAudio audio = getLpcLabTtsBridge().synthesize(getAssets(), ttsText, 0, 1.0f);
+        postLpcLabProgress(62, "编码优化 D6");
+        LpcLabResult result = LpcLabCodec.encodeFloatPcmToResult(text,
+                audio.samples, audio.sampleRate);
+        result.sourceKind = LPC_LAB_KIND_TTS;
+        result.sourceFloatSamples = audio.samples;
+        result.sourceSampleRate = audio.sampleRate;
+        result.previewPcm = decodeLpcLabPreview(result.hardwareBytes);
+        return result;
+    }
+
+    private LpcLabResult buildLpcLabRawTextResult(String text) throws Exception {
+        String pinyin = lpcLabPinyinFromSherpaLexicon(text);
+        LpcLabResult result = LpcLabCodec.synthesizePinyinText(text, pinyin);
+        result.sourceKind = LPC_LAB_KIND_RAW;
+        result.previewPcm = decodeLpcLabPreview(result.hardwareBytes);
+        return result;
+    }
+
+    private LpcLabResult buildLpcLabRuleTextResult(String text) throws Exception {
+        return buildLpcLabRawTextResult(text);
+    }
+
+    private SherpaTtsBridge getLpcLabTtsBridge() {
+        if (lpcLabTtsBridge == null) {
+            lpcLabTtsBridge = new SherpaTtsBridge();
+        }
+        return lpcLabTtsBridge;
+    }
+
+    private String normalizeLpcLabTtsText(String text) {
+        String out = text == null ? "" : text.trim();
+        out = out.replaceAll("(?i)\\bBBK\\b", "步步高");
+        out = out.replace("盖瑞同学", "盖瑞 同学");
+        out = normalizeLpcLabQuestionParticles(out);
+        out = out.replaceAll("步步高\\s*[吗嘛么](?=\\s*[?？!！。,.，;；:：、]*\\s*$)", "步步高 吗");
+        return out.replaceAll("\\s+", " ").trim();
+    }
+
+    private String normalizeLpcLabQuestionParticles(String text) {
+        if (text == null || text.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(text);
+        for (int i = 0; i < out.length(); i++) {
+            char ch = out.charAt(i);
+            if ((ch == '么' || ch == '嘛' || ch == '吗')
+                    && isSentenceFinalLpcLabQuestionParticle(out, i)) {
+                out.setCharAt(i, '吗');
+            }
+        }
+        return out.toString();
+    }
+
+    private String lpcLabPinyinFromSherpaLexicon(String text) throws Exception {
+        ensureLpcLabPinyinLexicon();
+        String input = normalizeLpcLabTtsText(text);
+        StringBuilder out = new StringBuilder();
+        int i = 0;
+        while (i < input.length()) {
+            char ch = input.charAt(i);
+            if (Character.isWhitespace(ch) || isLpcLabPunctuation(ch)) {
+                appendLpcLabPinyinToken(out, " ");
+                i++;
+                continue;
+            }
+            if (isSentenceFinalLpcLabQuestionParticle(input, i)) {
+                appendLpcLabPinyinToken(out, "ma1");
+                i++;
+                continue;
+            }
+            if (isAsciiLetterOrDigit(ch)) {
+                int start = i;
+                while (i < input.length() && isAsciiLetterOrDigit(input.charAt(i))) i++;
+                String token = input.substring(start, i).toLowerCase(Locale.US);
+                if (token.matches("[a-zv]+[1-5]?")) {
+                    appendLpcLabPinyinToken(out, token);
+                }
+                continue;
+            }
+            String matchPinyin = null;
+            int matchLength = 0;
+            int max = Math.min(lpcLabPinyinLexiconMaxKeyLength, input.length() - i);
+            for (int len = max; len >= 1; len--) {
+                String key = input.substring(i, i + len);
+                matchPinyin = lpcLabPinyinLexicon.get(key);
+                if (matchPinyin != null) {
+                    matchLength = len;
+                    break;
+                }
+            }
+            if (matchPinyin == null) {
+                if (ch == '么' || ch == '吗' || ch == '嘛') {
+                    matchPinyin = "ma1";
+                } else {
+                    matchPinyin = "a5";
+                }
+                matchLength = 1;
+            }
+            appendLpcLabPinyinToken(out, matchPinyin);
+            i += Math.max(1, matchLength);
+        }
+        String result = out.toString().replaceAll("\\s+", " ").trim();
+        return result.isEmpty() ? "a5" : result;
+    }
+
+    private void ensureLpcLabPinyinLexicon() throws Exception {
+        if (lpcLabPinyinLexicon != null) return;
+        HashMap<String, String> map = new HashMap<>();
+        int maxKeyLength = 1;
+        byte[] data = readAssetBytes(LPC_LAB_TTS_MODEL_DIR + "/lexicon.txt");
+        String[] lines = new String(data, StandardCharsets.UTF_8).split("\\r?\\n");
+        for (String line : lines) {
+            String trimmed = line == null ? "" : line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+            String[] parts = trimmed.split("\\s+");
+            if (parts.length < 2) continue;
+            String pinyin = lpcLabPhonemesToPinyin(parts, 1);
+            if (pinyin.isEmpty()) continue;
+            map.put(parts[0], pinyin);
+            maxKeyLength = Math.max(maxKeyLength, parts[0].length());
+        }
+        lpcLabPinyinLexicon = map;
+        map.put("步步高", "bu4 bu4 gao1");
+        map.put("盖瑞", "gai4 rui4");
+        map.put("吗", "ma1");
+        map.put("嘛", "ma1");
+        map.put("么", "ma1");
+        lpcLabPinyinLexiconMaxKeyLength = Math.max(1, Math.min(maxKeyLength, 12));
+    }
+
+    private String lpcLabPhonemesToPinyin(String[] parts, int offset) {
+        StringBuilder out = new StringBuilder();
+        ArrayList<String> syllable = new ArrayList<>();
+        for (int i = offset; i <= parts.length; i++) {
+            String token = i < parts.length ? parts[i] : "#0";
+            if ("#0".equals(token)) {
+                String next = lpcLabSyllableToPinyin(syllable);
+                if (!next.isEmpty()) appendLpcLabPinyinToken(out, next);
+                syllable.clear();
+            } else {
+                syllable.add(token);
+            }
+        }
+        return out.toString().trim();
+    }
+
+    private String lpcLabSyllableToPinyin(ArrayList<String> syllable) {
+        if (syllable == null || syllable.isEmpty()) return "";
+        String initial = "";
+        String fin = "";
+        if (syllable.size() == 1) {
+            fin = syllable.get(0);
+        } else {
+            initial = syllable.get(0);
+            fin = syllable.get(1);
+            if ("^".equals(initial)) initial = "";
+        }
+        if (fin == null || fin.isEmpty()) return "";
+        int tone = 5;
+        char last = fin.charAt(fin.length() - 1);
+        if (last >= '1' && last <= '5') {
+            tone = last - '0';
+            fin = fin.substring(0, fin.length() - 1);
+        }
+        fin = normalizeLpcLabLexiconFinal(fin);
+        return initial + fin + tone;
+    }
+
+    private String normalizeLpcLabLexiconFinal(String fin) {
+        String out = fin == null ? "" : fin.toLowerCase(Locale.US).replace('ü', 'v');
+        if ("ii".equals(out) || "iii".equals(out)) return "i";
+        if ("uei".equals(out)) return "ui";
+        if ("iou".equals(out)) return "iu";
+        if ("uen".equals(out)) return "un";
+        if ("ve".equals(out)) return "ue";
+        if ("van".equals(out)) return "uan";
+        if ("vn".equals(out)) return "un";
+        if ("iong".equals(out)) return "iong";
+        return out;
+    }
+
+    private void appendLpcLabPinyinToken(StringBuilder out, String token) {
+        if (out == null || token == null || token.trim().isEmpty()) return;
+        if (out.length() > 0) out.append(' ');
+        out.append(token.trim());
+    }
+
+    private boolean isLpcLabPunctuation(char ch) {
+        return "，。！？、；：,.!?;:\"'（）()《》<>【】[]_".indexOf(ch) >= 0;
+    }
+
+    private boolean isSentenceFinalLpcLabQuestionParticle(CharSequence text, int index) {
+        if (text == null || index < 0 || index >= text.length()) return false;
+        char ch = text.charAt(index);
+        if (ch != '么' && ch != '吗' && ch != '嘛') return false;
+        if (ch == '么' && index > 0) {
+            char prev = text.charAt(index - 1);
+            if (prev == '什' || prev == '怎' || prev == '这' || prev == '那') return false;
+        }
+        for (int i = index + 1; i < text.length(); i++) {
+            char next = text.charAt(i);
+            if (Character.isWhitespace(next)) continue;
+            if ("?？!！。,.，;；:：、".indexOf(next) >= 0) continue;
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isAsciiLetterOrDigit(char ch) {
+        return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9') || ch == 'v';
+    }
+
+    private short[] decodeLpcLabPreview(byte[] hardwareBytes) throws Exception {
+        short[] pcm = new short[LPC_LAB_PREVIEW_SAMPLE_RATE * LPC_LAB_PREVIEW_MAX_SECONDS];
+        int samples = nativeLpcD6Decode(hardwareBytes, pcm, pcm.length, 0);
+        if (samples <= 0) {
+            throw new IllegalStateException("D6 预览解码失败。");
+        }
+        return Arrays.copyOf(pcm, samples);
+    }
+
+    private LpcLabFiles saveLpcLabResult(LpcLabResult result, String sourceName) throws Exception {
+        File lpcDir = mediaOutputDir(LPC_LAB_DIR);
+        String base = uniqueLpcLabBase(sourceName, result.sourceKind);
+
+        File d6File = uniqueFile(lpcDir, base, ".D6");
+        try (FileOutputStream out = new FileOutputStream(d6File)) {
+            out.write(result.hardwareBytes);
+        }
+
+        File previewWavFile = uniqueFile(lpcDir, base + LPC_LAB_D6_PREVIEW_SUFFIX, ".wav");
+        writePcmWavFile(previewWavFile, LPC_LAB_PREVIEW_SAMPLE_RATE, result.previewPcm);
+
+        File sourceWavFile = null;
+        if (LPC_LAB_KIND_TTS.equals(result.sourceKind)
+                && result.sourceFloatSamples != null
+                && result.sourceFloatSamples.length > 0
+                && result.sourceSampleRate > 0) {
+            sourceWavFile = uniqueFile(lpcDir, base + LPC_LAB_TTS_SOURCE_SUFFIX, ".wav");
+            writeFloatPcmWavFile(sourceWavFile, result.sourceSampleRate, result.sourceFloatSamples);
+        } else if (LPC_LAB_KIND_WAV.equals(result.sourceKind)
+                && result.sourceWavBytes != null
+                && result.sourceWavBytes.length > 0) {
+            sourceWavFile = uniqueFile(lpcDir, base + LPC_LAB_WAV_SOURCE_SUFFIX, ".wav");
+            try (FileOutputStream out = new FileOutputStream(sourceWavFile)) {
+                out.write(result.sourceWavBytes);
+            }
+        }
+
+        return new LpcLabFiles(d6File, previewWavFile, sourceWavFile);
+    }
+
+    private LpcLabFiles saveLpcLabTtsBundle(LpcLabResult result, LpcLabResult rawResult,
+                                            String sourceName) throws Exception {
+        File lpcDir = mediaOutputDir(LPC_LAB_DIR);
+        String base = uniqueLpcLabBase(sourceName, LPC_LAB_KIND_TTS);
+
+        File d6File = uniqueFile(lpcDir, base, ".D6");
+        try (FileOutputStream out = new FileOutputStream(d6File)) {
+            out.write(result.hardwareBytes);
+        }
+
+        File previewWavFile = uniqueFile(lpcDir, base + LPC_LAB_D6_PREVIEW_SUFFIX, ".wav");
+        writePcmWavFile(previewWavFile, LPC_LAB_PREVIEW_SAMPLE_RATE, result.previewPcm);
+
+        File sourceWavFile = null;
+        if (result.sourceFloatSamples != null && result.sourceFloatSamples.length > 0
+                && result.sourceSampleRate > 0) {
+            sourceWavFile = uniqueFile(lpcDir, base + LPC_LAB_TTS_SOURCE_SUFFIX, ".wav");
+            writeFloatPcmWavFile(sourceWavFile, result.sourceSampleRate,
+                    result.sourceFloatSamples);
+        }
+
+        File rawD6File = null;
+        File rawPreviewWavFile = null;
+        if (rawResult != null && rawResult.hardwareBytes != null) {
+            rawD6File = uniqueFile(lpcDir, base + LPC_LAB_RAW_SUFFIX, ".D6");
+            try (FileOutputStream out = new FileOutputStream(rawD6File)) {
+                out.write(rawResult.hardwareBytes);
+            }
+            rawPreviewWavFile = uniqueFile(lpcDir,
+                    base + LPC_LAB_RAW_SUFFIX + LPC_LAB_D6_PREVIEW_SUFFIX, ".wav");
+            writePcmWavFile(rawPreviewWavFile, LPC_LAB_PREVIEW_SAMPLE_RATE,
+                    rawResult.previewPcm);
+        }
+        return new LpcLabFiles(d6File, previewWavFile, sourceWavFile,
+                rawD6File, rawPreviewWavFile);
+    }
+
+    private void writePcmWavFile(File outFile, int sampleRate, short[] samples) throws Exception {
+        try (RandomAccessFile wav = new RandomAccessFile(outFile, "rw")) {
+            wav.setLength(0);
+            writeWavHeader(wav, sampleRate, 0);
+            wav.write(shortsToLittleEndianBytes(samples, samples.length));
+            writeWavHeader(wav, sampleRate, samples.length);
+        }
+    }
+
+    private void writeFloatPcmWavFile(File outFile, int sampleRate, float[] samples) throws Exception {
+        short[] pcm = new short[samples.length];
+        for (int i = 0; i < samples.length; i++) {
+            float v = Math.max(-1f, Math.min(1f, samples[i]));
+            pcm[i] = (short) Math.round(v * 32767f);
+        }
+        writePcmWavFile(outFile, sampleRate, pcm);
+    }
+
+    private String uniqueLpcLabBase(String sourceName, String kind) {
+        String base = sourceName == null ? "lpc" : sourceName;
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) base = base.substring(0, dot);
+        base = base.replaceAll("[^A-Za-z0-9._\\-\\u4e00-\\u9fa5]+", "_");
+        if (base.isEmpty()) base = "lpc";
+        if (base.length() > 36) base = base.substring(0, 36);
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+        String safeKind = kind == null || kind.isEmpty() ? LPC_LAB_KIND_TTS : kind;
+        return stamp + "-" + safeKind + "-" + base;
+    }
+
+    private File uniqueFile(File dir, String base, String ext) {
+        File file = new File(dir, base + ext);
+        int index = 2;
+        while (file.exists()) {
+            file = new File(dir, base + "-" + index + ext);
+            index++;
+        }
+        return file;
+    }
+
+    private void refreshLpcLabOutputs() {
+        if (lpcLabOutputListView == null) return;
+        lpcLabOutputListView.removeAllViews();
+        ArrayList<LpcLabOutputGroup> groups = listLpcLabOutputGroups();
+        if (groups.isEmpty()) {
+            addDiskEmptyRow(lpcLabOutputListView,
+                    "还没有生成记录。点击 TTS生成 后会保存真人原声、D6 和 D6预览。");
+        } else {
+            ArrayList<LpcLabOutputGroup> voiceGroups = new ArrayList<>();
+            ArrayList<LpcLabOutputGroup> rawGroups = new ArrayList<>();
+            for (LpcLabOutputGroup group : groups) {
+                if (group.rawVoice) {
+                    rawGroups.add(group);
+                } else {
+                    voiceGroups.add(group);
+                }
+            }
+            if (!voiceGroups.isEmpty()) {
+                addDiskSectionHeader(lpcLabOutputListView, "真人语音编码",
+                        "原声试听 · D6试听 · 生成镜像", 0xFF4AE283);
+            }
+            for (LpcLabOutputGroup group : voiceGroups) {
+                addLpcLabOutputGroupRow(lpcLabOutputListView, group);
+            }
+            if (!rawGroups.isEmpty()) {
+                addDiskSectionHeader(lpcLabOutputListView, "D6原始声码",
+                        "旧规则参数实验 · 声音更机械", 0xFFFFC857);
+            }
+            for (LpcLabOutputGroup group : rawGroups) {
+                addLpcLabOutputGroupRow(lpcLabOutputListView, group);
+            }
+        }
+    }
+
+    private void refreshLpcLabOutputsSoon() {
+        refreshLpcLabOutputs();
+        handler.postDelayed(this::refreshLpcLabOutputs, 140);
+    }
+
+    private ArrayList<LpcLabOutputGroup> listLpcLabOutputGroups() {
+        HashMap<String, LpcLabOutputGroup> groups = new HashMap<>();
+        collectLpcLabOutputFiles(groups, new File(userImageRoot(), LPC_LAB_DIR), false);
+        collectLpcLabOutputFiles(groups, new File(userImageRoot(), USER_CUSTOM_IMAGE_FOLDER), true);
+        ArrayList<LpcLabOutputGroup> out = new ArrayList<>();
+        for (LpcLabOutputGroup group : groups.values()) {
+            if (group.d6File != null || group.d6PreviewWavFile != null
+                    || group.sourceWavFile != null || group.rawD6File != null
+                    || group.rawPreviewWavFile != null) {
+                out.add(group);
+            }
+        }
+        Collections.sort(out, (a, b) -> Long.compare(b.lastModified, a.lastModified));
+        return out;
+    }
+
+    private void collectLpcLabOutputFiles(HashMap<String, LpcLabOutputGroup> groups,
+                                          File dir, boolean images) {
+        File[] children = dir == null ? null : dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child == null || !child.isFile()) continue;
+            String lower = child.getName().toLowerCase(Locale.US);
+            String kind = null;
+            if (images) {
+                if ((lower.endsWith(".img") || lower.endsWith(".ima"))
+                        && child.getName().contains("LPC")) {
+                    kind = "img";
+                }
+            } else if (lower.endsWith(".d6") || lower.endsWith(".wav")) {
+                if (lower.endsWith(".d6")) {
+                    String stem = child.getName();
+                    int dot = stem.lastIndexOf('.');
+                    if (dot > 0) stem = stem.substring(0, dot);
+                    kind = stem.endsWith(LPC_LAB_RAW_SUFFIX) ? "rawd6" : "d6";
+                } else {
+                    String stem = child.getName();
+                    int dot = stem.lastIndexOf('.');
+                    if (dot > 0) stem = stem.substring(0, dot);
+                    if (stem.endsWith(LPC_LAB_RAW_SUFFIX + LPC_LAB_D6_PREVIEW_SUFFIX)) {
+                        kind = "rawwav";
+                    } else {
+                        kind = (stem.endsWith(LPC_LAB_TTS_SOURCE_SUFFIX)
+                                || stem.endsWith(LPC_LAB_WAV_SOURCE_SUFFIX))
+                                ? "sourcewav" : "d6wav";
+                    }
+                }
+            }
+            if (kind == null) continue;
+            String key = lpcLabOutputGroupKey(child, "img".equals(kind));
+            LpcLabOutputGroup group = groups.get(key);
+            if (group == null) {
+                group = new LpcLabOutputGroup(key);
+                groups.put(key, group);
+            }
+            group.attach(child, kind);
+        }
+    }
+
+    private String lpcLabOutputGroupKey(File file, boolean imageFile) {
+        String name = file == null ? "" : file.getName();
+        int dot = name.lastIndexOf('.');
+        if (dot > 0) name = name.substring(0, dot);
+        if (imageFile) {
+            int marker = name.indexOf("-LPC实验盘");
+            if (marker > 0) name = name.substring(0, marker);
+        }
+        if (name.endsWith(LPC_LAB_D6_PREVIEW_SUFFIX)) {
+            name = name.substring(0, name.length() - LPC_LAB_D6_PREVIEW_SUFFIX.length());
+        }
+        if (name.endsWith(LPC_LAB_RAW_SUFFIX)) {
+            name = name.substring(0, name.length() - LPC_LAB_RAW_SUFFIX.length());
+        } else if (name.endsWith(LPC_LAB_TTS_SOURCE_SUFFIX)) {
+            name = name.substring(0, name.length() - LPC_LAB_TTS_SOURCE_SUFFIX.length());
+        } else if (name.endsWith(LPC_LAB_WAV_SOURCE_SUFFIX)) {
+            name = name.substring(0, name.length() - LPC_LAB_WAV_SOURCE_SUFFIX.length());
+        }
+        return name.isEmpty() ? "LPC Lab" : name;
+    }
+
+    private void addLpcLabOutputGroupRow(LinearLayout parent, LpcLabOutputGroup group) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(18), dp(10), dp(18), dp(10));
+
+        android.widget.HorizontalScrollView titleScroller = new android.widget.HorizontalScrollView(this);
+        titleScroller.setHorizontalScrollBarEnabled(false);
+        titleScroller.setFillViewport(false);
+        TextView title = makeDiskRowTitle(group.key, 0xFFE8FFF1, true);
+        title.setEllipsize(null);
+        title.setHorizontallyScrolling(true);
+        title.setMinWidth(dp(520));
+        titleScroller.addView(title, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView detail = makeDiskRowDetail(lpcLabGroupDetail(group)
+                + " · " + new SimpleDateFormat("MM-dd HH:mm", Locale.US)
+                .format(new Date(group.lastModified)));
+        row.addView(titleScroller, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        row.addView(detail);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(32));
+        actionsParams.topMargin = dp(8);
+        row.addView(actions, actionsParams);
+
+        if (group.sourceWavFile != null && group.sourceWavFile.exists()) {
+            addMiniActionButton(actions,
+                    group.key.contains("-WAV-") ? "试听原声" : "试听真人",
+                    () -> playLpcLabWavFile(group.sourceWavFile));
+        }
+        addMiniActionButton(actions, "试听D6", () -> {
+            if (group.d6File != null && group.d6File.exists()) {
+                playLpcLabD6File(group.d6File);
+            } else {
+                showDialogMessage("LPC Lab", "这条记录缺少 D6 文件，无法试听。");
+            }
+        });
+        if (group.rawD6File != null && group.rawD6File.exists()) {
+            addMiniActionButton(actions, "试听原始", () -> playLpcLabD6File(group.rawD6File));
+        }
+        addMiniActionButton(actions, "生成镜像", () -> generateLpcLabImageForGroup(group));
+        addMiniActionButton(actions, "删除整组", () -> confirmDeleteLpcLabGroup(group));
+        parent.addView(row);
+        addDivider(parent);
+    }
+
+    private String lpcLabGroupDetail(LpcLabOutputGroup group) {
+        ArrayList<String> parts = new ArrayList<>();
+        parts.add(group.d6File == null ? "D6缺失" : "D6 " + formatByteSize(group.d6File.length()));
+        if (group.sourceWavFile != null) {
+            parts.add((group.key.contains("-WAV-") ? "导入原声 " : "真人原声 ")
+                    + formatByteSize(group.sourceWavFile.length()));
+        }
+        parts.add(group.d6PreviewWavFile == null ? "D6预览缺失"
+                : "D6预览 " + formatByteSize(group.d6PreviewWavFile.length()));
+        if (group.rawD6File != null) {
+            parts.add("原始声码 " + formatByteSize(group.rawD6File.length()));
+        }
+        parts.add(group.imgFile == null ? "IMG缺失" : "测试镜像 " + formatByteSize(group.imgFile.length()));
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) out.append(" · ");
+            out.append(parts.get(i));
+        }
+        return out.toString();
+    }
+
+    private String safeFilePath(File file) {
+        return file == null ? "未生成" : file.getAbsolutePath();
+    }
+
+    private void playLpcLabLastPreview() {
+        LpcLabResult result = lpcLabLastResult;
+        if (result == null || result.previewPcm == null || result.previewPcm.length == 0) {
+            showDialogMessage("LPC Lab", "请先生成或导入一段 LPC。");
+            return;
+        }
+        playLpcLabPcm(result.previewPcm, LPC_LAB_PREVIEW_SAMPLE_RATE, "PLAY · last preview");
+    }
+
+    private void playLpcLabD6File(File file) {
+        runLpcLabWorker("PLAY · " + file.getName(), () -> {
+            byte[] data = readSmallFile(file, 512 * 1024);
+            short[] pcm = decodeLpcLabPreview(data);
+            handler.post(() -> playLpcLabPcm(pcm, LPC_LAB_PREVIEW_SAMPLE_RATE,
+                    "PLAY D6 · " + file.getName()));
+        });
+    }
+
+    private void playLpcLabWavFile(File file) {
+        runLpcLabWorker("PLAY WAV · " + file.getName(), () -> {
+            byte[] wav = readSmallFile(file, 32 * 1024 * 1024);
+            LpcLabPcm pcm = LpcLabCodec.decodeWavForPreview(wav);
+            handler.post(() -> playLpcLabPcm(pcm.samples, pcm.sampleRate,
+                    "PLAY WAV · " + file.getName()));
+        });
+    }
+
+    private void playLpcLabPcm(short[] pcm, int sampleRate, String label) {
+        if (pcm == null || pcm.length == 0) return;
+        int safeSampleRate = sampleRate > 0 ? sampleRate : LPC_LAB_PREVIEW_SAMPLE_RATE;
+        LpcLabPlaybackItem item = new LpcLabPlaybackItem(label, pcm, safeSampleRate);
+        lpcLabCurrentPlayback = item;
+        updateLpcLabPlayerUi(item, 0);
+        startLpcLabPlayback(item, 0);
+    }
+
+    private void playCurrentLpcLabSelection() {
+        LpcLabPlaybackItem item = lpcLabCurrentPlayback;
+        if (item == null || item.samples == null || item.samples.length == 0) {
+            showDialogMessage("LPC Lab", "请先在生成记录里选择一段试听内容。");
+            return;
+        }
+        int progress = lpcLabPlayerSeekBar == null ? 0 : lpcLabPlayerSeekBar.getProgress();
+        int startSample = lpcLabSampleForProgress(item, progress);
+        if (startSample >= item.samples.length) startSample = 0;
+        startLpcLabPlayback(item, startSample);
+    }
+
+    private void startLpcLabPlayback(LpcLabPlaybackItem item, int startSample) {
+        if (item == null || item.samples == null || item.samples.length == 0) return;
+        int safeStart = Math.max(0, Math.min(startSample, item.samples.length - 1));
+        stopLpcLabPreview();
+        lpcLabCurrentPlayback = item;
+        lpcLabPlaybackSamplePosition = safeStart;
+        updateLpcLabPlayerUi(item, safeStart);
+        updateLpcLabStatus(item.title);
+        lpcLabPreviewThread = new Thread(() -> {
+            AudioTrack track = null;
+            int offset = safeStart;
+            try {
+                int min = AudioTrack.getMinBufferSize(item.sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT);
+                int bufferBytes = Math.max(min, 4096);
+                track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setSampleRate(item.sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .build())
+                        .setBufferSizeInBytes(bufferBytes)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build();
+                lpcLabPreviewTrack = track;
+                track.play();
+                startLpcLabPlayerTicker();
+                while (!Thread.currentThread().isInterrupted() && offset < item.samples.length) {
+                    int count = Math.min(1024, item.samples.length - offset);
+                    int wrote = track.write(item.samples, offset, count, AudioTrack.WRITE_BLOCKING);
+                    if (wrote <= 0) break;
+                    offset += wrote;
+                    lpcLabPlaybackSamplePosition = offset;
+                }
+            } catch (Exception e) {
+                String message = e.getMessage() == null ? e.toString() : e.getMessage();
+                handler.post(() -> updateLpcLabStatus("PLAY ERROR · "
+                        + sanitizeLogText(message, 100)));
+            } finally {
+                try {
+                    if (track != null) {
+                        track.stop();
+                        track.release();
+                    }
+                } catch (Exception ignored) {
+                }
+                if (lpcLabPreviewTrack == track) lpcLabPreviewTrack = null;
+                lpcLabPreviewThread = null;
+                lpcLabPlaybackSamplePosition = Math.min(offset, item.samples.length);
+                handler.post(() -> updateLpcLabStatus("READY · LPC 预览结束"));
+                handler.post(() -> updateLpcLabPlayerUi(item, lpcLabPlaybackSamplePosition));
+            }
+        }, "BBKLpcLabPreview");
+        lpcLabPreviewThread.start();
+    }
+
+    private void stopLpcLabPreview() {
+        Thread preview = lpcLabPreviewThread;
+        if (preview != null) {
+            preview.interrupt();
+            lpcLabPreviewThread = null;
+        }
+        AudioTrack track = lpcLabPreviewTrack;
+        lpcLabPreviewTrack = null;
+        if (track != null) {
+            try {
+                track.pause();
+                track.flush();
+                track.release();
+            } catch (Exception ignored) {
+            }
+        }
+        lpcLabPlayerTickerActive = false;
+        handler.removeCallbacks(lpcLabPlayerTicker);
+        LpcLabPlaybackItem item = lpcLabCurrentPlayback;
+        if (item != null) updateLpcLabPlayerUi(item, lpcLabPlaybackSamplePosition);
+    }
+
+    private void stopLpcLabRuntime() {
+        lpcLabCancel = true;
+        Thread worker = lpcLabWorkerThread;
+        if (worker != null) {
+            worker.interrupt();
+            lpcLabWorkerThread = null;
+        }
+        stopLpcLabPreview();
+        releaseLpcLabTtsBridgeAsync();
+    }
+
+    private void releaseLpcLabTtsBridgeAsync() {
+        SherpaTtsBridge bridge = lpcLabTtsBridge;
+        lpcLabTtsBridge = null;
+        if (bridge == null) return;
+        new Thread(bridge::release, "BBKSherpaRelease").start();
+    }
+
+    private void confirmDeleteLpcLabFile(File file) {
+        if (file == null) return;
+        new AlertDialog.Builder(this)
+                .setTitle("删除 LPC Lab 文件")
+                .setMessage(file.getName() + "\n\n只删除这个导出文件，不影响其他镜像或历史能力。")
+                .setPositiveButton("删除", (dialog, which) -> {
+                    boolean ok = file.exists() && file.delete();
+                    refreshLpcLabOutputs();
+                    updateLpcLabStatus((ok ? "DELETED · " : "DELETE FAILED · ")
+                            + file.getAbsolutePath());
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void generateLpcLabImageForGroup(LpcLabOutputGroup group) {
+        if (group == null || group.d6File == null || !group.d6File.exists()) {
+            showDialogMessage("LPC Lab", "这条记录缺少 D6 文件，无法生成测试镜像。");
+            refreshLpcLabOutputsSoon();
+            return;
+        }
+        runLpcLabWorker("IMG · " + group.key, () -> {
+            postLpcLabProgress(10, "读取 D6");
+            byte[] d6 = readSmallFile(group.d6File, 512 * 1024);
+            byte[] rawD6 = null;
+            if (group.rawD6File != null && group.rawD6File.exists()) {
+                postLpcLabProgress(24, "读取原始声码");
+                rawD6 = readSmallFile(group.rawD6File, 512 * 1024);
+            }
+            postLpcLabProgress(35, "生成启动程序");
+            String sourceText = lpcLabSourceTextFromGroupKey(group.key);
+            String pinyin = lpcLabPinyinForDemo(sourceText);
+            byte[] cmd = buildLpcLabDemoCmd(d6, rawD6, sourceText, pinyin,
+                    rawD6 != null && rawD6.length > 0 ? "TTS D6 + RAW LPC"
+                            : (group.rawVoice ? "RAW D6" : "TTS TO D6"));
+            if (cmd.length > BBK_DEMO_CMD_MAX_BYTES) {
+                throw new IllegalStateException("LPC 测试程序过大：" + formatByteSize(cmd.length));
+            }
+            postLpcLabProgress(60, "打包 IMG");
+            byte[] template = readBbkDemoTemplateImage();
+            byte[] image = buildBbkDemoFatImage(template, cmd, null);
+            File imgDir = lpcLabUserImgOutputDir();
+            String base = sanitizeLpcLabImageBase(group.key) + "-LPC实验盘";
+            File imgFile = uniqueFile(imgDir, base, ".IMG");
+            postLpcLabProgress(88, "写入文件");
+            try (FileOutputStream out = new FileOutputStream(imgFile)) {
+                out.write(image);
+                out.getFD().sync();
+            }
+            if (!imgFile.exists() || imgFile.length() != image.length) {
+                throw new IllegalStateException("镜像写入校验失败："
+                        + imgFile.getAbsolutePath()
+                        + "\n期望 " + formatByteSize(image.length)
+                        + "，实际 " + (imgFile.exists() ? formatByteSize(imgFile.length()) : "文件不存在"));
+            }
+            scanLpcLabGeneratedImage(imgFile);
+            postLpcLabProgress(100, "镜像完成");
+            handler.post(() -> {
+                updateLpcLabStatus("DONE · IMG · " + imgFile.getName());
+                refreshLpcLabOutputsSoon();
+                new AlertDialog.Builder(this)
+                        .setTitle("LPC Lab 测试镜像已生成")
+                        .setMessage("已保存到 USERIMG：\n"
+                                + imgFile.getAbsolutePath()
+                                + "\n\n大小：" + formatByteSize(imgFile.length()))
+                        .setPositiveButton("立即运行", (dialog, which) -> loadLpcLabImage(imgFile))
+                        .setNegativeButton("留在这里", null)
+                        .show();
+            });
+        });
+    }
+
+    private File lpcLabUserImgOutputDir() throws Exception {
+        File dir = mediaOutputDir(USER_CUSTOM_IMAGE_FOLDER);
+        File expected = new File(publicUserImageRoot(), USER_CUSTOM_IMAGE_FOLDER);
+        if (!expected.equals(dir)) {
+            throw new IllegalStateException("USERIMG 输出目录异常："
+                    + "\n实际：" + dir.getAbsolutePath()
+                    + "\n期望：" + expected.getAbsolutePath());
+        }
+        return dir;
+    }
+
+    private String sanitizeLpcLabImageBase(String key) {
+        String base = key == null ? "LPC_LAB" : key;
+        base = base.replaceAll("[\\\\/:*?\"<>|]+", "_")
+                .replaceAll("\\s+", "_")
+                .trim();
+        if (base.isEmpty()) base = "LPC_LAB";
+        if (base.length() > 64) base = base.substring(0, 64);
+        return base;
+    }
+
+    private void scanLpcLabGeneratedImage(File file) {
+        if (file == null) return;
+        try {
+            MediaScannerConnection.scanFile(this,
+                    new String[]{file.getAbsolutePath()},
+                    new String[]{"application/octet-stream"},
+                    null);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String lpcLabAsciiLine(String text) {
+        String raw = text == null ? "" : text;
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < raw.length() && out.length() < 28; i++) {
+            char ch = raw.charAt(i);
+            if (ch >= 32 && ch <= 126) {
+                out.append(ch);
+            } else if (Character.isWhitespace(ch)) {
+                out.append(' ');
+            }
+        }
+        String line = out.toString().replaceAll("\\s+", " ").trim();
+        return line.isEmpty() ? "LPC LAB" : line;
+    }
+
+    private String lpcLabAsciiText(String text, int maxChars) {
+        String raw = text == null ? "" : text;
+        StringBuilder out = new StringBuilder();
+        int limit = Math.max(1, maxChars);
+        for (int i = 0; i < raw.length() && out.length() < limit; i++) {
+            char ch = raw.charAt(i);
+            if (ch >= 32 && ch <= 126) {
+                out.append(ch);
+            } else if (Character.isWhitespace(ch)) {
+                out.append(' ');
+            }
+        }
+        return out.toString().replaceAll("\\s+", " ").trim();
+    }
+
+    private String lpcLabSourceTextFromGroupKey(String key) {
+        String text = key == null ? "" : key.trim();
+        text = text.replaceFirst("^\\d{8}-\\d{6}-", "");
+        if (text.startsWith(LPC_LAB_KIND_TTS + "-")
+                || text.startsWith(LPC_LAB_KIND_WAV + "-")
+                || text.startsWith(LPC_LAB_KIND_RAW + "-")) {
+            int dash = text.indexOf('-');
+            text = dash >= 0 && dash + 1 < text.length() ? text.substring(dash + 1) : "";
+        }
+        text = text.replace('_', ' ').replaceAll("\\s+", " ").trim();
+        return text.isEmpty() ? "LPC Lab" : text;
+    }
+
+    private String lpcLabPinyinForDemo(String sourceText) throws Exception {
+        String input = sourceText == null ? "" : sourceText.replace('_', ' ').trim();
+        if (input.isEmpty()) return "lpc lab";
+        if (containsCjk(input)) return lpcLabPinyinFromSherpaLexicon(input);
+        String ascii = lpcLabAsciiText(input, 128);
+        return ascii.isEmpty() ? "lpc lab" : ascii.toLowerCase(Locale.US);
+    }
+
+    private boolean containsCjk(String text) {
+        if (text == null) return false;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch >= 0x4E00 && ch <= 0x9FFF) return true;
+        }
+        return false;
+    }
+
+    private void confirmDeleteLpcLabGroup(LpcLabOutputGroup group) {
+        if (group == null) return;
+        StringBuilder message = new StringBuilder(group.key)
+                .append("\n\n将删除这一组生成记录中的 D6、D6预览、原声WAV和原始声码。")
+                .append("\n已生成的 IMG 测试镜像会保留，不会被删除。");
+        new AlertDialog.Builder(this)
+                .setTitle("删除 LPC Lab 生成记录")
+                .setMessage(message.toString())
+                .setPositiveButton("删除整组", (dialog, which) -> {
+                    int deleted = 0;
+                    deleted += deleteLpcLabFileIfExists(group.d6File) ? 1 : 0;
+                    deleted += deleteLpcLabFileIfExists(group.d6PreviewWavFile) ? 1 : 0;
+                    deleted += deleteLpcLabFileIfExists(group.sourceWavFile) ? 1 : 0;
+                    deleted += deleteLpcLabFileIfExists(group.rawD6File) ? 1 : 0;
+                    deleted += deleteLpcLabFileIfExists(group.rawPreviewWavFile) ? 1 : 0;
+                    refreshLpcLabOutputsSoon();
+                    updateLpcLabStatus("DELETED · " + deleted + " files · " + group.key);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private boolean deleteLpcLabFileIfExists(File file) {
+        return file != null && file.exists() && file.delete();
+    }
+
+    private void loadLpcLabImage(File file) {
+        if (file == null || !file.exists()) {
+            refreshLpcLabOutputs();
+            showDialogMessage("LPC Lab", "测试镜像不存在，列表已刷新。");
+            return;
+        }
+        showDeviceEmulator(BBK_PROFILE, false);
+        loadUserImage(file);
+    }
+
+    private byte[] readSmallFile(File file, int maxBytes) throws Exception {
+        if (file.length() > maxBytes) {
+            throw new IllegalStateException(file.getName() + " 超过 " + formatByteSize(maxBytes));
+        }
+        try (FileInputStream in = new FileInputStream(file);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            copyStream(in, out);
+            return out.toByteArray();
+        }
+    }
+
+    private void updateLpcLabStatus(String text) {
+        if (lpcLabStatusView != null) {
+            lpcLabStatusView.setText(text);
+        }
+    }
+
+    private void postLpcLabProgress(int percent, String label) {
+        handler.post(() -> updateLpcLabProgress(percent, label));
+    }
+
+    private void updateLpcLabProgress(int percent, String label) {
+        int safe = Math.max(0, Math.min(100, percent));
+        if (lpcLabProgressBar != null) {
+            lpcLabProgressBar.setProgress(safe);
+        }
+        if (lpcLabProgressLabel != null) {
+            lpcLabProgressLabel.setText(safe + "% · " + (label == null ? "" : label));
+        }
+    }
+
+    private void startLpcLabPlayerTicker() {
+        if (lpcLabPlayerTickerActive) return;
+        lpcLabPlayerTickerActive = true;
+        handler.post(lpcLabPlayerTicker);
+    }
+
+    private void tickLpcLabPlayer() {
+        if (!lpcLabPlayerTickerActive) return;
+        LpcLabPlaybackItem item = lpcLabCurrentPlayback;
+        if (item != null) {
+            updateLpcLabPlayerUi(item, lpcLabPlaybackSamplePosition);
+        }
+        if (lpcLabPreviewThread != null) {
+            handler.postDelayed(lpcLabPlayerTicker, 250);
+        } else {
+            lpcLabPlayerTickerActive = false;
+        }
+    }
+
+    private void updateLpcLabPlayerUi(LpcLabPlaybackItem item, int samplePosition) {
+        if (item == null) return;
+        int safeSample = Math.max(0, Math.min(samplePosition,
+                item.samples == null ? 0 : item.samples.length));
+        if (lpcLabPlayerTitleView != null) {
+            lpcLabPlayerTitleView.setText("播放器 · " + item.title);
+        }
+        if (lpcLabPlayerSeekBar != null) {
+            lpcLabPlayerSeekBar.setEnabled(item.samples != null && item.samples.length > 0);
+            int progress = lpcLabProgressForSample(item, safeSample);
+            if (Math.abs(lpcLabPlayerSeekBar.getProgress() - progress) > 2
+                    || safeSample >= item.samples.length) {
+                lpcLabPlayerSeekBar.setProgress(progress);
+            }
+        }
+        if (lpcLabPlayerTimeView != null) {
+            lpcLabPlayerTimeView.setText(formatLpcLabTime(sampleToMs(item, safeSample))
+                    + " / " + formatLpcLabTime(item.durationMs()));
+        }
+    }
+
+    private void updateLpcLabPlayerTimeFromProgress(int progress) {
+        LpcLabPlaybackItem item = lpcLabCurrentPlayback;
+        if (item == null || lpcLabPlayerTimeView == null) return;
+        int sample = lpcLabSampleForProgress(item, progress);
+        lpcLabPlayerTimeView.setText(formatLpcLabTime(sampleToMs(item, sample))
+                + " / " + formatLpcLabTime(item.durationMs()));
+    }
+
+    private int lpcLabProgressForSample(LpcLabPlaybackItem item, int sample) {
+        if (item == null || item.samples == null || item.samples.length <= 0) return 0;
+        return (int) Math.max(0, Math.min(1000,
+                (long) sample * 1000L / item.samples.length));
+    }
+
+    private int lpcLabSampleForProgress(LpcLabPlaybackItem item, int progress) {
+        if (item == null || item.samples == null || item.samples.length <= 0) return 0;
+        return (int) Math.max(0, Math.min(item.samples.length,
+                (long) item.samples.length * Math.max(0, Math.min(1000, progress)) / 1000L));
+    }
+
+    private int sampleToMs(LpcLabPlaybackItem item, int sample) {
+        if (item == null || item.sampleRate <= 0) return 0;
+        return (int) Math.max(0L, (long) sample * 1000L / item.sampleRate);
+    }
+
+    private String formatLpcLabTime(int ms) {
+        int totalSeconds = Math.max(0, ms / 1000);
+        return String.format(Locale.US, "%02d:%02d", totalSeconds / 60, totalSeconds % 60);
+    }
+
+    private byte[] buildLpcLabDemoCmd(byte[] hardwareBytes, byte[] rawHardwareBytes,
+                                      String sourceText, String pinyin, String modeLabel)
+            throws Exception {
+        final int zpPtr = 0x00;
+        final int zpLenLo = 0x02;
+        final int zpLenHi = 0x03;
+        boolean hasRaw = rawHardwareBytes != null && rawHardwareBytes.length > 0;
+        ArrayList<String> screenLines = buildLpcLabDemoScreenLines(
+                hardwareBytes, rawHardwareBytes, sourceText, pinyin, modeLabel);
+        BbkDemoAsm asm = new BbkDemoAsm(BBK_DEMO_CMD_LOAD_ADDR);
+        asm.sei();
+        asm.cld();
+        asm.ldxImm(0xFF);
+        asm.txs();
+        asm.jsrLabel("clear_screen");
+        for (int i = 0; i < screenLines.size(); i++) {
+            emitLpcLabPrintAt(asm, i + 1, 1, "screen_" + i);
+        }
+        emitLpcLabPrintAt(asm, 20, 1, "play_d6");
+        emitLpcLabLoadStream(asm, "speech_data", hardwareBytes.length,
+                zpPtr, zpLenLo, zpLenHi);
+        asm.jsrLabel("play_lpc");
+        if (hasRaw) {
+            asm.jsrLabel("short_pause");
+            emitLpcLabPrintAt(asm, 21, 1, "play_raw");
+            emitLpcLabLoadStream(asm, "raw_speech_data", rawHardwareBytes.length,
+                    zpPtr, zpLenLo, zpLenHi);
+            asm.jsrLabel("play_lpc");
+        } else {
+            emitLpcLabPrintAt(asm, 21, 1, "raw_missing");
+        }
+        emitLpcLabPrintAt(asm, 22, 1, "done");
+        asm.label("hold");
+        asm.jmpLabel("hold");
+
+        asm.label("clear_screen");
+        asm.ldaImm(0x09);
+        asm.jsrAbs(0x580C);
+        asm.rts();
+
+        asm.label("setxy");
+        asm.ldaImm(0x1C);
+        asm.jsrAbs(0x5800);
+        asm.rts();
+
+        asm.label("putc");
+        asm.tax();
+        asm.ldaImm(0x02);
+        asm.jsrAbs(0x580C);
+        asm.rts();
+
+        asm.label("print_z");
+        asm.stxZp(zpPtr);
+        asm.styZp(zpPtr + 1);
+        asm.ldaImm(0);
+        asm.staZp(0x04);
+        asm.label("print_loop");
+        asm.ldyZp(0x04);
+        asm.ldaIndY(zpPtr);
+        asm.beq("print_done");
+        asm.jsrLabel("putc");
+        asm.incZp(0x04);
+        asm.bne("print_loop");
+        asm.incZp(zpPtr + 1);
+        asm.jmpLabel("print_loop");
+        asm.label("print_done");
+        asm.rts();
+
+        asm.label("short_pause");
+        asm.ldxImm(0x20);
+        asm.label("pause_outer");
+        asm.ldyImm(0xFF);
+        asm.label("pause_inner");
+        asm.dey();
+        asm.bne("pause_inner");
+        asm.dex();
+        asm.bne("pause_outer");
+        asm.rts();
+
+        asm.label("play_lpc");
+        asm.ldaImm(0);
+        asm.staAbs(0xFF10);
+        asm.ldaImm(1);
+        asm.staAbs(0xFF10);
+        asm.label("send_next");
+        asm.ldaZp(zpLenLo);
+        asm.oraZp(zpLenHi);
+        asm.beq("send_done");
+        asm.ldyImm(0);
+        asm.ldaIndY(zpPtr);
+        asm.staAbs(0xFF18);
+        asm.incZp(zpPtr);
+        asm.bne("ptr_ok");
+        asm.incZp(zpPtr + 1);
+        asm.label("ptr_ok");
+        asm.ldaZp(zpLenLo);
+        asm.bne("dec_len_lo");
+        asm.decZp(zpLenHi);
+        asm.ldaImm(0xFF);
+        asm.staZp(zpLenLo);
+        asm.jmpLabel("send_next");
+        asm.label("dec_len_lo");
+        asm.decZp(zpLenLo);
+        asm.jmpLabel("send_next");
+        asm.label("send_done");
+        asm.rts();
+
+        for (int i = 0; i < screenLines.size(); i++) {
+            emitLpcLabText(asm, "screen_" + i, screenLines.get(i));
+        }
+        emitLpcLabText(asm, "play_d6", "PLAY 1/2: OPTIMIZED D6");
+        emitLpcLabText(asm, "play_raw", "PLAY 2/2: RAW LPC CODE");
+        emitLpcLabText(asm, "raw_missing", "RAW LPC: NOT IN THIS RECORD");
+        emitLpcLabText(asm, "done", "VOICE LAB COMPLETE. NICE WORK.");
+        asm.label("speech_data");
+        asm.bytes(hardwareBytes);
+        if (hasRaw) {
+            asm.label("raw_speech_data");
+            asm.bytes(rawHardwareBytes);
+        }
+
+        byte[] program = asm.resolve();
+        ByteArrayOutputStream cmd = new ByteArrayOutputStream(program.length + 2);
+        cmd.write(BBK_DEMO_CMD_LOAD_ADDR & 0xFF);
+        cmd.write((BBK_DEMO_CMD_LOAD_ADDR >> 8) & 0xFF);
+        cmd.write(program);
+        return cmd.toByteArray();
+    }
+
+    private void emitLpcLabLoadStream(BbkDemoAsm asm, String dataLabel, int length,
+                                      int zpPtr, int zpLenLo, int zpLenHi) {
+        asm.ldaImmLabelLo(dataLabel);
+        asm.staZp(zpPtr);
+        asm.ldaImmLabelHi(dataLabel);
+        asm.staZp(zpPtr + 1);
+        asm.ldaImm(length & 0xFF);
+        asm.staZp(zpLenLo);
+        asm.ldaImm((length >> 8) & 0xFF);
+        asm.staZp(zpLenHi);
+    }
+
+    private ArrayList<String> buildLpcLabDemoScreenLines(byte[] hardwareBytes,
+                                                         byte[] rawHardwareBytes,
+                                                         String sourceText,
+                                                         String pinyin,
+                                                         String modeLabel) {
+        ArrayList<String> lines = new ArrayList<>();
+        lines.add("LPC LAB / BBK D6 VOICE");
+        lines.add("MAKE THE OLD CHIP SPEAK");
+        lines.add("------------------------------");
+        String mode = lpcLabAsciiText(modeLabel, 24).toUpperCase(Locale.US);
+        if (!mode.isEmpty()) lines.add("MODE: " + mode);
+        String sourceAscii = lpcLabAsciiText(sourceText, 48).toUpperCase(Locale.US);
+        lines.add(sourceAscii.isEmpty() ? "SOURCE: LPC LAB TEXT" : "SOURCE: " + sourceAscii);
+        appendLpcLabScreenWrapped(lines, "PY: ", pinyin, 30, 4);
+        lines.add("------------------------------");
+        lines.add("D6 DRIVER CODE");
+        lines.add("LDA #$00  STA $FF10");
+        lines.add("LDA #$01  STA $FF10");
+        lines.add("LDA (PTR),Y  -> $FF18");
+        int bytes = hardwareBytes == null ? 0 : hardwareBytes.length;
+        lines.add("STREAM: " + bytes + " BYTES");
+        if (rawHardwareBytes != null && rawHardwareBytes.length > 0) {
+            lines.add("RAW STREAM: " + rawHardwareBytes.length + " BYTES");
+        }
+        lines.add("NOW PLAYING...");
+        while (lines.size() > 18) {
+            lines.remove(5);
+        }
+        return lines;
+    }
+
+    private void appendLpcLabScreenWrapped(ArrayList<String> lines, String prefix,
+                                           String text, int width, int maxLines) {
+        if (lines == null || maxLines <= 0) return;
+        String body = lpcLabAsciiText(text, 256).toUpperCase(Locale.US);
+        if (body.isEmpty()) return;
+        String lead = prefix == null ? "" : prefix;
+        String indent = lead.replaceAll(".", " ");
+        String current = lead;
+        int added = 0;
+        String[] tokens = body.split("\\s+");
+        for (String token : tokens) {
+            if (token == null || token.isEmpty()) continue;
+            if (token.length() > width - indent.length()) {
+                token = token.substring(0, Math.max(1, width - indent.length()));
+            }
+            int extra = current.length() > lead.length() && current.trim().length() > 0 ? 1 : 0;
+            if (current.length() + extra + token.length() > width) {
+                lines.add(current);
+                added++;
+                if (added >= maxLines) return;
+                current = indent + token;
+            } else {
+                if (extra > 0) current += " ";
+                current += token;
+            }
+        }
+        if (current.trim().length() > 0 && added < maxLines) {
+            lines.add(current);
+        }
+    }
+
+    private void emitLpcLabPrintAt(BbkDemoAsm asm, int row, int col, String label) {
+        asm.ldxImm(row);
+        asm.ldyImm(col);
+        asm.jsrLabel("setxy");
+        asm.byteValue(0xA2);
+        asm.byteLabelLo(label);
+        asm.byteValue(0xA0);
+        asm.byteLabelHi(label);
+        asm.jsrLabel("print_z");
+    }
+
+    private void emitLpcLabText(BbkDemoAsm asm, String label, String text) {
+        asm.label(label);
+        byte[] bytes = text.getBytes(StandardCharsets.US_ASCII);
+        asm.bytes(bytes);
+        asm.byteValue(0);
     }
 
     private void showApuPlayer() {
@@ -2287,16 +5037,22 @@ public final class MainActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        addDiskSectionHeader(list, "转换", "RGB332 · DITHER · H.264", 0xFF4AE283);
+        addDiskSectionHeader(list, "转换", "BBK GRA · XDOS模板", 0xFF4AE283);
         addDiskActionRow(list, "选择图片或视频",
                 "输出 " + targetWidth + "x" + targetHeight + " · 居中裁切填满",
                 0xFFE8FFF1,
                 this::openEightBitMediaPicker);
-        addDiskActionRow(list, "生成 BBK 演示盘",
-                "转换后可用 · IMG 阶段按容量动态裁剪",
+        addDiskActionRow(list, "生成 BBK GRA 演示盘",
+                "自动降帧全长 · 写入 P1-P17.GRA",
                 0xFFFFC857,
                 this::showEightBitDemoDiskDialog);
-        addDiskEmptyRow(list, "视频输出为静音 MP4；图片输出为 PNG。");
+        addDiskEmptyRow(list, "预览文件保留为 MP4/PNG；演示盘复用内置教学盘 XDOS 加载 BBK GRA。");
+        addDiskSectionHeader(list, "已转换", "可预览 · 可生成 · 可删除", 0xFF4AE283);
+        LinearLayout mediaList = new LinearLayout(this);
+        mediaList.setOrientation(LinearLayout.VERTICAL);
+        eightBitMediaListView = mediaList;
+        list.addView(mediaList);
+        refreshEightBitMediaLibrary();
 
         updateEightBitMediaStatus("READY · target " + targetWidth + "x" + targetHeight
                 + " · /sdcard/" + APP_PUBLIC_ROOT + "/" + EIGHT_BIT_MEDIA_DIR);
@@ -2306,6 +5062,533 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         applyRequestedFrameRate(shell, 0f);
         applyToolsSafeAreaInsets(root);
+    }
+
+    private void refreshEightBitMediaLibrary() {
+        if (eightBitMediaListView == null) return;
+        eightBitMediaListView.removeAllViews();
+        File convertedDir = new File(userImageRoot(), EIGHT_BIT_MEDIA_DIR);
+        ArrayList<File> converted = listEightBitMediaFiles(convertedDir, false);
+        if (converted.isEmpty()) {
+            addDiskEmptyRow(eightBitMediaListView, "还没有已转换的图片或视频。");
+        } else {
+            for (File file : converted) {
+                addEightBitMediaFileRow(eightBitMediaListView, file, false);
+            }
+        }
+        addDiskSectionHeader(eightBitMediaListView, "已生成演示盘", "USERIMG · 可删除", 0xFFFFC857);
+        File demoDir = new File(userImageRoot(), USER_CUSTOM_IMAGE_FOLDER);
+        ArrayList<File> demos = listEightBitMediaFiles(demoDir, true);
+        if (demos.isEmpty()) {
+            addDiskEmptyRow(eightBitMediaListView, "还没有生成的 BBK GRA 演示盘。");
+        } else {
+            for (File file : demos) {
+                addEightBitMediaFileRow(eightBitMediaListView, file, true);
+            }
+        }
+    }
+
+    private ArrayList<File> listEightBitMediaFiles(File dir, boolean demoImages) {
+        ArrayList<File> files = new ArrayList<>();
+        File[] children = dir == null ? null : dir.listFiles();
+        if (children == null) return files;
+        for (File child : children) {
+            if (child == null || !child.isFile()) continue;
+            String lower = child.getName().toLowerCase(Locale.US);
+            if (demoImages) {
+                if ((lower.endsWith(".img") || lower.endsWith(".ima"))
+                        && child.getName().contains("BBK演示")) {
+                    files.add(child);
+                }
+            } else if (lower.endsWith(".png") || lower.endsWith(".mp4")) {
+                files.add(child);
+            }
+        }
+        Collections.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        return files;
+    }
+
+    private void addEightBitMediaFileRow(LinearLayout parent, File file, boolean demoImage) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(18), dp(10), dp(18), dp(10));
+
+        TextView title = makeDiskRowTitle(file.getName(),
+                demoImage ? 0xFFFFC857 : 0xFFE8FFF1, true);
+        TextView detail = makeDiskRowDetail(formatByteSize(file.length())
+                + " · " + new SimpleDateFormat("MM-dd HH:mm", Locale.US)
+                .format(new Date(file.lastModified())));
+        row.addView(title);
+        row.addView(detail);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(32));
+        actionsParams.topMargin = dp(8);
+        row.addView(actions, actionsParams);
+
+        if (!demoImage) {
+            addMiniActionButton(actions, "查看", () -> selectEightBitLibraryFile(file));
+            addMiniActionButton(actions, "演示盘", () -> {
+                selectEightBitLibraryFile(file);
+                showEightBitDemoDiskDialog();
+            });
+        }
+        addMiniActionButton(actions, "删除", () -> confirmDeleteEightBitFile(file));
+        parent.addView(row);
+        addDivider(parent);
+    }
+
+    private void addMiniActionButton(LinearLayout parent, String text, Runnable action) {
+        TextView button = makeToolChromeButton(text);
+        button.setTextSize(12);
+        button.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        params.leftMargin = dp(3);
+        params.rightMargin = dp(3);
+        parent.addView(button, params);
+    }
+
+    private void selectEightBitLibraryFile(File file) {
+        if (file == null || !file.exists()) {
+            refreshEightBitMediaLibrary();
+            showDialogMessage("8bit 影像工坊", "文件不存在，列表已刷新。");
+            return;
+        }
+        String kind = eightBitFileKind(file);
+        if (kind == null) {
+            showDialogMessage("8bit 影像工坊", "不支持的文件类型：" + file.getName());
+            return;
+        }
+        eightBitLastOutputFile = file;
+        eightBitLastOutputKind = kind;
+        updateEightBitMediaStatus("SELECTED · " + file.getAbsolutePath());
+        if ("video".equals(kind)) {
+            updateEightBitPreviewVideo(file);
+        } else {
+            Bitmap bitmap = BitmapFactory.decodeFile(file.getAbsolutePath());
+            if (bitmap != null) {
+                updateEightBitPreviewBitmap(bitmap, "PREVIEW · " + file.getName());
+            } else {
+                updateEightBitPreviewPlaceholder("PREVIEW ERROR · " + file.getName());
+            }
+        }
+    }
+
+    private String eightBitFileKind(File file) {
+        String lower = file == null ? "" : file.getName().toLowerCase(Locale.US);
+        if (lower.endsWith(".png")) return "image";
+        if (lower.endsWith(".mp4")) return "video";
+        return null;
+    }
+
+    private void confirmDeleteEightBitFile(File file) {
+        if (file == null) return;
+        new AlertDialog.Builder(this)
+                .setTitle("删除文件")
+                .setMessage(file.getName() + "\n\n此操作只删除 8bit 工坊输出文件。")
+                .setPositiveButton("删除", (dialog, which) -> deleteEightBitFile(file))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void deleteEightBitFile(File file) {
+        boolean current = eightBitLastOutputFile != null
+                && file.getAbsolutePath().equals(eightBitLastOutputFile.getAbsolutePath());
+        if (current && eightBitPreviewVideoView != null) {
+            try {
+                eightBitPreviewVideoView.stopPlayback();
+            } catch (Exception ignored) {
+            }
+        }
+        boolean ok = file.exists() && file.delete();
+        if (current) {
+            eightBitLastOutputFile = null;
+            eightBitLastOutputKind = null;
+            updateEightBitPreviewPlaceholder("PREVIEW · " + eightBitTargetWidth()
+                    + "x" + eightBitTargetHeight());
+        }
+        refreshEightBitMediaLibrary();
+        updateEightBitMediaStatus((ok ? "DELETED · " : "DELETE FAILED · ")
+                + file.getAbsolutePath());
+    }
+
+    private void showGraBrowser() {
+        prepareToolsMode();
+        apuPlayerUiActive = false;
+        graPreviewImageView = null;
+        graStatusView = null;
+        graListView = null;
+        graEntries.clear();
+        graSelectedIndex = -1;
+        boolean landscape = isLandscapeMode();
+
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(0xFF05080A);
+        shell.addView(new HomeMatrixRainView(this), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), landscape ? dp(18) : dp(34), dp(18), dp(16));
+        shell.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(top, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
+
+        TextView back = makeToolChromeButton("<");
+        back.setOnClickListener(v -> showTools());
+        top.addView(back, new LinearLayout.LayoutParams(dp(74), dp(38)));
+
+        TextView title = new TextView(this);
+        title.setText("GRA 图片浏览器");
+        title.setTextColor(0xFFE8FFF1);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        title.setGravity(Gravity.CENTER);
+        title.setIncludeFontPadding(false);
+        top.addView(title, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+
+        TextView select = makeToolChromeButton("SELECT");
+        select.setOnClickListener(v -> openGraImagePicker());
+        top.addView(select, new LinearLayout.LayoutParams(dp(86), dp(38)));
+
+        TextView status = new TextView(this);
+        status.setTextColor(0xFF8EA7A0);
+        status.setTextSize(13);
+        status.setTypeface(Typeface.MONOSPACE);
+        status.setSingleLine(false);
+        status.setLineSpacing(dp(2), 1.08f);
+        status.setPadding(dp(2), dp(12), dp(2), dp(8));
+        graStatusView = status;
+        root.addView(status, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout preview = new FrameLayout(this);
+        preview.setBackground(makeRetroPanelDrawable(0xDD020805, 0x664AE283, dp(5), dp(1)));
+        ImageView image = new ImageView(this);
+        image.setBackgroundColor(Color.BLACK);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        graPreviewImageView = image;
+        preview.addView(image, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
+        LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, landscape ? dp(168) : dp(232));
+        previewParams.topMargin = dp(4);
+        previewParams.bottomMargin = dp(8);
+        root.addView(preview, previewParams);
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        TextView prev = makeToolChromeButton("PREV");
+        TextView next = makeToolChromeButton("NEXT");
+        prev.setOnClickListener(v -> selectGraOffset(-1));
+        next.setOnClickListener(v -> selectGraOffset(1));
+        LinearLayout.LayoutParams controlButtonParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        controlButtonParams.leftMargin = dp(3);
+        controlButtonParams.rightMargin = dp(3);
+        controls.addView(prev, controlButtonParams);
+        LinearLayout.LayoutParams nextParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        nextParams.leftMargin = dp(3);
+        nextParams.rightMargin = dp(3);
+        controls.addView(next, nextParams);
+        root.addView(controls, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(38)));
+
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        graListView = list;
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.addView(list);
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        addDiskSectionHeader(list, "文件", "FAT12 IMG · *.GRA", 0xFF4AE283);
+        addDiskEmptyRow(list, "请选择包含 *.GRA 的 BBK IMG 镜像。");
+        updateGraStatus("READY · 请选择 IMG 镜像");
+
+        setContentView(shell, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        applyRequestedFrameRate(shell, 0f);
+        applyToolsSafeAreaInsets(root);
+    }
+
+    private void openGraImagePicker() {
+        Uri initialUri = graBrowserInitialUri();
+        appendDebugLog("open GRA picker: dir=" + new File(userImageRoot(), BBK_PROFILE.userFolder).getAbsolutePath()
+                + " initialUri=" + initialUri);
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra("android.content.extra.SHOW_ADVANCED", true);
+        if (initialUri != null) {
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri);
+        }
+        try {
+            startActivityForResult(intent, REQUEST_GRA_IMAGE);
+        } catch (Exception e) {
+            showDialogMessage("GRA 图片浏览器", e.getMessage());
+        }
+    }
+
+    private Uri graBrowserInitialUri() {
+        File root = publicUserImageRoot();
+        File dir = new File(root, BBK_PROFILE.userFolder);
+        if (!hasPublicStorageAccess() || !dir.exists()) return null;
+        String docId = "primary:" + APP_PUBLIC_ROOT + "/" + BBK_PROFILE.userFolder;
+        return DocumentsContract.buildDocumentUri(EXTERNAL_STORAGE_AUTHORITY, docId);
+    }
+
+    private void handleGraImageSelected(Uri uri) {
+        String name = importedFileName(uri, "image.img");
+        try {
+            byte[] image = readUriBytes(uri, APU_DISK_MAX_BYTES, "IMG 镜像");
+            Fat12Layout layout = Fat12Layout.parse(image);
+            ArrayList<GraEntry> entries = new ArrayList<>();
+            if (layout != null) {
+                ArrayList<BbkFatFile> files = listBbkFatFiles(image, layout);
+                for (BbkFatFile file : files) {
+                    if (!file.shortName.toUpperCase(Locale.US).endsWith(".GRA")) continue;
+                    byte[] data = readBbkFatFile(image, layout, file, 64 * 1024);
+                    if (isSupportedGra(data)) {
+                        entries.add(new GraEntry(file.name, data));
+                    }
+                }
+            } else if (isSupportedGra(image)) {
+                entries.add(new GraEntry(name, image));
+            }
+            Collections.sort(entries, (a, b) -> compareGraNames(a.name, b.name));
+            graEntries.clear();
+            graEntries.addAll(entries);
+            graSelectedIndex = -1;
+            renderGraList(name);
+            if (graEntries.isEmpty()) {
+                clearGraPreviewBitmap();
+                updateGraStatus("EMPTY · 未找到支持的 *.GRA");
+                showDialogMessage("GRA 图片浏览器", "这个文件里没有找到支持的 BBK *.GRA 画面。");
+                return;
+            }
+            updateGraStatus("LOADED · " + name + " · " + graEntries.size() + " 张");
+            selectGraIndex(0);
+        } catch (Exception e) {
+            String message = e.getMessage() == null ? e.toString() : e.getMessage();
+            updateGraStatus("ERROR · " + sanitizeLogText(message, 120));
+            showDialogMessage("GRA 图片浏览器", message);
+        }
+    }
+
+    private byte[] readUriBytes(Uri uri, int maxBytes, String label) throws Exception {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            if (in == null) {
+                throw new IllegalStateException("无法打开" + label + "。");
+            }
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                if (out.size() + read > maxBytes) {
+                    throw new IllegalStateException(label + "超过 " + formatByteSize(maxBytes) + "。");
+                }
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private void renderGraList(String sourceName) {
+        if (graListView == null) return;
+        graListView.removeAllViews();
+        addDiskSectionHeader(graListView, "文件", sourceName, 0xFF4AE283);
+        if (graEntries.isEmpty()) {
+            addDiskEmptyRow(graListView, "未找到支持的 *.GRA 画面。");
+            return;
+        }
+        for (int i = 0; i < graEntries.size(); i++) {
+            final int index = i;
+            GraEntry entry = graEntries.get(i);
+            addDiskActionRow(graListView, entry.name,
+                    formatByteSize(entry.data.length) + " · " + GRA_SCREEN_WIDTH + "x" + GRA_SCREEN_HEIGHT,
+                    0xFFE8FFF1,
+                    () -> selectGraIndex(index));
+        }
+    }
+
+    private void selectGraOffset(int offset) {
+        if (graEntries.isEmpty()) {
+            updateGraStatus("READY · 请选择 IMG 镜像");
+            return;
+        }
+        int base = graSelectedIndex >= 0 ? graSelectedIndex : 0;
+        int next = (base + offset + graEntries.size()) % graEntries.size();
+        selectGraIndex(next);
+    }
+
+    private void selectGraIndex(int index) {
+        if (index < 0 || index >= graEntries.size()) return;
+        GraEntry entry = graEntries.get(index);
+        Bitmap bitmap = decodeGraBitmap(entry.data);
+        if (bitmap == null) {
+            updateGraStatus("UNSUPPORTED · " + entry.name);
+            return;
+        }
+        graSelectedIndex = index;
+        clearGraPreviewBitmap();
+        graPreviewBitmap = bitmap;
+        if (graPreviewImageView != null) {
+            graPreviewImageView.setImageBitmap(bitmap);
+        }
+        updateGraStatus(String.format(Locale.US, "%02d/%02d · %s · %dx%d",
+                index + 1, graEntries.size(), entry.name, GRA_SCREEN_WIDTH, GRA_SCREEN_HEIGHT));
+    }
+
+    private void updateGraStatus(String text) {
+        if (graStatusView != null) {
+            graStatusView.setText(text);
+        }
+    }
+
+    private void clearGraPreviewBitmap() {
+        if (graPreviewImageView != null) {
+            graPreviewImageView.setImageDrawable(null);
+        }
+        if (graPreviewBitmap != null && !graPreviewBitmap.isRecycled()) {
+            graPreviewBitmap.recycle();
+        }
+        graPreviewBitmap = null;
+    }
+
+    private boolean isSupportedGra(byte[] data) {
+        return data != null && data.length >= GRA_HEADER_BYTES + GRA_PIXEL_BYTES
+                && data[0] == 'G' && data[1] == 'R';
+    }
+
+    private Bitmap decodeGraBitmap(byte[] data) {
+        if (!isSupportedGra(data)) return null;
+        Bitmap screenBitmap = decodeGraScreenTilesBitmap(data);
+        if (screenBitmap != null) {
+            return screenBitmap;
+        }
+        return decodeGraTileBitmap(data);
+    }
+
+    private Bitmap decodeGraScreenTilesBitmap(byte[] data) {
+        if (!isGraScreenTiles(data)) return null;
+        int[] pixels = new int[GRA_SCREEN_WIDTH * GRA_SCREEN_HEIGHT];
+        for (int tileY = 0; tileY < GRA_TILE_ROWS; tileY++) {
+            for (int tileX = 0; tileX < GRA_TILE_COLUMNS; tileX++) {
+                int attr = data[GRA_HEADER_BYTES
+                        + (tileY / 4) * 8 + (tileX / 4)] & 0xFF;
+                int paletteGroup = (attr >> ((((tileY & 2) << 1) | (tileX & 2)))) & 0x03;
+                int tileBase = GRA_TILE_DATA_OFFSET
+                        + (tileY * GRA_TILE_COLUMNS + tileX) * GRA_TILE_BYTES;
+                if (tileBase + GRA_TILE_BYTES > data.length) return null;
+                for (int row = 0; row < 8; row++) {
+                    int low = data[tileBase + row] & 0xFF;
+                    int high = data[tileBase + 8 + row] & 0xFF;
+                    int py = tileY * 8 + row;
+                    int pixelOffset = py * GRA_SCREEN_WIDTH + tileX * 8;
+                    for (int bit = 0; bit < 8; bit++) {
+                        int mask = 1 << (7 - bit);
+                        int colorIndex = ((low & mask) != 0 ? 1 : 0)
+                                | ((high & mask) != 0 ? 2 : 0);
+                        int paletteOffset = colorIndex == 0 ? 0 : paletteGroup * 4 + colorIndex;
+                        pixels[pixelOffset + bit] = graPaletteColor(data, paletteOffset);
+                    }
+                }
+            }
+        }
+        Bitmap bitmap = Bitmap.createBitmap(GRA_SCREEN_WIDTH, GRA_SCREEN_HEIGHT,
+                Bitmap.Config.ARGB_8888);
+        bitmap.setPixels(pixels, 0, GRA_SCREEN_WIDTH, 0, 0,
+                GRA_SCREEN_WIDTH, GRA_SCREEN_HEIGHT);
+        return bitmap;
+    }
+
+    private boolean isGraScreenTiles(byte[] data) {
+        return data != null
+                && data.length >= GRA_TILE_DATA_OFFSET + GRA_PIXEL_BYTES
+                && data[0] == 'G' && data[1] == 'R'
+                && little16(data, 4) == GRA_SCREEN_WIDTH
+                && little16(data, 6) == GRA_SCREEN_HEIGHT;
+    }
+
+    private int graPaletteColor(byte[] data, int paletteOffset) {
+        int safeOffset = Math.max(0, Math.min(GRA_PALETTE_BYTES - 1, paletteOffset));
+        int paletteIndex = data[GRA_PALETTE_OFFSET + safeOffset] & 0x3F;
+        return 0xFF000000 | BBK_NES_PALETTE_RGB[paletteIndex];
+    }
+
+    private Bitmap decodeGraTileBitmap(byte[] data) {
+        int offset = GRA_HEADER_BYTES;
+        int[] pixels = new int[GRA_SCREEN_WIDTH * GRA_SCREEN_HEIGHT];
+        int[] palette = {
+                0xFF000000,
+                0xFF4040FF,
+                0xFFFFFFFF,
+                0xFFAAAAAA
+        };
+        for (int tile = 0; tile < GRA_TILE_COLUMNS * GRA_TILE_ROWS; tile++) {
+            int tileX = tile % GRA_TILE_COLUMNS;
+            int tileY = tile / GRA_TILE_COLUMNS;
+            int base = offset + tile * GRA_TILE_BYTES;
+            if (base + GRA_TILE_BYTES > data.length) return null;
+            for (int row = 0; row < 8; row++) {
+                int low = data[base + row] & 0xFF;
+                int high = data[base + 8 + row] & 0xFF;
+                int py = tileY * 8 + row;
+                int pixelOffset = py * GRA_SCREEN_WIDTH + tileX * 8;
+                for (int bit = 0; bit < 8; bit++) {
+                    int mask = 1 << (7 - bit);
+                    int value = ((low & mask) != 0 ? 1 : 0)
+                            | ((high & mask) != 0 ? 2 : 0);
+                    pixels[pixelOffset + bit] = palette[value];
+                }
+            }
+        }
+        Bitmap bitmap = Bitmap.createBitmap(GRA_SCREEN_WIDTH, GRA_SCREEN_HEIGHT,
+                Bitmap.Config.ARGB_8888);
+        bitmap.setPixels(pixels, 0, GRA_SCREEN_WIDTH, 0, 0,
+                GRA_SCREEN_WIDTH, GRA_SCREEN_HEIGHT);
+        return bitmap;
+    }
+
+    private int compareGraNames(String left, String right) {
+        int leftNumber = firstNumber(left);
+        int rightNumber = firstNumber(right);
+        if (leftNumber >= 0 && rightNumber >= 0 && leftNumber != rightNumber) {
+            return leftNumber - rightNumber;
+        }
+        return left.compareToIgnoreCase(right);
+    }
+
+    private int firstNumber(String text) {
+        if (text == null) return -1;
+        int value = -1;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < '0' || c > '9') {
+                if (value >= 0) break;
+                continue;
+            }
+            if (value < 0) value = 0;
+            value = Math.min(9999, value * 10 + (c - '0'));
+        }
+        return value;
     }
 
     private FrameLayout makeEightBitPreviewPanel(int targetWidth, int targetHeight) {
@@ -2433,25 +5716,11 @@ public final class MainActivity extends Activity {
     private void showEightBitDemoDiskDialog() {
         File output = eightBitLastOutputFile;
         if (output == null || !output.exists()) {
-            showDialogMessage("生成 BBK 演示盘", "请先完成一次图片或视频转换。");
+            showDialogMessage("生成 BBK GRA 演示盘", "请先完成一次图片或视频转换。");
             return;
         }
         if ("video".equals(eightBitLastOutputKind)) {
-            String message = "当前素材：" + output.getName()
-                    + "\n文件大小：" + formatByteSize(output.length())
-                    + "\n输出目录：/sdcard/" + APP_PUBLIC_ROOT + "/" + USER_CUSTOM_IMAGE_FOLDER
-                    + "\n\n请选择生成策略："
-                    + "\n截取片段：保持 15fps，从开头取可容纳片段。"
-                    + "\n降帧全长：均匀抽帧，尽量覆盖完整视频。";
-            new AlertDialog.Builder(this)
-                    .setTitle("生成 BBK 演示盘")
-                    .setMessage(message)
-                    .setPositiveButton("截取片段", (dialog, which) ->
-                            startEightBitDemoDiskBuild(BBK_DEMO_MODE_TRUNCATE))
-                    .setNeutralButton("降帧全长", (dialog, which) ->
-                            startEightBitDemoDiskBuild(BBK_DEMO_MODE_DOWNSAMPLE))
-                    .setNegativeButton("取消", null)
-                    .show();
+            startEightBitDemoDiskBuild(BBK_DEMO_MODE_DOWNSAMPLE);
         } else {
             startEightBitDemoDiskBuild(BBK_DEMO_MODE_TRUNCATE);
         }
@@ -2461,33 +5730,33 @@ public final class MainActivity extends Activity {
         File source = eightBitLastOutputFile;
         String kind = eightBitLastOutputKind;
         if (source == null || !source.exists()) {
-            showDialogMessage("生成 BBK 演示盘", "请先完成一次图片或视频转换。");
+            showDialogMessage("生成 BBK GRA 演示盘", "请先完成一次图片或视频转换。");
             return;
         }
         cancelEightBitMediaTask();
         eightBitMediaCancel = false;
-        updateEightBitMediaStatus("IMG BUILD · 准备生成 BBK 演示盘");
+        updateEightBitMediaStatus("IMG BUILD · 准备写入 GRA 演示盘");
         Thread thread = new Thread(() -> {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
                 EightBitDemoDiskResult result = buildEightBitDemoDisk(source, kind, mode);
                 handler.post(() -> {
-                    eightBitLastOutputFile = result.output;
-                    eightBitLastOutputKind = "image";
                     updateEightBitMediaStatus("IMG DONE · " + result.output.getAbsolutePath());
+                    refreshEightBitMediaLibrary();
                     String message = "已生成：\n" + result.output.getAbsolutePath()
                             + "\n\n策略：" + result.modeLabel
-                            + "\n帧数：" + result.frameCount
-                            + "\n播放间隔：" + result.delayFrames + " 帧"
-                            + "\nCMD大小：" + formatByteSize(result.cmdBytes)
-                            + "\n\n可在 BBK 镜像库的“用户自定义镜像”中运行。";
-                    showDialogMessage("BBK 演示盘生成完成", message);
+                            + "\nGRA帧数：" + result.frameCount
+                            + "\n播放间隔：wait time=" + result.delayFrames
+                            + "\nGRA数据：" + formatByteSize(result.graBytes)
+                            + "\nXDOS大小：" + formatByteSize(result.cmdBytes)
+                            + "\n\n盘内 P1.GRA 到 P17.GRA 已替换；SDOS脚本使用定时等待循环。";
+                    showDialogMessage("BBK GRA 演示盘生成完成", message);
                 });
             } catch (Exception e) {
                 String message = e.getMessage() == null ? e.toString() : e.getMessage();
                 handler.post(() -> {
                     updateEightBitMediaStatus("IMG ERROR · " + sanitizeLogText(message, 120));
-                    showDialogMessage("生成 BBK 演示盘失败", message);
+                    showDialogMessage("生成 BBK GRA 演示盘失败", message);
                 });
             } finally {
                 eightBitMediaThread = null;
@@ -2505,24 +5774,23 @@ public final class MainActivity extends Activity {
         try {
             EightBitDemoFrameSelection selection = loadEightBitDemoFrames(source, kind, mode);
             frames = selection.frames;
-            BbkDemoFrameSet frameSet = encodeBbkDemoFrameSet(frames);
-            byte[] cmd = buildBbkMediaDemoCmd(frameSet, selection.delayFrames);
-            while (cmd.length > BBK_DEMO_CMD_MAX_BYTES && frameSet.frames.size() > 1) {
-                frameSet.frames.remove(frameSet.frames.size() - 1);
-                cmd = buildBbkMediaDemoCmd(frameSet, selection.delayFrames);
-            }
-            if (cmd.length > BBK_DEMO_CMD_MAX_BYTES) {
-                throw new IllegalStateException("演示程序超过 BBK 可安全装载范围。");
-            }
-            byte[] template = readAssetBytes(BBK_PROFILE.assetDir + "/" + BBK_DEMO_TEMPLATE_ASSET);
-            byte[] image = buildBbkDemoFatImage(template, cmd);
+            ArrayList<Fat12File> graFiles = buildBbkDemoGraFatFiles(frames,
+                    BBK_GRA_DEMO_FRAME_COUNT);
+            byte[] template = readAssetBytes(BBK_PROFILE.assetDir + "/"
+                    + BBK_GRA_DEMO_TEMPLATE_ASSET);
+            byte[] image = buildBbkGraTemplateImage(template, graFiles, selection.delayFrames);
+            int xdosBytes = extractFat12File(template, new Fat12Geometry(template),
+                    "XDOS", "CMD").data.length;
+            int waitTime = bbkGraDemoWaitTime(selection.delayFrames);
             File output = uniqueBbkDemoOutputFile(outputDir, source.getName());
             try (FileOutputStream out = new FileOutputStream(output)) {
                 out.write(image);
             }
-            return new EightBitDemoDiskResult(output, frameSet.frames.size(),
-                    selection.delayFrames, cmd.length,
-                    mode == BBK_DEMO_MODE_DOWNSAMPLE ? "降帧全长" : "截取片段");
+            return new EightBitDemoDiskResult(output, graFiles.size(),
+                    waitTime, xdosBytes, totalFatPayloadBytes(graFiles),
+                    mode == BBK_DEMO_MODE_DOWNSAMPLE
+                            ? "自动降帧全长 · XDOS/GRA"
+                            : "截取片段 · XDOS/GRA");
         } finally {
             if (frames != null) {
                 for (Bitmap frame : frames) {
@@ -2562,8 +5830,8 @@ public final class MainActivity extends Activity {
                     }
                     Bitmap raw = readEightBitVideoFrame(retriever, timeUs, sourceWidth, sourceHeight,
                             rotation, BBK_DEMO_SCREEN_WIDTH, BBK_DEMO_SCREEN_HEIGHT);
-                    Bitmap frame = renderEightBitBitmap(raw, BBK_DEMO_SCREEN_WIDTH,
-                            BBK_DEMO_SCREEN_HEIGHT, false);
+                    Bitmap frame = renderBbkGraSourceBitmap(raw, BBK_DEMO_SCREEN_WIDTH,
+                            BBK_DEMO_SCREEN_HEIGHT);
                     raw.recycle();
                     frames.add(frame);
                     int percent = Math.round((i + 1) * 100f / frameCount);
@@ -2588,8 +5856,8 @@ public final class MainActivity extends Activity {
         Bitmap raw = BitmapFactory.decodeFile(source.getAbsolutePath());
         if (raw == null) throw new IllegalStateException("无法读取图片。");
         try {
-            frames.add(renderEightBitBitmap(raw, BBK_DEMO_SCREEN_WIDTH,
-                    BBK_DEMO_SCREEN_HEIGHT, false));
+            frames.add(renderBbkGraSourceBitmap(raw, BBK_DEMO_SCREEN_WIDTH,
+                    BBK_DEMO_SCREEN_HEIGHT));
         } finally {
             raw.recycle();
         }
@@ -2597,12 +5865,7 @@ public final class MainActivity extends Activity {
     }
 
     private int maxBbkDemoFrameCount() {
-        int fixedBytes = 4096;
-        int perFrameBytes = BBK_DEMO_FRAME_BYTES + 6;
-        int byCmd = Math.max(1, (BBK_DEMO_CMD_MAX_BYTES - fixedBytes) / perFrameBytes);
-        int usableDisk = Math.max(0, BBK_DEMO_DISK_BYTES - BBK_DEMO_SYSTEM_RESERVE_BYTES);
-        int byDisk = Math.max(1, (usableDisk - fixedBytes) / perFrameBytes);
-        return Math.max(1, Math.min(12, Math.min(byCmd, byDisk)));
+        return BBK_GRA_DEMO_FRAME_COUNT;
     }
 
     private BbkDemoFrameSet encodeBbkDemoFrameSet(ArrayList<Bitmap> frames)
@@ -2642,10 +5905,64 @@ public final class MainActivity extends Activity {
             }
             encoded.add(new BbkDemoFrame(palettePlan.ppuPalette,
                     encodeBbkDemoPatterns(tiles), nametable));
-            updateEightBitMediaStatus("IMG BUILD · 逐帧 PPU 编码 · "
+            updateEightBitMediaStatus("IMG BUILD · 兼容CMD帧编码 · "
                     + (frameIndex + 1) + "/" + frames.size());
         }
         return new BbkDemoFrameSet(encoded);
+    }
+
+    private ArrayList<Fat12File> buildBbkDemoGraFatFiles(ArrayList<Bitmap> frames,
+                                                         int frameCount) throws Exception {
+        ArrayList<Fat12File> files = new ArrayList<>();
+        if (frames == null || frames.isEmpty()) {
+            throw new IllegalStateException("没有可写入的GRA帧。");
+        }
+        int count = Math.min(frameCount, BBK_GRA_DEMO_FRAME_COUNT);
+        int[] pixels = new int[BBK_DEMO_SCREEN_WIDTH * BBK_DEMO_SCREEN_HEIGHT];
+        for (int i = 0; i < count; i++) {
+            throwIfEightBitCancelled();
+            Bitmap bitmap = frames.get(Math.min(i, frames.size() - 1));
+            bitmap.getPixels(pixels, 0, BBK_DEMO_SCREEN_WIDTH, 0, 0,
+                    BBK_DEMO_SCREEN_WIDTH, BBK_DEMO_SCREEN_HEIGHT);
+            byte[] data = encodeBbkDemoGraFrame(pixels);
+            files.add(new Fat12File("P" + (i + 1), "GRA", data, 0x20));
+            updateEightBitMediaStatus("IMG BUILD · 写入GRA帧 · "
+                    + (i + 1) + "/" + count);
+        }
+        return files;
+    }
+
+    private byte[] encodeBbkDemoGraFrame(int[] pixels) {
+        BbkDemoPalettePlan palettePlan = buildBbkDemoPalettePlan(pixels);
+        byte[][] tiles = extractBbkDemoTiles(pixels, palettePlan);
+        byte[] data = new byte[GRA_TILE_DATA_OFFSET + GRA_PIXEL_BYTES];
+        data[0] = 'G';
+        data[1] = 'R';
+        putLittle16(data, 4, GRA_SCREEN_WIDTH);
+        putLittle16(data, 6, GRA_SCREEN_HEIGHT);
+        System.arraycopy(palettePlan.ppuPalette, 0, data, GRA_PALETTE_OFFSET,
+                Math.min(GRA_PALETTE_BYTES, palettePlan.ppuPalette.length));
+        System.arraycopy(palettePlan.attributes, 0, data, GRA_HEADER_BYTES,
+                Math.min(GRA_ATTRIBUTE_BYTES, palettePlan.attributes.length));
+        int out = GRA_TILE_DATA_OFFSET;
+        for (int tile = 0; tile < tiles.length && tile < GRA_TILE_COLUMNS * GRA_TILE_ROWS; tile++) {
+            byte[] source = tiles[tile];
+            for (int row = 0; row < 8; row++) {
+                int low = 0;
+                int high = 0;
+                int rowOffset = row * 8;
+                for (int col = 0; col < 8; col++) {
+                    int value = source[rowOffset + col] & 0x03;
+                    int mask = 1 << (7 - col);
+                    if ((value & 0x01) != 0) low |= mask;
+                    if ((value & 0x02) != 0) high |= mask;
+                }
+                data[out + row] = (byte) low;
+                data[out + 8 + row] = (byte) high;
+            }
+            out += GRA_TILE_BYTES;
+        }
+        return data;
     }
 
     private boolean addBbkDemoTile(ArrayList<BbkDemoTile> tiles,
@@ -3158,7 +6475,134 @@ public final class MainActivity extends Activity {
         asm.staZp(zpRem);
     }
 
-    private byte[] buildBbkDemoFatImage(byte[] source, byte[] cmd) throws Exception {
+    private int totalFatPayloadBytes(ArrayList<Fat12File> files) {
+        int total = 0;
+        if (files == null) return total;
+        for (Fat12File file : files) {
+            if (file != null && file.data != null) {
+                total += file.data.length;
+            }
+        }
+        return total;
+    }
+
+    private byte[] buildBbkGraTemplateImage(byte[] source, ArrayList<Fat12File> graFiles,
+                                            int delayFrames) throws Exception {
+        Fat12Geometry geometry = new Fat12Geometry(source);
+        byte[] image = Arrays.copyOf(source, source.length);
+        if (graFiles == null || graFiles.size() < BBK_GRA_DEMO_FRAME_COUNT) {
+            throw new IllegalStateException("GRA帧数量不足，无法替换模板。");
+        }
+        for (int i = 0; i < BBK_GRA_DEMO_FRAME_COUNT; i++) {
+            Fat12File file = graFiles.get(i);
+            writeFat12FileDataInPlace(image, geometry, file.name, file.ext, file.data);
+        }
+        writeFat12FileDataInPlace(image, geometry, "SDOS", "DSP",
+                buildCleanBbkGraDemoScript(delayFrames), true);
+        verifyBbkGraDemoImage(image);
+        return image;
+    }
+
+    private void writeFat12FileDataInPlace(byte[] image, Fat12Geometry geometry,
+                                           String name, String ext, byte[] data) throws Exception {
+        writeFat12FileDataInPlace(image, geometry, name, ext, data, false);
+    }
+
+    private void writeFat12FileDataInPlace(byte[] image, Fat12Geometry geometry,
+                                           String name, String ext, byte[] data,
+                                           boolean updateSize) throws Exception {
+        byte[] target = fat12RootName(name, ext);
+        int fatOffset = geometry.reservedSectors * geometry.bytesPerSector;
+        byte[] fat = Arrays.copyOfRange(image, fatOffset,
+                fatOffset + geometry.sectorsPerFat * geometry.bytesPerSector);
+        for (int i = 0; i < geometry.rootEntries; i++) {
+            int offset = geometry.rootOffset + i * 32;
+            int first = image[offset] & 0xFF;
+            if (first == 0x00) break;
+            if (first == 0xE5) continue;
+            if (!bytesEqual(image, offset, target, 0, target.length)) continue;
+            int cluster = (image[offset + 26] & 0xFF) | ((image[offset + 27] & 0xFF) << 8);
+            int size = (image[offset + 28] & 0xFF)
+                    | ((image[offset + 29] & 0xFF) << 8)
+                    | ((image[offset + 30] & 0xFF) << 16)
+                    | ((image[offset + 31] & 0xFF) << 24);
+            if (data.length > size) {
+                throw new IllegalStateException(name + "." + ext + "超过模板文件容量。");
+            }
+            int cleared = 0;
+            int copied = 0;
+            while (cluster >= 2 && cluster < 0xFF8 && cleared < size) {
+                int dataOffset = geometry.dataOffset + (cluster - 2) * geometry.clusterSize;
+                int count = Math.min(geometry.clusterSize, size - cleared);
+                Arrays.fill(image, dataOffset, dataOffset + count, (byte) 0);
+                int copy = Math.min(count, data.length - copied);
+                if (copy > 0) {
+                    System.arraycopy(data, copied, image, dataOffset, copy);
+                    copied += copy;
+                }
+                cleared += count;
+                cluster = getFat12(fat, cluster);
+            }
+            if (copied < data.length) {
+                throw new IllegalStateException(name + "." + ext + "模板簇链不足。");
+            }
+            if (updateSize) {
+                int newSize = data.length;
+                image[offset + 28] = (byte) (newSize & 0xFF);
+                image[offset + 29] = (byte) ((newSize >> 8) & 0xFF);
+                image[offset + 30] = (byte) ((newSize >> 16) & 0xFF);
+                image[offset + 31] = (byte) ((newSize >> 24) & 0xFF);
+            }
+            return;
+        }
+        throw new IllegalStateException("GRA模板缺少 " + name + "." + ext);
+    }
+
+    private byte[] buildCleanBbkGraDemoScript(int delayFrames) {
+        int time = bbkGraDemoWaitTime(delayFrames);
+        StringBuilder script = new StringBuilder(2048);
+        for (int i = 1; i <= BBK_GRA_DEMO_FRAME_COUNT; i++) {
+            String name = i == 1 ? "main" : "f" + i;
+            String next = i == BBK_GRA_DEMO_FRAME_COUNT ? "main" : "f" + (i + 1);
+            script.append("<desktop resource=\"sdos.res\",background=\"p")
+                    .append(i)
+                    .append(".gra\",name=\"")
+                    .append(name)
+                    .append("\">\r\n")
+                    .append("<wait time=")
+                    .append(time)
+                    .append(">\r\n")
+                    .append("<go href=\"")
+                    .append(next)
+                    .append("\">\r\n");
+        }
+        return script.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private int bbkGraDemoWaitTime(int delayFrames) {
+        return Math.max(1, Math.min(999, delayFrames));
+    }
+
+    private void verifyBbkGraDemoImage(byte[] image) throws Exception {
+        Fat12Geometry geometry = new Fat12Geometry(image);
+        for (int i = 1; i <= BBK_GRA_DEMO_FRAME_COUNT; i++) {
+            byte[] data = extractFat12File(image, geometry, "P" + i, "GRA").data;
+            if (!isGraScreenTiles(data)) {
+                throw new IllegalStateException("生成后校验失败：P" + i + ".GRA 不是有效BBK GRA画面。");
+            }
+            if ((data[2] & 0xFF) != 0 || (data[3] & 0xFF) != 0) {
+                throw new IllegalStateException("生成后校验失败：P" + i + ".GRA 头部不匹配BBK GRA格式。");
+            }
+        }
+        String script = new String(extractFat12File(image, geometry, "SDOS", "DSP").data,
+                StandardCharsets.US_ASCII);
+        if (!script.contains("<wait time=") || script.contains("ctblank")) {
+            throw new IllegalStateException("生成后校验失败：SDOS脚本未使用定时等待循环。");
+        }
+    }
+
+    private byte[] buildBbkDemoFatImage(byte[] source, byte[] cmd,
+                                        ArrayList<Fat12File> extraFiles) throws Exception {
         Fat12Geometry geometry = new Fat12Geometry(source);
         if (geometry.bytesPerSector != 512) {
             throw new IllegalStateException("模板盘扇区大小不支持。");
@@ -3173,6 +6617,12 @@ public final class MainActivity extends Activity {
         files.add(new Fat12File("AUTOEXEC", "BAT",
                 "demo8bit\r\n".getBytes(StandardCharsets.US_ASCII), 0x20));
         files.add(new Fat12File("DEMO8BIT", "CMD", cmd, 0x20));
+        if (extraFiles != null) {
+            files.addAll(extraFiles);
+        }
+        if (files.size() > geometry.rootEntries) {
+            throw new IllegalStateException("演示盘目录项不足，请减少帧数。");
+        }
 
         byte[] image = new byte[geometry.totalSectors * geometry.bytesPerSector];
         Arrays.fill(image, (byte) 0xF6);
@@ -3308,6 +6758,25 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private byte[] readBbkDemoTemplateImage() throws Exception {
+        Exception last = null;
+        StringBuilder tried = new StringBuilder();
+        for (String asset : BBK_DEMO_TEMPLATE_ASSETS) {
+            if (asset == null || asset.isEmpty()) continue;
+            if (tried.length() > 0) tried.append('\n');
+            tried.append(asset);
+            try {
+                return readAssetBytes(asset);
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        String message = last == null ? "未知错误" : (last.getMessage() == null
+                ? last.toString() : last.getMessage());
+        throw new IllegalStateException("LPC 测试镜像模板读取失败。\n已尝试：\n"
+                + tried + "\n\n最后错误：" + message);
+    }
+
     private File uniqueBbkDemoOutputFile(File dir, String sourceName) {
         String base = sourceName == null ? "media" : sourceName;
         int dot = base.lastIndexOf('.');
@@ -3356,6 +6825,7 @@ public final class MainActivity extends Activity {
                     if ("video".equals(kind)) {
                         updateEightBitPreviewVideo(finalOutput);
                     }
+                    refreshEightBitMediaLibrary();
                     Toast.makeText(this, "8bit 转换完成", Toast.LENGTH_SHORT).show();
                 });
             } catch (Exception e) {
@@ -3491,6 +6961,16 @@ public final class MainActivity extends Activity {
         target.getPixels(pixels, 0, targetWidth, 0, 0, targetWidth, targetHeight);
         applyRgb332Dither(pixels, targetWidth, targetHeight, useParallel);
         target.setPixels(pixels, 0, targetWidth, 0, 0, targetWidth, targetHeight);
+        return target;
+    }
+
+    private Bitmap renderBbkGraSourceBitmap(Bitmap source, int targetWidth, int targetHeight) {
+        Bitmap target = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(target);
+        canvas.drawColor(Color.BLACK);
+        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+        RectF dest = fillCenterRect(source.getWidth(), source.getHeight(), targetWidth, targetHeight);
+        canvas.drawBitmap(source, null, dest, paint);
         return target;
     }
 
@@ -4043,12 +7523,14 @@ public final class MainActivity extends Activity {
         TextView play = makeToolChromeButton("PLAY");
         TextView stop = makeToolChromeButton("STOP");
         TextView next = makeToolChromeButton(">|");
+        TextView export = makeToolChromeButton("WAV");
         apuPlayerPlayButton = play;
         prev.setOnClickListener(v -> playApuPlaylistOffset(-1));
         play.setOnClickListener(v -> playApuCurrentOrFirst());
         stop.setOnClickListener(v -> stopCurrentApuPlayback());
         next.setOnClickListener(v -> playApuPlaylistOffset(1));
-        TextView[] buttons = {prev, play, stop, next};
+        export.setOnClickListener(v -> exportCurrentApuTrackWav());
+        TextView[] buttons = {prev, play, stop, next, export};
         for (TextView button : buttons) {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(30), 1f);
             params.leftMargin = dp(3);
@@ -4821,9 +8303,249 @@ public final class MainActivity extends Activity {
             apuWaveformView.setActive(false);
         }
         setApuNowText("IDLE");
+        currentApuItem = null;
         if (apuPlayerPlayButton != null) {
             apuPlayerPlayButton.setText("PLAY");
         }
+    }
+
+    private void exportCurrentApuTrackWav() {
+        if (apuExportActive) {
+            showDialogMessage("APU Player", "正在导出 WAV，请稍候。");
+            return;
+        }
+        ApuPlaylistItem item = currentApuItem;
+        if (item == null) {
+            if (apuPlaylistIndex >= 0 && apuPlaylistIndex < apuPlaylist.size()) {
+                item = apuPlaylist.get(apuPlaylistIndex);
+            } else if (!apuPlaylist.isEmpty()) {
+                item = apuPlaylist.get(0);
+                apuPlaylistIndex = 0;
+            }
+        }
+        if (item == null) {
+            showDialogMessage("APU Player", "当前没有可导出的曲目。");
+            return;
+        }
+        if (!APU_KIND_NSF.equals(item.entry.kind) && !APU_KIND_BBK_IMG.equals(item.entry.kind)) {
+            showDialogMessage("APU Player", "暂不支持导出该类型：" + item.entry.kind);
+            return;
+        }
+        final ApuPlaylistItem exportItem = item;
+        try {
+            File dir = mediaOutputDir(APU_EXPORT_DIR);
+            File outFile = uniqueApuExportFile(dir, exportItem);
+            stopCurrentApuPlayback();
+            apuExportActive = true;
+            setApuNowText("EXPORT " + exportItem.entry.title + " / " + exportItem.track.title);
+            if (apuPlayerStatusLabel != null) {
+                apuPlayerStatusLabel.setText("WAV 导出中 · " + outFile.getName());
+            }
+            apuExportThread = new Thread(() -> exportApuTrackWavWorker(exportItem, outFile),
+                    "BBKApuWavExport");
+            apuExportThread.start();
+        } catch (Exception e) {
+            apuExportActive = false;
+            showDialogMessage("APU WAV 导出失败", e.getMessage());
+        }
+    }
+
+    private void exportApuTrackWavWorker(ApuPlaylistItem item, File outFile) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND);
+            long samples;
+            int sampleRate;
+            synchronized (apuNativeProbeLock) {
+                if (APU_KIND_NSF.equals(item.entry.kind)) {
+                    if (!nativeNsfLoad(item.entry.file.getAbsolutePath())) {
+                        throw new IllegalStateException(nativeNsfLastError());
+                    }
+                    if (!nativeNsfSelectTrack(item.track.index)) {
+                        throw new IllegalStateException(nativeNsfLastError());
+                    }
+                    if (!nativeNsfStart()) {
+                        throw new IllegalStateException(nativeNsfLastError());
+                    }
+                    sampleRate = Math.max(8000, nativeNsfSampleRate());
+                    samples = writeApuWavFromReader(outFile, sampleRate, true);
+                    nativeNsfStop();
+                    nativeNsfRelease();
+                } else {
+                    if (!nativeBbkImgMusicLoad(item.entry.file.getAbsolutePath())) {
+                        throw new IllegalStateException(nativeBbkImgMusicLastError());
+                    }
+                    if (!nativeBbkImgMusicStart(item.track.index)) {
+                        throw new IllegalStateException(nativeBbkImgMusicLastError());
+                    }
+                    sampleRate = Math.max(8000, nativeBbkImgMusicSampleRate());
+                    samples = writeApuWavFromReader(outFile, sampleRate, false);
+                    nativeBbkImgMusicStop();
+                    nativeBbkImgMusicRelease();
+                }
+            }
+            long finalSamples = samples;
+            int finalSampleRate = sampleRate;
+            handler.post(() -> {
+                apuExportActive = false;
+                apuExportThread = null;
+                setApuNowText("EXPORT DONE");
+                if (apuPlayerStatusLabel != null) {
+                    apuPlayerStatusLabel.setText("WAV 已保存 · "
+                            + formatApuElapsedTime(finalSamples * 1000L / Math.max(1, finalSampleRate))
+                            + " · " + formatByteSize(outFile.length()));
+                }
+                showDialogMessage("APU WAV 导出完成",
+                        outFile.getAbsolutePath() + "\n\n"
+                                + "采样率：" + finalSampleRate + " Hz\n"
+                                + "格式：Mono PCM 16-bit WAV\n"
+                                + "大小：" + formatByteSize(outFile.length()));
+            });
+        } catch (Exception e) {
+            String message = e.getMessage() == null ? e.toString() : e.getMessage();
+            if (outFile.exists() && outFile.length() == 0) {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+            }
+            try {
+                nativeNsfStop();
+                nativeNsfRelease();
+                nativeBbkImgMusicStop();
+                nativeBbkImgMusicRelease();
+            } catch (Exception ignored) {
+            }
+            handler.post(() -> {
+                apuExportActive = false;
+                apuExportThread = null;
+                setApuNowText("EXPORT FAILED");
+                if (apuPlayerStatusLabel != null) {
+                    apuPlayerStatusLabel.setText("WAV 导出失败");
+                }
+                showDialogMessage("APU WAV 导出失败", message);
+            });
+        }
+    }
+
+    private long writeApuWavFromReader(File outFile, int sampleRate, boolean nsf) throws Exception {
+        short[] buffer = new short[1024];
+        long totalSamples = 0;
+        long maxSamples = (long) sampleRate * APU_EXPORT_MAX_SECONDS;
+        long minSamples = (long) sampleRate * APU_EXPORT_MIN_SECONDS;
+        long trailingLimit = (long) sampleRate * APU_EXPORT_TRAILING_SILENCE_SECONDS;
+        long trailingSilentSamples = 0;
+        try (RandomAccessFile wav = new RandomAccessFile(outFile, "rw")) {
+            wav.setLength(0);
+            writeWavHeader(wav, sampleRate, 0);
+            while (totalSamples < maxSamples && !Thread.currentThread().isInterrupted()) {
+                int read = nsf
+                        ? nativeNsfReadAudio(buffer, buffer.length)
+                        : nativeBbkImgMusicReadAudio(buffer, buffer.length);
+                if (read <= 0) {
+                    Thread.sleep(2);
+                    continue;
+                }
+                wav.write(shortsToLittleEndianBytes(buffer, read));
+                totalSamples += read;
+                if (hasAudibleSamples(buffer, read)) {
+                    trailingSilentSamples = 0;
+                } else {
+                    trailingSilentSamples += read;
+                    if (totalSamples >= minSamples && trailingSilentSamples >= trailingLimit) {
+                        break;
+                    }
+                }
+            }
+            writeWavHeader(wav, sampleRate, totalSamples);
+        }
+        return totalSamples;
+    }
+
+    private byte[] shortsToLittleEndianBytes(short[] samples, int count) {
+        byte[] bytes = new byte[count * 2];
+        for (int i = 0; i < count; i++) {
+            int value = samples[i];
+            bytes[i * 2] = (byte) (value & 0xFF);
+            bytes[i * 2 + 1] = (byte) ((value >> 8) & 0xFF);
+        }
+        return bytes;
+    }
+
+    private boolean hasAudibleSamples(short[] samples, int count) {
+        for (int i = 0; i < count; i++) {
+            if (Math.abs((int) samples[i]) > 16) return true;
+        }
+        return false;
+    }
+
+    private void writeWavHeader(RandomAccessFile wav, int sampleRate, long samples) throws Exception {
+        long dataBytes = samples * 2L;
+        wav.seek(0);
+        wav.writeBytes("RIFF");
+        writeLittle32(wav, Math.min(0xFFFFFFFFL, 36L + dataBytes));
+        wav.writeBytes("WAVE");
+        wav.writeBytes("fmt ");
+        writeLittle32(wav, 16);
+        writeLittle16(wav, 1);
+        writeLittle16(wav, 1);
+        writeLittle32(wav, sampleRate);
+        writeLittle32(wav, sampleRate * 2L);
+        writeLittle16(wav, 2);
+        writeLittle16(wav, 16);
+        wav.writeBytes("data");
+        writeLittle32(wav, Math.min(0xFFFFFFFFL, dataBytes));
+        wav.seek(44 + dataBytes);
+    }
+
+    private void writeLittle16(RandomAccessFile out, int value) throws Exception {
+        out.write(value & 0xFF);
+        out.write((value >> 8) & 0xFF);
+    }
+
+    private void writeLittle32(RandomAccessFile out, long value) throws Exception {
+        out.write((int) (value & 0xFF));
+        out.write((int) ((value >> 8) & 0xFF));
+        out.write((int) ((value >> 16) & 0xFF));
+        out.write((int) ((value >> 24) & 0xFF));
+    }
+
+    private File uniqueApuExportFile(File dir, ApuPlaylistItem item) {
+        String base = sanitizeFileName(item.entry.title + "-" + item.track.title);
+        if (base.isEmpty()) base = "apu-track";
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+        File file = new File(dir, stamp + "-" + base + ".wav");
+        int index = 2;
+        while (file.exists()) {
+            file = new File(dir, stamp + "-" + base + "-" + index + ".wav");
+            index++;
+        }
+        return file;
+    }
+
+    private String sanitizeFileName(String text) {
+        if (text == null) return "";
+        String cleaned = text.replace('\\', '_').replace('/', '_')
+                .replace(':', '_').replace('*', '_').replace('?', '_')
+                .replace('"', '_').replace('<', '_').replace('>', '_')
+                .replace('|', '_').trim();
+        while (cleaned.contains("  ")) {
+            cleaned = cleaned.replace("  ", " ");
+        }
+        return cleaned.length() > 80 ? cleaned.substring(0, 80).trim() : cleaned;
+    }
+
+    private void stopApuExportThread() {
+        Thread thread = apuExportThread;
+        if (thread == null) {
+            apuExportActive = false;
+            return;
+        }
+        thread.interrupt();
+        try {
+            thread.join(800);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        apuExportThread = null;
+        apuExportActive = false;
     }
 
     private void startApuPlaybackClock() {
@@ -4868,6 +8590,11 @@ public final class MainActivity extends Activity {
     }
 
     private void playApuPlaylistItem(ApuPlaylistItem item) {
+        if (apuExportActive) {
+            showDialogMessage("APU Player", "正在导出 WAV，请等待完成后再播放。");
+            return;
+        }
+        currentApuItem = item;
         if (APU_KIND_NSF.equals(item.entry.kind)) {
             playNsfPlaylistItem(item);
             return;
@@ -6602,6 +10329,11 @@ public final class MainActivity extends Activity {
         return (data[offset] & 0xFF) | ((data[offset + 1] & 0xFF) << 8);
     }
 
+    private static void putLittle16(byte[] data, int offset, int value) {
+        data[offset] = (byte) (value & 0xFF);
+        data[offset + 1] = (byte) ((value >> 8) & 0xFF);
+    }
+
     private static int little32(byte[] data, int offset) {
         return (data[offset] & 0xFF)
                 | ((data[offset + 1] & 0xFF) << 8)
@@ -6649,7 +10381,7 @@ public final class MainActivity extends Activity {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
-            return "1.0.4";
+            return "1.0.5";
         }
     }
 
@@ -6688,6 +10420,28 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void adjustCenteredDiskSlot(FrameLayout bar, View leftTools, View rightTools) {
+        if (bar == null || diskLedView == null || leftTools == null || rightTools == null) {
+            return;
+        }
+        int barWidth = bar.getWidth();
+        if (barWidth <= 0 || leftTools.getWidth() <= 0 || rightTools.getWidth() <= 0) {
+            return;
+        }
+        int center = barWidth / 2;
+        int edgeGap = dp(8);
+        int leftLimit = leftTools.getRight() + edgeGap;
+        int rightLimit = rightTools.getLeft() - edgeGap;
+        int halfSpace = Math.min(center - leftLimit, rightLimit - center);
+        int targetWidth = Math.min(dp(86), Math.max(dp(54), halfSpace * 2));
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) diskLedView.getLayoutParams();
+        if (params != null && params.width != targetWidth) {
+            params.width = targetWidth;
+            params.gravity = Gravity.CENTER;
+            diskLedView.setLayoutParams(params);
+        }
+    }
+
     private void showBbkEmulator(boolean showLauncherIfNeeded) {
         stopToolsRuntime();
         toolsUiActive = false;
@@ -6711,6 +10465,8 @@ public final class MainActivity extends Activity {
         DiskLibraryButton diskButton = new DiskLibraryButton(this);
         diskButton.setOnClickListener(v -> openDiskPicker());
 
+        EscButton escButton = new EscButton(this);
+        escButton.setOnTouchListener(this::handleEscButtonTouch);
         diskLedView = new DiskLedView(this);
         diskSaveButton = new DiskSaveButton(this);
         diskSaveButton.setDirty(false);
@@ -6722,44 +10478,53 @@ public final class MainActivity extends Activity {
         printerButton.setPrinting(false);
         printerButton.setVisibility(View.GONE);
 
-        currentImageLabel = new TextView(this);
-        currentImageLabel.setTextColor(0xFFDCE6F1);
-        currentImageLabel.setTextSize(12);
-        currentImageLabel.setSingleLine(true);
-        currentImageLabel.setGravity(Gravity.CENTER);
-        currentImageLabel.setIncludeFontPadding(false);
+        currentImageLabel = new ImageStatusPixelView(this);
         updateCurrentImageLabel();
 
-        modeButton = new InputModeButton(this);
-        modeButton.setMode(inputMode);
-        modeButton.setAlpha(0.58f);
-        modeButton.setOnClickListener(v -> cycleInputMode());
+        modeButton = null;
 
-        LinearLayout bar = new LinearLayout(this);
+        FrameLayout bar = new FrameLayout(this);
         topBar = bar;
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        int initialSafeTop = dp(14);
+        bar.setPadding(dp(10), dp(6) + initialSafeTop, dp(10), dp(6));
         bar.setBackgroundColor(0xF00B0F12);
-        bar.addView(diskButton, new LinearLayout.LayoutParams(dp(48), dp(34)));
-        LinearLayout.LayoutParams ledParams = new LinearLayout.LayoutParams(dp(42), dp(32));
-        ledParams.leftMargin = dp(4);
+
+        LinearLayout leftTools = new LinearLayout(this);
+        int topToolW = dp(42);
+        int topToolH = dp(34);
+        int topToolGap = dp(6);
+        leftTools.setOrientation(LinearLayout.HORIZONTAL);
+        leftTools.setGravity(Gravity.CENTER_VERTICAL);
+        leftTools.addView(escButton, new LinearLayout.LayoutParams(topToolW, topToolH));
+        LinearLayout.LayoutParams diskParams = new LinearLayout.LayoutParams(topToolW, topToolH);
+        diskParams.leftMargin = topToolGap;
+        leftTools.addView(diskButton, diskParams);
+        FrameLayout.LayoutParams leftParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        bar.addView(leftTools, leftParams);
+
+        FrameLayout.LayoutParams ledParams = new FrameLayout.LayoutParams(dp(86), dp(32),
+                Gravity.CENTER);
         bar.addView(diskLedView, ledParams);
-        LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(dp(34), dp(32));
-        saveParams.leftMargin = dp(4);
-        bar.addView(diskSaveButton, saveParams);
-        LinearLayout.LayoutParams captureParams = new LinearLayout.LayoutParams(dp(34), dp(32));
-        captureParams.leftMargin = dp(4);
-        bar.addView(captureButton, captureParams);
-        LinearLayout.LayoutParams printerParams = new LinearLayout.LayoutParams(dp(34), dp(32));
-        printerParams.leftMargin = dp(4);
-        bar.addView(printerButton, printerParams);
-        View spacer = new View(this);
-        bar.addView(spacer, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams modeParams = new LinearLayout.LayoutParams(dp(42), dp(32));
-        modeParams.leftMargin = dp(10);
-        bar.addView(modeButton, modeParams);
+
+        LinearLayout rightTools = new LinearLayout(this);
+        rightTools.setOrientation(LinearLayout.HORIZONTAL);
+        rightTools.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(topToolW, topToolH);
+        rightTools.addView(diskSaveButton, saveParams);
+        LinearLayout.LayoutParams captureParams = new LinearLayout.LayoutParams(topToolW, topToolH);
+        captureParams.leftMargin = topToolGap;
+        rightTools.addView(captureButton, captureParams);
+        LinearLayout.LayoutParams printerParams = new LinearLayout.LayoutParams(topToolW, topToolH);
+        printerParams.leftMargin = topToolGap;
+        rightTools.addView(printerButton, printerParams);
+        FrameLayout.LayoutParams rightParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END | Gravity.CENTER_VERTICAL);
+        bar.addView(rightTools, rightParams);
+        bar.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) ->
+                adjustCenteredDiskSlot(bar, leftTools, rightTools));
 
         boolean landscape = isLandscapeMode();
         LinearLayout root = new LinearLayout(this);
@@ -6767,7 +10532,7 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(Color.BLACK);
         root.addView(bar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(74)));
+                dp(54) + initialSafeTop));
         root.addView(currentImageLabel, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(22)));
         if (landscape) {
@@ -6784,8 +10549,9 @@ public final class MainActivity extends Activity {
         } else {
             root.addView(emulatorView, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+            int panelHeight = currentDevice.machine == MACHINE_BBK ? dp(310) : dp(220);
             root.addView(gamepadView, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(220)));
+                    LinearLayout.LayoutParams.MATCH_PARENT, panelHeight));
         }
 
         setContentView(root, new ViewGroup.LayoutParams(
@@ -6958,6 +10724,7 @@ public final class MainActivity extends Activity {
             audioOutput.stop();
             audioOutput = null;
         }
+        setCurrentImageLoading(false);
         if (wasRunning) {
             appendBasicLog("主模拟器运行停止: machine=" + currentDevice.name);
         }
@@ -7059,6 +10826,18 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQUEST_GRA_IMAGE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                handleGraImageSelected(data.getData());
+            }
+            return;
+        }
+        if (requestCode == REQUEST_LPC_LAB_WAV) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                handleLpcLabWavSelected(data.getData());
+            }
+            return;
+        }
         if (requestCode != REQUEST_OPEN_DISK || resultCode != RESULT_OK || data == null) {
             return;
         }
@@ -7137,7 +10916,7 @@ public final class MainActivity extends Activity {
         return super.onGenericMotionEvent(event);
     }
 
-    private void applySafeAreaInsets(LinearLayout root, LinearLayout bar) {
+    private void applySafeAreaInsets(LinearLayout root, ViewGroup bar) {
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             int safeTop = dp(14);
             int safeBottom = dp(12);
@@ -7168,32 +10947,58 @@ public final class MainActivity extends Activity {
     }
 
     private void showLauncher() {
+        boolean bbkLauncher = currentDevice.machine == MACHINE_BBK;
+        boolean landscape = isLandscapeMode();
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(16), dp(14), dp(16), dp(8));
+        if (bbkLauncher) {
+            content.setBackground(makeRetroPanelDrawable(0xEAF1F1EE, 0x55FFFFFF, dp(12), dp(1)));
+        }
 
         TextView title = new TextView(this);
         title.setText(currentDevice.launcherTitle);
-        title.setTextSize(22);
-        title.setTextColor(Color.WHITE);
+        title.setTextSize(bbkLauncher ? 20 : 22);
+        title.setTextColor(bbkLauncher ? 0xFF151A1A : Color.WHITE);
+        if (bbkLauncher) {
+            title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        }
         title.setGravity(Gravity.CENTER_HORIZONTAL);
         content.addView(title, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        if (bbkLauncher) {
+            ImageView deviceImage = new ImageView(this);
+            deviceImage.setImageResource(R.drawable.bbk_computer_icon);
+            deviceImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            deviceImage.setAdjustViewBounds(false);
+            deviceImage.setContentDescription(currentDevice.launcherTitle);
+            LinearLayout.LayoutParams imageParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, landscape ? dp(126) : dp(154));
+            imageParams.topMargin = dp(12);
+            imageParams.bottomMargin = dp(6);
+            imageParams.leftMargin = dp(2);
+            imageParams.rightMargin = dp(2);
+            content.addView(deviceImage, imageParams);
+        }
+
         TextView about = new TextView(this);
         about.setText(currentDevice.launcherAbout);
-        about.setTextSize(13);
-        about.setTextColor(0xFFE4E8EE);
-        about.setLineSpacing(dp(2), 1.02f);
-        about.setPadding(0, dp(10), 0, dp(10));
+        about.setTextSize(bbkLauncher ? 15 : 13);
+        about.setTextColor(bbkLauncher ? 0xF5232828 : 0xFFE4E8EE);
+        about.setGravity(bbkLauncher ? Gravity.CENTER_HORIZONTAL : Gravity.NO_GRAVITY);
+        about.setLineSpacing(bbkLauncher ? dp(6) : dp(2), bbkLauncher ? 1.0f : 1.02f);
+        about.setPadding(0, bbkLauncher ? dp(8) : dp(10), 0, dp(10));
         content.addView(about);
 
-        RetroComputerView retroView = new RetroComputerView(this);
-        LinearLayout.LayoutParams retroParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(118));
-        retroParams.topMargin = dp(2);
-        retroParams.bottomMargin = dp(4);
-        content.addView(retroView, retroParams);
+        if (!bbkLauncher) {
+            RetroComputerView retroView = new RetroComputerView(this);
+            LinearLayout.LayoutParams retroParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(118));
+            retroParams.topMargin = dp(2);
+            retroParams.bottomMargin = dp(4);
+            content.addView(retroView, retroParams);
+        }
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
@@ -7213,6 +11018,10 @@ public final class MainActivity extends Activity {
         dialogHolder[0] = dialog;
         dialog.setCanceledOnTouchOutside(true);
         dialog.show();
+        Window window = dialog.getWindow();
+        if (bbkLauncher && window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
     }
 
     private void openDiskPicker() {
@@ -7376,6 +11185,30 @@ public final class MainActivity extends Activity {
         addDivider(parent);
     }
 
+    private void addToolsHomeActionRow(LinearLayout parent, String title, String detail,
+                                       int color, Runnable action) {
+        LinearLayout row = makeDiskRow(action);
+        RetroLcdGlyphTextView titleView = new RetroLcdGlyphTextView(this);
+        titleView.setText(toToolsHomeGlyphTitle(title));
+        titleView.setPixelTextColor(color);
+        titleView.setCellDp(isLandscapeMode() ? 2.25f : 2.55f);
+        titleView.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        titleView.setPadding(0, dp(1), 0, dp(1));
+        row.addView(titleView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(isLandscapeMode() ? 36 : 40)));
+        row.addView(makeDiskRowDetail(detail));
+        parent.addView(row);
+        addDivider(parent);
+    }
+
+    private String toToolsHomeGlyphTitle(String title) {
+        if ("APU Player".equals(title)) return "APU PLAYER";
+        if ("LPC Lab".equals(title)) return "LPC LAB";
+        if ("8bit 影像工坊".equals(title)) return "8BIT WORKSHOP";
+        if ("GRA 图片浏览器".equals(title)) return "GRA VIEWER";
+        return "TOOLS";
+    }
+
     private void addDiskChoiceRow(LinearLayout parent, String title, Runnable action) {
         LinearLayout row = makeDiskRow(action);
         row.addView(makeDiskRowTitle(title, 0xFFEAF0F4, false));
@@ -7492,12 +11325,14 @@ public final class MainActivity extends Activity {
         titleView.setIncludeFontPadding(false);
         header.addView(titleView);
 
-        TextView detailView = new TextView(this);
-        detailView.setText("  " + detail);
-        detailView.setTextColor(0xFF9AA8B8);
-        detailView.setTextSize(12);
-        detailView.setIncludeFontPadding(false);
-        header.addView(detailView);
+        if (detail != null && !detail.trim().isEmpty()) {
+            TextView detailView = new TextView(this);
+            detailView.setText("  " + detail);
+            detailView.setTextColor(0xFF9AA8B8);
+            detailView.setTextSize(12);
+            detailView.setIncludeFontPadding(false);
+            header.addView(detailView);
+        }
 
         parent.addView(header);
     }
@@ -8290,7 +12125,7 @@ public final class MainActivity extends Activity {
 
         EditText deviceInput = new EditText(this);
         deviceInput.setSingleLine(true);
-        deviceInput.setText(releaseDeviceCode());
+        deviceInput.setText(releaseNumericDeviceCode());
         deviceInput.setSelectAllOnFocus(true);
         deviceInput.setGravity(Gravity.CENTER);
         deviceInput.setTextColor(0xFFFFFFFF);
@@ -8306,6 +12141,27 @@ public final class MainActivity extends Activity {
         inputParams.topMargin = dp(4);
         inputParams.bottomMargin = dp(10);
         content.addView(deviceInput, inputParams);
+
+        TextView windowLabel = makeCenteredDialogText("通用码有效分钟数", 13, 0xFF9AA8B8);
+        content.addView(windowLabel, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        EditText windowInput = new EditText(this);
+        windowInput.setSingleLine(true);
+        windowInput.setText(String.valueOf(AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES));
+        windowInput.setSelectAllOnFocus(true);
+        windowInput.setGravity(Gravity.CENTER);
+        windowInput.setTextColor(0xFFFFFFFF);
+        windowInput.setHintTextColor(0x889AA8B8);
+        windowInput.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        windowInput.setTextSize(16);
+        windowInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        windowInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4)});
+        LinearLayout.LayoutParams windowParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        windowParams.topMargin = dp(4);
+        windowParams.bottomMargin = dp(10);
+        content.addView(windowInput, windowParams);
 
         TextView deviceAuth = makeCenteredDialogText("", 22, 0xFF4AE283);
         deviceAuth.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -8333,7 +12189,7 @@ public final class MainActivity extends Activity {
         buttonsParams.topMargin = dp(14);
         content.addView(buttons, buttonsParams);
 
-        TextView refreshCode = makeToolChromeButton("刷新");
+        TextView refreshCode = makeToolChromeButton("新通用码");
         TextView copyDevice = makeToolChromeButton("复制设备");
         TextView copyGlobal = makeToolChromeButton("复制通用");
         TextView close = makeToolChromeButton("关闭");
@@ -8358,27 +12214,26 @@ public final class MainActivity extends Activity {
         Runnable refresh = () -> {
             long now = System.currentTimeMillis();
             DebugAuthVersion version = DEBUG_AUTH_VERSIONS[selectedVersionIndex[0]];
-            long currentSlot = Math.max(0L, now / version.windowMs);
-            if (manualSlot[0] >= 0L && currentSlot >= manualSlot[0]) {
+            int windowMinutes = parseAuthWindowMinutes(windowInput.getText());
+            long windowMs = authWindowMsForMinutes(windowMinutes);
+            long currentSlot = Math.max(0L, now / windowMs);
+            if (manualSlot[0] >= 0L && manualSlot[0] < currentSlot) {
                 manualSlot[0] = -1L;
             }
             long slot = manualSlot[0] >= 0L ? manualSlot[0] : currentSlot;
-            long slotTime = slot * version.windowMs;
-            long slotEnd = slotTime + version.windowMs;
+            long slotEnd = (slot + 1L) * windowMs;
+            long slotTime = now;
             latestDeviceCode[0] = normalizeReleaseDeviceCode(deviceInput.getText().toString());
             latestDeviceAuth[0] = generateReleaseAuthCode(true, slotTime, latestDeviceCode[0], version);
-            latestGlobalAuth[0] = generateReleaseAuthCode(false, slotTime, releaseDeviceCode(), version);
+            latestGlobalAuth[0] = generateWindowedGlobalReleaseAuthCodeForSlot(
+                    slot, windowMinutes, version.versionCode);
             deviceAuth.setText("设备授权码  " + latestDeviceAuth[0]
                     + (version.devicePermanent ? "  永久" : ""));
             globalAuth.setText("通用授权码  " + latestGlobalAuth[0]);
-            if (manualSlot[0] >= 0L) {
-                long remain = Math.max(0L, slotEnd - now);
-                remainText.setText(version.label + " · 通用码手动刷新 · 新窗口码可立即使用 · 剩余 "
-                        + (remain / 1000L) + " 秒");
-            } else {
-                long remain = Math.max(0L, slotEnd - now);
-                remainText.setText(version.label + " · 通用码有效剩余 " + (remain / 1000L) + " 秒");
-            }
+            long remain = Math.max(0L, slotEnd - now);
+            String windowLabelText = slot > currentSlot ? "新通用码窗口" : "通用码当前窗口";
+            remainText.setText(version.label + " · " + windowLabelText + " · "
+                    + windowMinutes + "分钟 · 剩余 " + (remain / 1000L) + " 秒");
         };
         for (int i = 0; i < DEBUG_AUTH_VERSIONS.length; i++) {
             final int index = i;
@@ -8411,14 +12266,27 @@ public final class MainActivity extends Activity {
             public void afterTextChanged(Editable s) {
             }
         });
+        windowInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                manualSlot[0] = -1L;
+                refresh.run();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
         refreshCode.setOnClickListener(v -> {
             long now = System.currentTimeMillis();
-            DebugAuthVersion version = DEBUG_AUTH_VERSIONS[selectedVersionIndex[0]];
-            if (version.acceptsNextWindow) {
-                manualSlot[0] = Math.max(0L, now / version.windowMs) + 1L;
-            } else {
-                manualSlot[0] = -1L;
-            }
+            int windowMinutes = parseAuthWindowMinutes(windowInput.getText());
+            long currentSlot = Math.max(0L, now / authWindowMsForMinutes(windowMinutes));
+            long baseSlot = manualSlot[0] >= 0L ? Math.max(manualSlot[0], currentSlot) : currentSlot;
+            manualSlot[0] = baseSlot + 1L;
             refresh.run();
         });
         copyDevice.setOnClickListener(v -> copyToClipboard("设备授权码", latestDeviceAuth[0]));
@@ -8461,6 +12329,21 @@ public final class MainActivity extends Activity {
         params.leftMargin = dp(3);
         params.rightMargin = dp(3);
         return params;
+    }
+
+    private int parseAuthWindowMinutes(CharSequence value) {
+        int minutes = AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES;
+        if (value != null) {
+            String raw = value.toString().replaceAll("[^0-9]", "");
+            if (!raw.isEmpty()) {
+                try {
+                    minutes = Integer.parseInt(raw);
+                } catch (NumberFormatException ignored) {
+                    minutes = AUTH_GLOBAL_DEFAULT_WINDOW_MINUTES;
+                }
+            }
+        }
+        return clampAuthWindowMinutes(minutes);
     }
 
     private String formatByteSize(long bytes) {
@@ -8605,6 +12488,13 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void captureScreenRecordingAudio(short[] samples, int offset, int count, int sampleRate) {
+        ScreenRecorder recorder = screenRecorder;
+        if (recorder != null && recorder.isRecording()) {
+            recorder.captureAudio(samples, offset, count, sampleRate);
+        }
+    }
+
     private boolean supportsVirtualPrinter() {
         return currentDevice.machine == MACHINE_BBK;
     }
@@ -8682,11 +12572,29 @@ public final class MainActivity extends Activity {
         if (emulatorView != null) {
             emulatorView.setPrinterPreview(paper, focusY, active);
         }
+        setPrinterPreviewUiActive(active);
     }
 
     private void clearPrinterPreview() {
         if (emulatorView != null) {
             emulatorView.clearPrinterPreview();
+        }
+        setPrinterPreviewUiActive(false);
+    }
+
+    private void setPrinterPreviewUiActive(boolean active) {
+        if (gamepadView != null) {
+            gamepadView.setPrinterPreviewActive(active);
+        }
+        if (gamepadView == null || currentDevice.machine != MACHINE_BBK || isLandscapeMode()) {
+            return;
+        }
+        ViewGroup.LayoutParams params = gamepadView.getLayoutParams();
+        if (params == null) return;
+        int targetHeight = active ? dp(246) : dp(310);
+        if (params.height != targetHeight) {
+            params.height = targetHeight;
+            gamepadView.setLayoutParams(params);
         }
     }
 
@@ -8789,6 +12697,12 @@ public final class MainActivity extends Activity {
         currentImageLabel.setText(name);
     }
 
+    private void setCurrentImageLoading(boolean loading) {
+        if (currentImageLabel != null) {
+            currentImageLabel.setLoading(loading);
+        }
+    }
+
     private void handleLaunchIntent(Intent intent) {
         if (intent == null) return;
         String romPath = intent.getStringExtra("romPath");
@@ -8872,13 +12786,17 @@ public final class MainActivity extends Activity {
         boolean recording = ensureDir(new File(root, SCREEN_RECORDING_DIR));
         boolean print = ensureDir(new File(root, PRINT_DIR));
         boolean eightBitMedia = ensureDir(new File(root, EIGHT_BIT_MEDIA_DIR));
+        boolean apuExport = ensureDir(new File(root, APU_EXPORT_DIR));
+        boolean lpcLab = ensureDir(new File(root, LPC_LAB_DIR));
         boolean userCustom = ensureDir(new File(root, USER_CUSTOM_IMAGE_FOLDER));
         appendDebugLog("ensure user image dirs: root=" + root.getAbsolutePath()
                 + " publicAccess=" + hasPublicStorageAccess()
                 + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx + " YX-VCD=" + yxVcd
                 + " NSF=" + nsf + " screenshot=" + screenshot
                 + " recording=" + recording + " print=" + print
-                + " 8bit=" + eightBitMedia + " USERIMG=" + userCustom);
+                + " 8bit=" + eightBitMedia + " WAV=" + apuExport
+                + " LPC Lab=" + lpcLab
+                + " USERIMG=" + userCustom);
         appendBasicLog("目录检查: publicAccess=" + hasPublicStorageAccess()
                 + " root=" + sanitizeLogText(root.getAbsolutePath(), 120));
     }
@@ -8919,7 +12837,7 @@ public final class MainActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             new AlertDialog.Builder(this)
                     .setTitle("需要存储目录权限")
-                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD、NSF、USERIMG、screenshot、screen recording、Print，并让导入镜像和画面、打印文件保存进入对应目录，需要授予“管理所有文件”权限。")
+                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD、NSF、WAV、LPC Lab、USERIMG、screenshot、screen recording、Print，并让导入镜像、画面、音频导出、LPC 导出和打印文件保存进入对应目录，需要授予“管理所有文件”权限。")
                     .setPositiveButton("去授权", (dialog, which) -> openManageStorageSettings())
                     .setNegativeButton("稍后", (dialog, which) ->
                             appendDebugLog("manage storage permission postponed"))
@@ -9260,7 +13178,11 @@ public final class MainActivity extends Activity {
 
     private void cycleInputMode() {
         userSelectedInputMode = true;
-        inputMode = (inputMode + 1) % 3;
+        applyInputMode((inputMode + 1) % 3);
+    }
+
+    private void applyInputMode(int newMode) {
+        inputMode = newMode;
         if (modeButton != null) {
             modeButton.setMode(inputMode);
         }
@@ -9280,6 +13202,22 @@ public final class MainActivity extends Activity {
             mouseFrictionDistance = 0f;
             nativeSetMouse(0, 0, 0);
         }
+    }
+
+    private boolean handleEscButtonTouch(View view, MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            view.setPressed(true);
+            nativeSetKey(0x29, true);
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            nativeSetKey(0x29, false);
+            view.setPressed(false);
+            return true;
+        }
+        return true;
     }
 
     private void autoSwitchToMouseModeIfRequested() {
@@ -9785,6 +13723,9 @@ public final class MainActivity extends Activity {
         }
 
         private void writeFully(AudioTrack track, short[] buffer, int sampleCount) {
+            if (sampleCount > 0) {
+                activity.captureScreenRecordingAudio(buffer, 0, sampleCount, sampleRate);
+            }
             int offset = 0;
             while (active && offset < sampleCount) {
                 int wrote = track.write(buffer, offset, sampleCount - offset,
@@ -10228,6 +14169,344 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final class LcdGlyph {
+        final String[] rows;
+        final int width;
+        final int height;
+
+        LcdGlyph(int width, String... rows) {
+            this.rows = rows == null ? new String[0] : rows;
+            int max = Math.max(0, width);
+            for (String row : this.rows) {
+                if (row != null) max = Math.max(max, row.length());
+            }
+            this.width = max;
+            this.height = this.rows.length;
+        }
+
+        boolean lit(int row, int col) {
+            if (row < 0 || row >= rows.length) return false;
+            String line = rows[row];
+            if (line == null || col < 0 || col >= line.length()) return false;
+            char ch = line.charAt(col);
+            return ch != '.' && ch != '0' && ch != ' ';
+        }
+    }
+
+    private static final class RetroLcdGlyphTextView extends View {
+        private final Paint dotPaint = new Paint();
+        private final HashMap<Character, LcdGlyph> glyphCache = new HashMap<>();
+        private String textValue = "";
+        private int textColor = 0xFF4AE283;
+        private int gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+        private float cellDp = 2.5f;
+
+        RetroLcdGlyphTextView(Activity activity) {
+            super(activity);
+            dotPaint.setAntiAlias(false);
+            dotPaint.setStyle(Paint.Style.FILL);
+            setWillNotDraw(false);
+        }
+
+        void setText(String text) {
+            textValue = text == null ? "" : text;
+            requestLayout();
+            invalidate();
+        }
+
+        void setPixelTextColor(int color) {
+            textColor = color;
+            invalidate();
+        }
+
+        void setGravity(int value) {
+            gravity = value;
+            invalidate();
+        }
+
+        void setCellDp(float value) {
+            cellDp = Math.max(1.6f, value);
+            requestLayout();
+            invalidate();
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int width = MeasureSpec.getSize(widthMeasureSpec);
+            if (width <= 0) width = getResources().getDisplayMetrics().widthPixels;
+            float pitch = cellPitch();
+            int desired = Math.round(12f * pitch) + getPaddingTop() + getPaddingBottom();
+            desired = Math.max(desired, Math.round(32f * getResources().getDisplayMetrics().density));
+            setMeasuredDimension(resolveSize(width, widthMeasureSpec),
+                    resolveSize(desired, heightMeasureSpec));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            String raw = textValue == null ? "" : textValue;
+            if (raw.isEmpty()) return;
+            int width = getWidth();
+            int height = getHeight();
+            if (width <= 0 || height <= 0) return;
+
+            int totalCols = totalGlyphColumns(raw);
+            int maxRows = maxGlyphRows(raw);
+            if (totalCols <= 0 || maxRows <= 0) return;
+            float available = Math.max(1f, width - getPaddingLeft() - getPaddingRight());
+            float pitch = Math.min(cellPitch(), available / totalCols);
+            pitch = Math.max(1f, pitch);
+            float dot = Math.max(1f, pitch * 0.70f);
+            float inset = (pitch - dot) * 0.5f;
+            float drawnWidth = totalCols * pitch;
+            float drawnHeight = maxRows * pitch;
+            float left = getPaddingLeft();
+            float top = getPaddingTop();
+            int horizontal = gravity & Gravity.HORIZONTAL_GRAVITY_MASK;
+            int vertical = gravity & Gravity.VERTICAL_GRAVITY_MASK;
+            if (horizontal == Gravity.CENTER_HORIZONTAL || gravity == Gravity.CENTER) {
+                left += (available - drawnWidth) * 0.5f;
+            } else if (horizontal == Gravity.RIGHT) {
+                left += available - drawnWidth;
+            }
+            float verticalAvailable = Math.max(1f, height - getPaddingTop() - getPaddingBottom());
+            if (vertical == Gravity.CENTER_VERTICAL || gravity == Gravity.CENTER) {
+                top += (verticalAvailable - drawnHeight) * 0.5f;
+            } else if (vertical == Gravity.BOTTOM) {
+                top += verticalAvailable - drawnHeight;
+            }
+
+            int dimColor = (textColor & 0x00FFFFFF) | 0x16000000;
+            int shadowColor = (textColor & 0x00FFFFFF) | 0x5A000000;
+            float cursor = left;
+            for (int i = 0; i < raw.length(); i++) {
+                LcdGlyph glyph = glyphFor(raw.charAt(i));
+                float glyphTop = top + (maxRows - glyph.height) * pitch * 0.5f;
+                drawGlyph(canvas, glyph, cursor, glyphTop, pitch, dot, inset,
+                        dimColor, shadowColor);
+                cursor += (glyph.width + 1) * pitch;
+            }
+        }
+
+        private float cellPitch() {
+            return cellDp * getResources().getDisplayMetrics().density;
+        }
+
+        private int totalGlyphColumns(String text) {
+            int cols = 0;
+            for (int i = 0; i < text.length(); i++) {
+                LcdGlyph glyph = glyphFor(text.charAt(i));
+                cols += glyph.width;
+                if (i < text.length() - 1) cols += 1;
+            }
+            return cols;
+        }
+
+        private int maxGlyphRows(String text) {
+            int rows = 0;
+            for (int i = 0; i < text.length(); i++) {
+                rows = Math.max(rows, glyphFor(text.charAt(i)).height);
+            }
+            return rows;
+        }
+
+        private void drawGlyph(Canvas canvas, LcdGlyph glyph, float left, float top,
+                               float pitch, float dot, float inset,
+                               int dimColor, int shadowColor) {
+            if (glyph == null || glyph.width <= 0 || glyph.height <= 0) return;
+            for (int y = 0; y < glyph.height; y++) {
+                for (int x = 0; x < glyph.width; x++) {
+                    float dx = left + x * pitch + inset;
+                    float dy = top + y * pitch + inset;
+                    dotPaint.setColor(dimColor);
+                    canvas.drawRect(dx, dy, dx + dot, dy + dot, dotPaint);
+                    if (!glyph.lit(y, x)) continue;
+                    dotPaint.setColor(shadowColor);
+                    canvas.drawRect(dx + 0.6f, dy + 0.6f,
+                            dx + dot + 0.6f, dy + dot + 0.6f, dotPaint);
+                    dotPaint.setColor(textColor);
+                    canvas.drawRect(dx, dy, dx + dot, dy + dot, dotPaint);
+                }
+            }
+        }
+
+        private LcdGlyph glyphFor(char raw) {
+            char ch = Character.toUpperCase(raw);
+            LcdGlyph cached = glyphCache.get(ch);
+            if (cached != null) return cached;
+            LcdGlyph glyph = createGlyph(ch);
+            glyphCache.put(ch, glyph);
+            return glyph;
+        }
+
+        private LcdGlyph createGlyph(char ch) {
+            switch (ch) {
+                case ' ': return new LcdGlyph(3);
+                case '.': return glyph(".....", ".....", ".....", ".....", ".....", ".11..", ".11..");
+                case '-': return glyph(".....", ".....", ".....", "11111", ".....", ".....", ".....");
+                case '0': return glyph(".111.", "1...1", "1..11", "1.1.1", "11..1", "1...1", ".111.");
+                case '1': return glyph("..1..", ".11..", "..1..", "..1..", "..1..", "..1..", ".111.");
+                case '2': return glyph(".111.", "1...1", "....1", "...1.", "..1..", ".1...", "11111");
+                case '3': return glyph("1111.", "....1", "...1.", "..11.", "....1", "1...1", ".111.");
+                case '4': return glyph("...1.", "..11.", ".1.1.", "1..1.", "11111", "...1.", "...1.");
+                case '5': return glyph("11111", "1....", "1111.", "....1", "....1", "1...1", ".111.");
+                case '6': return glyph(".111.", "1....", "1....", "1111.", "1...1", "1...1", ".111.");
+                case '7': return glyph("11111", "....1", "...1.", "..1..", ".1...", ".1...", ".1...");
+                case '8': return glyph(".111.", "1...1", "1...1", ".111.", "1...1", "1...1", ".111.");
+                case '9': return glyph(".111.", "1...1", "1...1", ".1111", "....1", "....1", ".111.");
+                case 'A': return glyph(".111.", "1...1", "1...1", "11111", "1...1", "1...1", "1...1");
+                case 'B': return glyph("1111.", "1...1", "1...1", "1111.", "1...1", "1...1", "1111.");
+                case 'C': return glyph(".1111", "1....", "1....", "1....", "1....", "1....", ".1111");
+                case 'D': return glyph("1111.", "1...1", "1...1", "1...1", "1...1", "1...1", "1111.");
+                case 'E': return glyph("11111", "1....", "1....", "1111.", "1....", "1....", "11111");
+                case 'F': return glyph("11111", "1....", "1....", "1111.", "1....", "1....", "1....");
+                case 'G': return glyph(".1111", "1....", "1....", "1.111", "1...1", "1...1", ".1111");
+                case 'H': return glyph("1...1", "1...1", "1...1", "11111", "1...1", "1...1", "1...1");
+                case 'I': return glyph("11111", "..1..", "..1..", "..1..", "..1..", "..1..", "11111");
+                case 'J': return glyph("..111", "...1.", "...1.", "...1.", "...1.", "1..1.", ".11..");
+                case 'K': return glyph("1...1", "1..1.", "1.1..", "11...", "1.1..", "1..1.", "1...1");
+                case 'L': return glyph("1....", "1....", "1....", "1....", "1....", "1....", "11111");
+                case 'M': return glyph("1...1", "11.11", "1.1.1", "1...1", "1...1", "1...1", "1...1");
+                case 'N': return glyph("1...1", "11..1", "1.1.1", "1..11", "1...1", "1...1", "1...1");
+                case 'O': return glyph(".111.", "1...1", "1...1", "1...1", "1...1", "1...1", ".111.");
+                case 'P': return glyph("1111.", "1...1", "1...1", "1111.", "1....", "1....", "1....");
+                case 'Q': return glyph(".111.", "1...1", "1...1", "1...1", "1.1.1", "1..1.", ".11.1");
+                case 'R': return glyph("1111.", "1...1", "1...1", "1111.", "1.1..", "1..1.", "1...1");
+                case 'S': return glyph(".1111", "1....", "1....", ".111.", "....1", "....1", "1111.");
+                case 'T': return glyph("11111", "..1..", "..1..", "..1..", "..1..", "..1..", "..1..");
+                case 'U': return glyph("1...1", "1...1", "1...1", "1...1", "1...1", "1...1", ".111.");
+                case 'V': return glyph("1...1", "1...1", "1...1", "1...1", ".1.1.", ".1.1.", "..1..");
+                case 'W': return glyph("1...1", "1...1", "1...1", "1.1.1", "1.1.1", "11.11", "1...1");
+                case 'X': return glyph("1...1", ".1.1.", "..1..", "..1..", "..1..", ".1.1.", "1...1");
+                case 'Y': return glyph("1...1", ".1.1.", "..1..", "..1..", "..1..", "..1..", "..1..");
+                case 'Z': return glyph("11111", "....1", "...1.", "..1..", ".1...", "1....", "11111");
+                case '影': return glyph(
+                        "11110..10100",
+                        "10010..10010",
+                        "11110..10001",
+                        "10010..11100",
+                        "11110..10100",
+                        "..100..10010",
+                        "111110.10001",
+                        "..100.......",
+                        ".1110..10100",
+                        "10001...1010",
+                        "11110....101",
+                        "............");
+                case '像': return glyph(
+                        ".10..111100",
+                        ".10..100100",
+                        "100.111110",
+                        "100...10100",
+                        "100..111100",
+                        "1010.101000",
+                        "10100111110",
+                        ".10..101000",
+                        ".10.1111000",
+                        ".10..101100",
+                        ".10.1000100",
+                        "............");
+                case '工': return glyph(
+                        "111111111111",
+                        ".....11.....",
+                        ".....11.....",
+                        ".....11.....",
+                        ".....11.....",
+                        ".....11.....",
+                        ".....11.....",
+                        ".....11.....",
+                        ".....11.....",
+                        ".....11.....",
+                        "111111111111",
+                        "............");
+                case '坊': return glyph(
+                        ".10...100...",
+                        ".10.1111110.",
+                        "111...100...",
+                        ".10...100...",
+                        ".10.111110..",
+                        ".10.100010..",
+                        ".10.100010..",
+                        ".10.100010..",
+                        ".111100010..",
+                        ".10.100100..",
+                        "....101000..",
+                        "....110000..");
+                case '图': return glyph(
+                        "111111111111",
+                        "100000000001",
+                        "101111111101",
+                        "101000001101",
+                        "101001011101",
+                        "101000111101",
+                        "101001011101",
+                        "101010001101",
+                        "101111111101",
+                        "100000000001",
+                        "111111111111",
+                        "............");
+                case '片': return glyph(
+                        "..111111110.",
+                        "..10........",
+                        "..10........",
+                        "111111110...",
+                        "..10..10....",
+                        "..10..10....",
+                        "..111110....",
+                        "..10..10....",
+                        "..10..10....",
+                        "..10..10....",
+                        ".010..10....",
+                        "1000..10....");
+                case '浏': return glyph(
+                        "1...1..1..1.",
+                        ".1..1..1..1.",
+                        "..1.11111.1.",
+                        "1.....1...1.",
+                        ".1...1.1..1.",
+                        "..1.1...1.1.",
+                        "...1..1...1.",
+                        "..1.1.1...1.",
+                        ".1.1...1.1.",
+                        "1.........1.",
+                        ".....1....1.",
+                        ".....1....1.");
+                case '览': return glyph(
+                        "101010101010",
+                        "101010101010",
+                        "111111111110",
+                        "...100100...",
+                        "111111111100",
+                        "100000000100",
+                        "111111111100",
+                        "....1100....",
+                        ".111111110..",
+                        "100100100100",
+                        "100100100100",
+                        "111000111000");
+                case '器': return glyph(
+                        "11110..11110",
+                        "10010..10010",
+                        "11110..11110",
+                        "....1111....",
+                        "111111111111",
+                        "....1111....",
+                        "11110..11110",
+                        "10010..10010",
+                        "11110..11110",
+                        "...10..10...",
+                        "..100..010..",
+                        ".100....010.");
+                default:
+                    return glyph("11111", "1...1", "1.1.1", "1...1", "1.1.1", "1...1", "11111");
+            }
+        }
+
+        private LcdGlyph glyph(String... rows) {
+            return new LcdGlyph(0, rows);
+        }
+    }
+
     private final class RetroPixelTextView extends View {
         private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final TextPaint sourcePaint = new TextPaint();
@@ -10631,45 +14910,65 @@ public final class MainActivity extends Activity {
         private final int outputWidth = sourceWidth * 2;
         private final int outputHeight = sourceHeight * 2;
         private final int[] pixels = new int[sourceWidth * sourceHeight];
-        private final Bitmap bitmap = Bitmap.createBitmap(sourceWidth, sourceHeight, Bitmap.Config.ARGB_8888);
-        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-        private final RectF dest = new RectF();
-        private MediaRecorder mediaRecorder;
-        private Surface surface;
+        private final int[] outputPixels = new int[outputWidth * outputHeight];
+        private final MediaCodec.BufferInfo videoBufferInfo = new MediaCodec.BufferInfo();
+        private final MediaCodec.BufferInfo audioBufferInfo = new MediaCodec.BufferInfo();
+        private final Object audioLock = new Object();
+        private final ArrayDeque<short[]> audioQueue = new ArrayDeque<>();
+        private AvcEncoderConfig videoConfig;
+        private MediaCodec videoEncoder;
+        private MediaCodec audioEncoder;
+        private MediaMuxer muxer;
         private Thread thread;
+        private int videoTrackIndex = -1;
+        private int audioTrackIndex = -1;
+        private final int audioSampleRate = Math.max(8000, nativeAudioSampleRate());
+        private long videoInputFrames;
+        private long audioInputSamples;
+        private int queuedAudioSamples;
+        private short[] activeAudioChunk;
+        private int activeAudioChunkOffset;
+        private long lastCapturedAudioAtMs;
+        private boolean muxerStarted;
         private volatile boolean recording;
+        private volatile Throwable failure;
 
         ScreenRecorder(MainActivity activity, File outputFile) {
             this.activity = activity;
             this.outputFile = outputFile;
-            paint.setFilterBitmap(false);
         }
 
         void start() throws Exception {
-            MediaRecorder recorder;
-            if (android.os.Build.VERSION.SDK_INT >= 31) {
-                recorder = new MediaRecorder(activity.getApplicationContext());
-            } else {
-                recorder = new MediaRecorder();
-            }
             try {
-                recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
-                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
-                recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
-                recorder.setVideoSize(outputWidth, outputHeight);
-                recorder.setVideoFrameRate(FRAME_RATE);
-                recorder.setVideoEncodingBitRate(BIT_RATE);
-                recorder.setOutputFile(outputFile.getAbsolutePath());
-                recorder.prepare();
-                surface = recorder.getSurface();
-                mediaRecorder = recorder;
+                videoConfig = activity.selectAvcEncoderConfig();
+                MediaFormat format = MediaFormat.createVideoFormat(MEDIA_MIME_AVC,
+                        outputWidth, outputHeight);
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, videoConfig.colorFormat);
+                format.setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE);
+                format.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE);
+                format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+                videoEncoder = videoConfig.codecName == null
+                        ? MediaCodec.createEncoderByType(MEDIA_MIME_AVC)
+                        : MediaCodec.createByCodecName(videoConfig.codecName);
+                videoEncoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+
+                MediaFormat audioFormat = MediaFormat.createAudioFormat(MEDIA_MIME_AAC,
+                        audioSampleRate, 1);
+                audioFormat.setInteger(MediaFormat.KEY_AAC_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                audioFormat.setInteger(MediaFormat.KEY_BIT_RATE, SCREEN_RECORDING_AUDIO_BIT_RATE);
+                audioEncoder = MediaCodec.createEncoderByType(MEDIA_MIME_AAC);
+                audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+
+                videoEncoder.start();
+                audioEncoder.start();
+                muxer = new MediaMuxer(outputFile.getAbsolutePath(),
+                        MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
                 recording = true;
-                recorder.start();
                 thread = new Thread(this::renderLoop, "BBKScreenRecorder");
                 thread.start();
             } catch (Exception e) {
-                recorder.release();
-                bitmap.recycle();
+                releaseEncoder();
                 throw e;
             }
         }
@@ -10678,68 +14977,363 @@ public final class MainActivity extends Activity {
             return recording;
         }
 
+        void captureAudio(short[] samples, int offset, int count, int sampleRate) {
+            if (!recording || samples == null || count <= 0 || sampleRate <= 0) return;
+            int safeOffset = Math.max(0, offset);
+            int safeCount = Math.min(count, samples.length - safeOffset);
+            if (safeCount <= 0) return;
+            short[] copy = new short[safeCount];
+            System.arraycopy(samples, safeOffset, copy, 0, safeCount);
+            synchronized (audioLock) {
+                audioQueue.add(copy);
+                queuedAudioSamples += safeCount;
+                lastCapturedAudioAtMs = SystemClock.uptimeMillis();
+                int maxQueued = Math.max(audioSampleRate * 2, safeCount);
+                while (queuedAudioSamples > maxQueued && !audioQueue.isEmpty()) {
+                    short[] dropped = audioQueue.removeFirst();
+                    queuedAudioSamples -= dropped.length;
+                }
+            }
+        }
+
         File stop() {
             recording = false;
             if (thread != null) {
                 try {
-                    thread.join(500);
+                    thread.join(2500);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
+                if (thread.isAlive()) {
+                    failure = new IllegalStateException("录屏编码线程停止超时。");
+                }
                 thread = null;
             }
-            boolean stopped = false;
-            if (mediaRecorder != null) {
-                try {
-                    mediaRecorder.stop();
-                    stopped = true;
-                } catch (RuntimeException e) {
-                    Log.w("BBKScreenRecorder", "stop failed", e);
-                }
-                mediaRecorder.release();
-                mediaRecorder = null;
-            }
-            surface = null;
-            bitmap.recycle();
-            return stopped ? outputFile : null;
+            releaseEncoder();
+            return failure == null && outputFile.exists() && outputFile.length() > 0
+                    ? outputFile : null;
         }
 
         private void renderLoop() {
-            long nextFrame = System.nanoTime();
-            while (recording) {
-                drawFrame();
-                nextFrame += 1_000_000_000L / FRAME_RATE;
-                long sleepNs = nextFrame - System.nanoTime();
-                if (sleepNs > 0) {
-                    sleepForNanos(sleepNs);
-                } else {
-                    nextFrame = System.nanoTime();
+            long startNanos = System.nanoTime();
+            long nextFrame = startNanos;
+            try {
+                primeAudioTrack();
+                while (recording) {
+                    long framePtsUs = videoInputFrames * 1_000_000L / FRAME_RATE;
+                    encodeVideoFrame(framePtsUs);
+                    encodeAudioUntil(framePtsUs + 1_000_000L / FRAME_RATE, false);
+                    drainVideoEncoder(false);
+                    drainAudioEncoder(false);
+                    videoInputFrames++;
+                    nextFrame += 1_000_000_000L / FRAME_RATE;
+                    long sleepNs = nextFrame - System.nanoTime();
+                    if (sleepNs > 0) {
+                        sleepForNanos(sleepNs);
+                    } else {
+                        nextFrame = System.nanoTime();
+                    }
+                }
+                long stopUs = videoInputFrames * 1_000_000L / FRAME_RATE;
+                encodeAudioUntil(stopUs, true);
+                finishVideoEncoder(stopUs);
+                drainVideoEncoder(true);
+                drainAudioEncoder(true);
+            } catch (Throwable t) {
+                failure = t;
+                Log.w("BBKScreenRecorder", "record failed", t);
+            } finally {
+                recording = false;
+            }
+        }
+
+        private void primeAudioTrack() throws Exception {
+            for (int i = 0; i < 8 && audioTrackIndex < 0; i++) {
+                encodeAudioUntil((i + 1L) * 20_000L, false);
+                drainAudioEncoder(false);
+            }
+        }
+
+        private void encodeVideoFrame(long ptsUs) throws Exception {
+            MediaCodec codec = videoEncoder;
+            if (codec == null) return;
+            int inputIndex;
+            while (true) {
+                inputIndex = codec.dequeueInputBuffer(10_000);
+                if (inputIndex >= 0) break;
+                drainVideoEncoder(false);
+            }
+            ByteBuffer input = codec.getInputBuffer(inputIndex);
+            if (input == null) {
+                throw new IllegalStateException("录屏视频输入缓冲不可用。");
+            }
+            input.clear();
+            int frameBytes = outputWidth * outputHeight * 3 / 2;
+            if (input.capacity() < frameBytes) {
+                throw new IllegalStateException("录屏视频输入缓冲过小。");
+            }
+            copyNativeFrameToOutputPixels();
+            putYuv420Frame(input);
+            codec.queueInputBuffer(inputIndex, 0, frameBytes, ptsUs, 0);
+        }
+
+        private void finishVideoEncoder(long ptsUs) throws Exception {
+            MediaCodec codec = videoEncoder;
+            if (codec == null) return;
+            while (true) {
+                int inputIndex = codec.dequeueInputBuffer(10_000);
+                if (inputIndex >= 0) {
+                    codec.queueInputBuffer(inputIndex, 0, 0, ptsUs,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                    return;
+                }
+                drainVideoEncoder(false);
+            }
+        }
+
+        private void copyNativeFrameToOutputPixels() {
+            if (nativeReadFrame(pixels)) {
+                for (int y = 0; y < outputHeight; y++) {
+                    int srcY = y * sourceHeight / outputHeight;
+                    int srcRow = srcY * sourceWidth;
+                    int outRow = y * outputWidth;
+                    for (int x = 0; x < outputWidth; x++) {
+                        int srcX = x * sourceWidth / outputWidth;
+                        outputPixels[outRow + x] = pixels[srcRow + srcX];
+                    }
                 }
             }
         }
 
-        private void drawFrame() {
-            if (nativeReadFrame(pixels)) {
-                bitmap.setPixels(pixels, 0, sourceWidth, 0, 0, sourceWidth, sourceHeight);
-            }
-            Surface target = surface;
-            if (target == null || !target.isValid()) return;
-            Canvas canvas = null;
-            try {
-                canvas = target.lockCanvas(null);
-                canvas.drawColor(Color.BLACK);
-                dest.set(0, 0, outputWidth, outputHeight);
-                canvas.drawBitmap(bitmap, null, dest, paint);
-            } catch (Exception e) {
-                Log.w("BBKScreenRecorder", "draw failed", e);
-            } finally {
-                if (canvas != null) {
-                    try {
-                        target.unlockCanvasAndPost(canvas);
-                    } catch (Exception e) {
-                        Log.w("BBKScreenRecorder", "post failed", e);
+        private void putYuv420Frame(ByteBuffer input) {
+            boolean planar = activity.isPlanarYuv420(videoConfig.colorFormat);
+            int frameSize = outputWidth * outputHeight;
+            int uOffset = frameSize;
+            int vOffset = frameSize + frameSize / 4;
+            int uvOffset = frameSize;
+            for (int y = 0; y < outputHeight; y++) {
+                int row = y * outputWidth;
+                for (int x = 0; x < outputWidth; x++) {
+                    int rgb = outputPixels[row + x];
+                    int r = (rgb >> 16) & 0xFF;
+                    int g = (rgb >> 8) & 0xFF;
+                    int b = rgb & 0xFF;
+                    int yy = activity.clampByte(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                    input.put(row + x, (byte) yy);
+                    if ((x & 1) == 0 && (y & 1) == 0) {
+                        int uu = activity.clampByte(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                        int vv = activity.clampByte(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+                        int chromaIndex = (y / 2) * (outputWidth / 2) + (x / 2);
+                        if (planar) {
+                            input.put(uOffset + chromaIndex, (byte) uu);
+                            input.put(vOffset + chromaIndex, (byte) vv);
+                        } else {
+                            int offset = uvOffset + (y / 2) * outputWidth + x;
+                            input.put(offset, (byte) uu);
+                            input.put(offset + 1, (byte) vv);
+                        }
                     }
                 }
+            }
+        }
+
+        private void drainVideoEncoder(boolean endOfStream) throws Exception {
+            while (true) {
+                MediaCodec codec = videoEncoder;
+                if (codec == null) return;
+                int status = codec.dequeueOutputBuffer(videoBufferInfo, endOfStream ? 10_000 : 0);
+                if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!endOfStream) return;
+                    continue;
+                }
+                if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (videoTrackIndex >= 0) {
+                        throw new IllegalStateException("录屏编码格式重复变化。");
+                    }
+                    if (muxer == null) {
+                        throw new IllegalStateException("录屏封装器不可用。");
+                    }
+                    videoTrackIndex = muxer.addTrack(codec.getOutputFormat());
+                    startMuxerIfReady();
+                    continue;
+                }
+                if (status < 0) {
+                    continue;
+                }
+                ByteBuffer encoded = codec.getOutputBuffer(status);
+                if (encoded != null) {
+                    if ((videoBufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        videoBufferInfo.size = 0;
+                    }
+                    if (videoBufferInfo.size > 0 && muxerStarted && muxer != null) {
+                        encoded.position(videoBufferInfo.offset);
+                        encoded.limit(videoBufferInfo.offset + videoBufferInfo.size);
+                        muxer.writeSampleData(videoTrackIndex, encoded, videoBufferInfo);
+                    }
+                }
+                boolean eos = (videoBufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                codec.releaseOutputBuffer(status, false);
+                if (eos) return;
+                if (!endOfStream) return;
+            }
+        }
+
+        private void drainAudioEncoder(boolean endOfStream) throws Exception {
+            while (true) {
+                MediaCodec codec = audioEncoder;
+                if (codec == null) return;
+                int status = codec.dequeueOutputBuffer(audioBufferInfo, endOfStream ? 10_000 : 0);
+                if (status == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!endOfStream) return;
+                    continue;
+                }
+                if (status == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (audioTrackIndex >= 0) {
+                        throw new IllegalStateException("录屏音频格式重复变化。");
+                    }
+                    if (muxer == null) {
+                        throw new IllegalStateException("录屏封装器不可用。");
+                    }
+                    audioTrackIndex = muxer.addTrack(codec.getOutputFormat());
+                    startMuxerIfReady();
+                    continue;
+                }
+                if (status < 0) {
+                    continue;
+                }
+                ByteBuffer encoded = codec.getOutputBuffer(status);
+                if (encoded != null) {
+                    if ((audioBufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        audioBufferInfo.size = 0;
+                    }
+                    if (audioBufferInfo.size > 0 && muxerStarted && muxer != null) {
+                        encoded.position(audioBufferInfo.offset);
+                        encoded.limit(audioBufferInfo.offset + audioBufferInfo.size);
+                        muxer.writeSampleData(audioTrackIndex, encoded, audioBufferInfo);
+                    }
+                }
+                boolean eos = (audioBufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                codec.releaseOutputBuffer(status, false);
+                if (eos) return;
+                if (!endOfStream) return;
+            }
+        }
+
+        private void startMuxerIfReady() {
+            if (!muxerStarted && muxer != null && videoTrackIndex >= 0 && audioTrackIndex >= 0) {
+                muxer.start();
+                muxerStarted = true;
+            }
+        }
+
+        private void encodeAudioUntil(long targetUs, boolean endOfStream) throws Exception {
+            MediaCodec codec = audioEncoder;
+            if (codec == null) return;
+            long targetSamples = Math.max(audioInputSamples,
+                    targetUs * audioSampleRate / 1_000_000L);
+            while (audioInputSamples < targetSamples) {
+                if (!endOfStream && shouldWaitForCapturedAudio()) {
+                    break;
+                }
+                int inputIndex = codec.dequeueInputBuffer(0);
+                if (inputIndex < 0) {
+                    drainAudioEncoder(false);
+                    continue;
+                }
+                ByteBuffer input = codec.getInputBuffer(inputIndex);
+                if (input == null) return;
+                input.clear();
+                int capacitySamples = Math.max(1, input.remaining() / 2);
+                int samples = (int) Math.min(Math.min(1024, capacitySamples),
+                        targetSamples - audioInputSamples);
+                putAudioSamples(input, samples);
+                long ptsUs = audioInputSamples * 1_000_000L / audioSampleRate;
+                codec.queueInputBuffer(inputIndex, 0, samples * 2, ptsUs, 0);
+                audioInputSamples += samples;
+                drainAudioEncoder(false);
+            }
+            if (endOfStream) {
+                int inputIndex = codec.dequeueInputBuffer(10_000);
+                if (inputIndex >= 0) {
+                    long ptsUs = audioInputSamples * 1_000_000L / audioSampleRate;
+                    codec.queueInputBuffer(inputIndex, 0, 0, ptsUs,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                }
+            }
+        }
+
+        private void putAudioSamples(ByteBuffer input, int samples) {
+            for (int i = 0; i < samples; i++) {
+                short sample = nextAudioSample();
+                input.put((byte) (sample & 0xFF));
+                input.put((byte) ((sample >> 8) & 0xFF));
+            }
+        }
+
+        private boolean shouldWaitForCapturedAudio() {
+            synchronized (audioLock) {
+                if (activeAudioChunk != null || queuedAudioSamples > 0) {
+                    return false;
+                }
+                long capturedAt = lastCapturedAudioAtMs;
+                return capturedAt > 0 && SystemClock.uptimeMillis() - capturedAt < 80L;
+            }
+        }
+
+        private short nextAudioSample() {
+            if (activeAudioChunk == null || activeAudioChunkOffset >= activeAudioChunk.length) {
+                synchronized (audioLock) {
+                    activeAudioChunk = audioQueue.pollFirst();
+                    if (activeAudioChunk != null) {
+                        queuedAudioSamples -= activeAudioChunk.length;
+                    }
+                }
+                activeAudioChunkOffset = 0;
+            }
+            if (activeAudioChunk == null) {
+                return 0;
+            }
+            short sample = activeAudioChunk[activeAudioChunkOffset++];
+            if (activeAudioChunkOffset >= activeAudioChunk.length) {
+                activeAudioChunk = null;
+                activeAudioChunkOffset = 0;
+            }
+            return sample;
+        }
+
+        private void releaseEncoder() {
+            if (videoEncoder != null) {
+                try {
+                    videoEncoder.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    videoEncoder.release();
+                } catch (Exception ignored) {
+                }
+                videoEncoder = null;
+            }
+            if (audioEncoder != null) {
+                try {
+                    audioEncoder.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    audioEncoder.release();
+                } catch (Exception ignored) {
+                }
+                audioEncoder = null;
+            }
+            if (muxer != null) {
+                try {
+                    if (muxerStarted) muxer.stop();
+                } catch (Exception ignored) {
+                }
+                try {
+                    muxer.release();
+                } catch (Exception ignored) {
+                }
+                muxer = null;
             }
         }
     }
@@ -11212,6 +15806,250 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final byte[] TOP_GLYPH_A = {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11};
+    private static final byte[] TOP_GLYPH_C = {0x0F, 0x10, 0x10, 0x10, 0x10, 0x10, 0x0F};
+    private static final byte[] TOP_GLYPH_D = {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E};
+    private static final byte[] TOP_GLYPH_E = {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F};
+    private static final byte[] TOP_GLYPH_G = {0x0F, 0x10, 0x10, 0x13, 0x11, 0x11, 0x0F};
+    private static final byte[] TOP_GLYPH_I = {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F};
+    private static final byte[] TOP_GLYPH_K = {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11};
+    private static final byte[] TOP_GLYPH_L = {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F};
+    private static final byte[] TOP_GLYPH_N = {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11};
+    private static final byte[] TOP_GLYPH_O = {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E};
+    private static final byte[] TOP_GLYPH_R = {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11};
+    private static final byte[] TOP_GLYPH_S = {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E};
+    private static final byte[] TOP_GLYPH_V = {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04};
+    private static final byte[] TOP_GLYPH_DOT = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
+
+    private static byte[] topButtonGlyph(char value) {
+        switch (value) {
+            case 'A':
+                return TOP_GLYPH_A;
+            case 'C':
+                return TOP_GLYPH_C;
+            case 'D':
+                return TOP_GLYPH_D;
+            case 'E':
+                return TOP_GLYPH_E;
+            case 'G':
+                return TOP_GLYPH_G;
+            case 'I':
+                return TOP_GLYPH_I;
+            case 'K':
+                return TOP_GLYPH_K;
+            case 'L':
+                return TOP_GLYPH_L;
+            case 'N':
+                return TOP_GLYPH_N;
+            case 'O':
+                return TOP_GLYPH_O;
+            case 'R':
+                return TOP_GLYPH_R;
+            case 'S':
+                return TOP_GLYPH_S;
+            case 'V':
+                return TOP_GLYPH_V;
+            case '.':
+                return TOP_GLYPH_DOT;
+            default:
+                return null;
+        }
+    }
+
+    private static void drawTopButtonPixelLabel(Canvas canvas, Paint paint, String label,
+                                                int color, float width, float height, float density) {
+        drawTopButtonPixelLabel(canvas, paint, label, color, width, height, density, 0);
+    }
+
+    private static void drawTopButtonPixelLabel(Canvas canvas, Paint paint, String label,
+                                                int color, float width, float height,
+                                                float density, int minColumns) {
+        if (canvas == null || paint == null || label == null || label.isEmpty()
+                || width <= 0f || height <= 0f) {
+            return;
+        }
+        int totalColumns = Math.max(minColumns,
+                label.length() * 5 + Math.max(0, label.length() - 1));
+        float gapRatio = 0.18f;
+        float availableWidth = Math.max(1f, width - density * 7f);
+        float availableHeight = Math.max(1f, height * 0.46f);
+        float dotByWidth = availableWidth / (totalColumns + Math.max(0, totalColumns - 1) * gapRatio);
+        float dotByHeight = availableHeight / (7f + 6f * gapRatio);
+        float dot = Math.max(1f, Math.min(dotByWidth, dotByHeight));
+        float step = dot * (1f + gapRatio);
+        float drawnWidth = dot + Math.max(0, totalColumns - 1) * step;
+        int labelColumns = label.length() * 5 + Math.max(0, label.length() - 1);
+        float labelWidth = dot + Math.max(0, labelColumns - 1) * step;
+        float drawnHeight = dot + 6f * step;
+        float startX = (width - drawnWidth) * 0.5f;
+        float startY = (height - drawnHeight) * 0.5f;
+        float charAdvance = 6f * step;
+        float labelOffsetX = Math.max(0f, (drawnWidth - labelWidth) * 0.5f);
+
+        paint.setStyle(Paint.Style.FILL);
+        paint.setAntiAlias(false);
+        for (int index = 0; index < label.length(); index++) {
+            byte[] glyph = topButtonGlyph(Character.toUpperCase(label.charAt(index)));
+            if (glyph == null) continue;
+            float charX = startX + labelOffsetX + index * charAdvance;
+            for (int row = 0; row < 7; row++) {
+                int bits = glyph[row] & 0x1F;
+                float y = startY + row * step;
+                for (int col = 0; col < 5; col++) {
+                    if ((bits & (1 << (4 - col))) == 0) continue;
+                    float x = charX + col * step;
+                    paint.setColor((color & 0x00FFFFFF) | 0x33000000);
+                    canvas.drawRect(x - density * 0.18f, y - density * 0.18f,
+                            x + dot + density * 0.18f, y + dot + density * 0.18f, paint);
+                    paint.setColor(color);
+                    canvas.drawRect(x, y, x + dot, y + dot, paint);
+                }
+            }
+        }
+    }
+
+    private final class ImageStatusPixelView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final TextPaint sourcePaint = new TextPaint();
+        private String textValue = "请选择镜像";
+        private boolean loading;
+
+        ImageStatusPixelView(Activity activity) {
+            super(activity);
+            sourcePaint.setAntiAlias(false);
+            sourcePaint.setTypeface(Typeface.MONOSPACE);
+            sourcePaint.setFakeBoldText(true);
+            setWillNotDraw(false);
+        }
+
+        void setText(String text) {
+            String next = text == null || text.isEmpty() ? "请选择镜像" : text;
+            if (next.equals(textValue)) return;
+            textValue = next;
+            invalidate();
+        }
+
+        void setLoading(boolean loading) {
+            if (this.loading == loading) return;
+            this.loading = loading;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int width = getWidth();
+            int height = getHeight();
+            if (width <= 0 || height <= 0) return;
+            if (loading) {
+                drawTopButtonPixelLabel(canvas, paint, "LOADING...", 0xFF39E65C,
+                        width, height, getResources().getDisplayMetrics().density);
+                return;
+            }
+            drawNormalText(canvas, width, height);
+        }
+
+        private void drawNormalText(Canvas canvas, int width, int height) {
+            sourcePaint.setAntiAlias(true);
+            sourcePaint.setTypeface(Typeface.DEFAULT);
+            sourcePaint.setFakeBoldText(false);
+            sourcePaint.setTextSize(dp(14));
+            sourcePaint.setTextAlign(Paint.Align.CENTER);
+            sourcePaint.setColor(0xFFDCE6F1);
+            CharSequence display = TextUtils.ellipsize(textValue, sourcePaint,
+                    Math.max(1, width - dp(28)), TextUtils.TruncateAt.END);
+            Paint.FontMetrics fm = sourcePaint.getFontMetrics();
+            float baseline = height * 0.5f - (fm.ascent + fm.descent) * 0.5f;
+            canvas.drawText(display.toString(), width * 0.5f, baseline, sourcePaint);
+        }
+
+        private void drawSampledPixelText(Canvas canvas, int width, int height) {
+            sourcePaint.setTextSize(dp(13));
+            sourcePaint.setFakeBoldText(true);
+            sourcePaint.setColor(Color.WHITE);
+            int sampleStep = 3;
+            float pixelStep = Math.max(dpF(2.2f), height / 8.5f);
+            float dot = Math.max(dpF(1.1f), pixelStep * 0.48f);
+            float available = Math.max(1f, width - dp(28));
+            float sourceLimit = Math.max(1f, available * sampleStep / pixelStep);
+            CharSequence display = TextUtils.ellipsize(textValue, sourcePaint, sourceLimit,
+                    TextUtils.TruncateAt.END);
+
+            Paint.FontMetrics fm = sourcePaint.getFontMetrics();
+            int bitmapWidth = Math.max(1,
+                    (int) Math.ceil(sourcePaint.measureText(display.toString())) + 4);
+            int bitmapHeight = Math.max(1, (int) Math.ceil(fm.descent - fm.ascent) + 4);
+            Bitmap bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888);
+            Canvas buffer = new Canvas(bitmap);
+            buffer.drawText(display.toString(), 2, 2 - fm.ascent, sourcePaint);
+
+            int cols = (bitmapWidth + sampleStep - 1) / sampleStep;
+            int rows = (bitmapHeight + sampleStep - 1) / sampleStep;
+            float drawnWidth = cols * pixelStep;
+            float drawnHeight = rows * pixelStep;
+            float left = (width - drawnWidth) * 0.5f;
+            float top = (height - drawnHeight) * 0.5f;
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setAntiAlias(false);
+            for (int y = 0; y < bitmapHeight; y += sampleStep) {
+                for (int x = 0; x < bitmapWidth; x += sampleStep) {
+                    if ((bitmap.getPixel(x, y) >>> 24) < 36) continue;
+                    float dx = left + (x / (float) sampleStep) * pixelStep;
+                    float dy = top + (y / (float) sampleStep) * pixelStep;
+                    paint.setColor(0x444AE283);
+                    canvas.drawRect(dx - dpF(0.4f), dy - dpF(0.4f),
+                            dx + dot + dpF(0.4f), dy + dot + dpF(0.4f), paint);
+                    paint.setColor(0xFF8EA7A0);
+                    canvas.drawRect(dx, dy, dx + dot, dy + dot, paint);
+                }
+            }
+            bitmap.recycle();
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
+    private static final class EscButton extends View {
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+
+        EscButton(Activity activity) {
+            super(activity);
+            setClickable(true);
+            setFocusable(true);
+            text.setColor(0xFF777777);
+            text.setAntiAlias(false);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setTypeface(Typeface.MONOSPACE);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            rect.set(0, 0, w, h);
+            fill.setColor(isPressed() ? 0xFFE6E6E6 : 0xFFFFFFFF);
+            canvas.drawRoundRect(rect, dpF(6), dpF(6), fill);
+            drawTopButtonPixelLabel(canvas, text, "ESC", 0xFF555555, w, h,
+                    getResources().getDisplayMetrics().density, TOP_BUTTON_PIXEL_LABEL_COLUMNS);
+        }
+
+        private float fittedTextSize(String label, float preferred, float minimum, float available) {
+            text.setTextSize(preferred);
+            float measured = text.measureText(label);
+            return measured > available ? Math.max(minimum, preferred * available / measured) : preferred;
+        }
+
+        private float dpF(float value) {
+            return value * getResources().getDisplayMetrics().density;
+        }
+    }
+
     private static final class InputModeButton extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -11293,20 +16131,17 @@ public final class MainActivity extends Activity {
 
     private static final class DiskLibraryButton extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
 
         DiskLibraryButton(Activity activity) {
             super(activity);
             setClickable(true);
             setFocusable(true);
-            stroke.setStyle(Paint.Style.STROKE);
-            stroke.setStrokeWidth(dpF(1.4f));
-            stroke.setColor(0xFF94A2B4);
-            line.setStyle(Paint.Style.STROKE);
-            line.setStrokeWidth(dpF(1.3f));
-            line.setStrokeCap(Paint.Cap.ROUND);
-            line.setColor(0xFFDCE6F1);
+            text.setColor(0xFF777777);
+            text.setAntiAlias(false);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setTypeface(Typeface.MONOSPACE);
         }
 
         @Override
@@ -11314,32 +16149,17 @@ public final class MainActivity extends Activity {
             super.onDraw(canvas);
             float w = getWidth();
             float h = getHeight();
-            RectF body = new RectF(w * 0.08f, h * 0.16f, w * 0.92f, h * 0.84f);
-            fill.setColor(isPressed() ? 0xFFDBE5F0 : 0xFF1E2935);
-            canvas.drawRoundRect(body, dpF(4), dpF(4), fill);
-            canvas.drawRoundRect(body, dpF(4), dpF(4), stroke);
+            rect.set(0, 0, w, h);
+            fill.setColor(isPressed() ? 0xFFE6E6E6 : 0xFFFFFFFF);
+            canvas.drawRoundRect(rect, dpF(6), dpF(6), fill);
+            drawTopButtonPixelLabel(canvas, text, "DISK", 0xFF555555, w, h,
+                    getResources().getDisplayMetrics().density, TOP_BUTTON_PIXEL_LABEL_COLUMNS);
+        }
 
-            float cx = w * 0.50f;
-            float cy = h * 0.50f;
-            float radius = Math.min(w, h) * 0.26f;
-            fill.setColor(isPressed() ? 0xFFF3F7FA : 0xFFC8D4DE);
-            canvas.drawCircle(cx, cy, radius, fill);
-            canvas.drawCircle(cx, cy, radius, stroke);
-
-            fill.setColor(isPressed() ? 0xFF34404C : 0xFF111820);
-            canvas.drawCircle(cx, cy, radius * 0.28f, fill);
-            canvas.drawCircle(cx, cy, radius * 0.28f, line);
-
-            line.setStrokeWidth(dpF(1.0f));
-            canvas.drawCircle(cx, cy, radius * 0.62f, line);
-            line.setColor(isPressed() ? 0xFF6C7B8A : 0xFFFFFFFF);
-            canvas.drawArc(new RectF(cx - radius * 0.70f, cy - radius * 0.70f,
-                    cx + radius * 0.70f, cy + radius * 0.70f),
-                    214f, 42f, false, line);
-            canvas.drawLine(cx + radius * 0.24f, cy - radius * 0.45f,
-                    cx + radius * 0.58f, cy - radius * 0.14f, line);
-            line.setStrokeWidth(dpF(1.3f));
-            line.setColor(0xFFDCE6F1);
+        private float fittedTextSize(String label, float preferred, float minimum, float available) {
+            text.setTextSize(preferred);
+            float measured = text.measureText(label);
+            return measured > available ? Math.max(minimum, preferred * available / measured) : preferred;
         }
 
         private float dpF(float value) {
@@ -11349,16 +16169,17 @@ public final class MainActivity extends Activity {
 
     private static final class DiskSaveButton extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
         private boolean dirty;
 
         DiskSaveButton(Activity activity) {
             super(activity);
             setClickable(true);
             setFocusable(true);
-            stroke.setStyle(Paint.Style.STROKE);
-            stroke.setStrokeWidth(dpF(1.3f));
-            stroke.setColor(0xFF92A4B8);
+            text.setAntiAlias(false);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setTypeface(Typeface.MONOSPACE);
         }
 
         void setDirty(boolean dirty) {
@@ -11374,32 +16195,18 @@ public final class MainActivity extends Activity {
             super.onDraw(canvas);
             float w = getWidth();
             float h = getHeight();
-            float left = w * 0.18f;
-            float top = h * 0.15f;
-            float right = w * 0.82f;
-            float bottom = h * 0.85f;
-            RectF body = new RectF(left, top, right, bottom);
-
+            rect.set(0, 0, w, h);
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(dirty ? 0xFF8E2630 : (isPressed() ? 0xFFDEE7F2 : 0xFF22303D));
-            canvas.drawRoundRect(body, dpF(3), dpF(3), fill);
-            canvas.drawRoundRect(body, dpF(3), dpF(3), stroke);
+            fill.setColor(dirty ? 0xFF9F2525 : (isPressed() ? 0xFFE6E6E6 : 0xFFFFFFFF));
+            canvas.drawRoundRect(rect, dpF(6), dpF(6), fill);
+            drawTopButtonPixelLabel(canvas, text, "SAVE", dirty ? 0xFFFFFFFF : 0xFF555555,
+                    w, h, getResources().getDisplayMetrics().density, TOP_BUTTON_PIXEL_LABEL_COLUMNS);
+        }
 
-            fill.setColor(dirty ? 0xFFFFC4C4 : (isPressed() ? 0xFF7F93AA : 0xFF9FB2C5));
-            RectF shutter = new RectF(left + w * 0.10f, top + h * 0.07f,
-                    right - w * 0.10f, top + h * 0.25f);
-            canvas.drawRoundRect(shutter, dpF(1), dpF(1), fill);
-
-            fill.setColor(dirty ? 0xFFFFF1F1 : (isPressed() ? 0xFFFFFFFF : 0xFFDCE7F0));
-            RectF label = new RectF(left + w * 0.12f, top + h * 0.38f,
-                    right - w * 0.12f, bottom - h * 0.11f);
-            canvas.drawRoundRect(label, dpF(1.5f), dpF(1.5f), fill);
-
-            fill.setColor(dirty ? 0xFFB02A34 : 0xFF506070);
-            canvas.drawRect(label.left + label.width() * 0.18f, label.top + label.height() * 0.32f,
-                    label.right - label.width() * 0.18f, label.top + label.height() * 0.46f, fill);
-            canvas.drawRect(label.left + label.width() * 0.18f, label.top + label.height() * 0.58f,
-                    label.right - label.width() * 0.28f, label.top + label.height() * 0.70f, fill);
+        private float fittedTextSize(String label, float preferred, float minimum, float available) {
+            text.setTextSize(preferred);
+            float measured = text.measureText(label);
+            return measured > available ? Math.max(minimum, preferred * available / measured) : preferred;
         }
 
         private float dpF(float value) {
@@ -11409,17 +16216,17 @@ public final class MainActivity extends Activity {
 
     private static final class CaptureButton extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path path = new Path();
+        private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
         private boolean recording;
 
         CaptureButton(Activity activity) {
             super(activity);
             setClickable(true);
             setFocusable(true);
-            stroke.setStyle(Paint.Style.STROKE);
-            stroke.setStrokeWidth(dpF(1.3f));
-            stroke.setColor(0xFF92A4B8);
+            text.setAntiAlias(false);
+            text.setTextAlign(Paint.Align.CENTER);
+            text.setTypeface(Typeface.MONOSPACE);
         }
 
         void setRecording(boolean recording) {
@@ -11437,29 +16244,18 @@ public final class MainActivity extends Activity {
             super.onDraw(canvas);
             float w = getWidth();
             float h = getHeight();
-            RectF body = new RectF(w * 0.14f, h * 0.22f, w * 0.68f, h * 0.78f);
+            rect.set(0, 0, w, h);
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(isPressed() ? 0xFFDEE7F2 : 0xFF22303D);
-            canvas.drawRoundRect(body, dpF(3), dpF(3), fill);
-            canvas.drawRoundRect(body, dpF(3), dpF(3), stroke);
+            fill.setColor(recording ? 0xFFB51F1F : (isPressed() ? 0xFFE6E6E6 : 0xFFFFFFFF));
+            canvas.drawRoundRect(rect, dpF(6), dpF(6), fill);
+            drawTopButtonPixelLabel(canvas, text, "REC", recording ? 0xFFFFFFFF : 0xFF555555,
+                    w, h, getResources().getDisplayMetrics().density, TOP_BUTTON_PIXEL_LABEL_COLUMNS);
+        }
 
-            if (recording) {
-                fill.setColor(isPressed() ? 0xFFFFD6D6 : 0xFFFF4A4A);
-                RectF stop = new RectF(w * 0.34f, h * 0.32f, w * 0.66f, h * 0.64f);
-                canvas.drawRoundRect(stop, dpF(1.5f), dpF(1.5f), fill);
-                return;
-            }
-
-            fill.setColor(isPressed() ? 0xFF7F93AA : 0xFFDCE7F0);
-            canvas.drawCircle(w * 0.39f, h * 0.50f, Math.min(w, h) * 0.13f, fill);
-            path.reset();
-            path.moveTo(w * 0.68f, h * 0.39f);
-            path.lineTo(w * 0.88f, h * 0.29f);
-            path.lineTo(w * 0.88f, h * 0.71f);
-            path.lineTo(w * 0.68f, h * 0.61f);
-            path.close();
-            canvas.drawPath(path, fill);
-            canvas.drawPath(path, stroke);
+        private float fittedTextSize(String label, float preferred, float minimum, float available) {
+            text.setTextSize(preferred);
+            float measured = text.measureText(label);
+            return measured > available ? Math.max(minimum, preferred * available / measured) : preferred;
         }
 
         private float dpF(float value) {
@@ -13043,28 +17839,33 @@ public final class MainActivity extends Activity {
             super.onDraw(canvas);
             float w = getWidth();
             float h = getHeight();
-            RectF body = new RectF(w * 0.14f, h * 0.24f, w * 0.86f, h * 0.78f);
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(0xFF22303D);
+            RectF back = new RectF(0, 0, w, h);
+            fill.setColor(isPressed() ? 0xFFE6E6E6 : 0xFFFFFFFF);
+            canvas.drawRoundRect(back, dpF(6), dpF(6), fill);
+
+            RectF body = new RectF(w * 0.17f, h * 0.30f, w * 0.83f, h * 0.78f);
+            fill.setColor(0xFF777777);
             canvas.drawRoundRect(body, dpF(3), dpF(3), fill);
+            stroke.setColor(0xFF777777);
             canvas.drawRoundRect(body, dpF(3), dpF(3), stroke);
 
-            RectF paper = new RectF(w * 0.28f, h * 0.12f, w * 0.72f, h * 0.42f);
-            fill.setColor(0xFFE7EEF5);
+            RectF paper = new RectF(w * 0.30f, h * 0.14f, w * 0.70f, h * 0.44f);
+            fill.setColor(0xFFF8F8F8);
             canvas.drawRoundRect(paper, dpF(1.5f), dpF(1.5f), fill);
             canvas.drawRoundRect(paper, dpF(1.5f), dpF(1.5f), stroke);
-            line.setColor(0xFF52677A);
+            line.setColor(0xFF777777);
             canvas.drawLine(paper.left + w * 0.08f, paper.top + h * 0.11f,
                     paper.right - w * 0.08f, paper.top + h * 0.11f, line);
             canvas.drawLine(paper.left + w * 0.08f, paper.top + h * 0.20f,
                     paper.right - w * 0.14f, paper.top + h * 0.20f, line);
 
-            RectF slot = new RectF(w * 0.25f, h * 0.54f, w * 0.75f, h * 0.64f);
-            fill.setColor(0xFF0D141B);
+            RectF slot = new RectF(w * 0.27f, h * 0.56f, w * 0.73f, h * 0.65f);
+            fill.setColor(0xFF303030);
             canvas.drawRoundRect(slot, dpF(1.2f), dpF(1.2f), fill);
 
             fill.setColor(printing ? 0xFF2EFF75 : 0xFF173C23);
-            RectF lamp = new RectF(w * 0.68f, h * 0.39f, w * 0.77f, h * 0.49f);
+            RectF lamp = new RectF(w * 0.68f, h * 0.42f, w * 0.77f, h * 0.52f);
             canvas.drawRoundRect(lamp, dpF(1), dpF(1), fill);
             canvas.drawRoundRect(lamp, dpF(1), dpF(1), stroke);
             line.setColor(0xFFDCE6F1);
@@ -13093,12 +17894,13 @@ public final class MainActivity extends Activity {
             line.setColor(0xFFDCE6F1);
         }
 
-        void setActive(boolean active) {
+        boolean setActive(boolean active) {
             long now = SystemClock.uptimeMillis();
             if (active) {
                 activeUntil = now + HOLD_MS;
             }
             invalidate();
+            return now < activeUntil;
         }
 
         @Override
@@ -13108,43 +17910,56 @@ public final class MainActivity extends Activity {
             boolean active = now < activeUntil;
             float w = getWidth();
             float h = getHeight();
-            RectF body = new RectF(w * 0.13f, h * 0.18f, w * 0.87f, h * 0.82f);
+            RectF body = new RectF(w * 0.02f, h * 0.08f, w * 0.98f, h * 0.92f);
 
             fill.setStyle(Paint.Style.FILL);
-            fill.setColor(isPressed() ? 0xFFDBE5F0 : 0xFF1E2935);
-            canvas.drawRoundRect(body, dpF(4), dpF(4), fill);
-            canvas.drawRoundRect(body, dpF(4), dpF(4), stroke);
+            fill.setColor(isPressed() ? 0xFFEDEDED : 0xFFFFFFFF);
+            canvas.drawRoundRect(body, dpF(5), dpF(5), fill);
 
-            RectF slot = new RectF(w * 0.24f, h * 0.31f, w * 0.72f, h * 0.40f);
-            fill.setColor(isPressed() ? 0xFF3C4A56 : 0xFF0B1117);
-            canvas.drawRoundRect(slot, dpF(1.4f), dpF(1.4f), fill);
-            canvas.drawRoundRect(slot, dpF(1.4f), dpF(1.4f), line);
+            RectF shadow = new RectF(w * 0.34f, h * 0.16f, w * 0.68f, h * 0.86f);
+            fill.setColor(0x33000000);
+            canvas.drawRect(shadow.left + dpF(1), shadow.top + dpF(1),
+                    shadow.right + dpF(1), shadow.bottom + dpF(1), fill);
 
-            RectF face = new RectF(w * 0.25f, h * 0.50f, w * 0.63f, h * 0.67f);
-            fill.setColor(isPressed() ? 0xFFB7C5D3 : 0xFF9EADBA);
-            canvas.drawRoundRect(face, dpF(1.5f), dpF(1.5f), fill);
-            fill.setColor(isPressed() ? 0xFF2E3A45 : 0xFF18232D);
-            canvas.drawRect(face.left + face.width() * 0.18f, face.top + face.height() * 0.35f,
-                    face.right - face.width() * 0.18f, face.top + face.height() * 0.58f, fill);
+            RectF slot = new RectF(w * 0.09f, h * 0.36f, w * 0.91f, h * 0.58f);
+            fill.setColor(0xFF0B0B0B);
+            canvas.drawRect(slot, fill);
 
-            line.setStrokeWidth(dpF(1.1f));
-            canvas.drawLine(w * 0.28f, h * 0.74f, w * 0.62f, h * 0.74f, line);
-            line.setStrokeWidth(dpF(1.4f));
+            RectF hub = new RectF(w * 0.34f, h * 0.22f, w * 0.68f, h * 0.80f);
+            fill.setColor(0xFF202020);
+            canvas.drawRect(hub, fill);
+            fill.setColor(0x55101010);
+            canvas.drawRect(hub.left, hub.top, hub.right, hub.top + hub.height() * 0.22f, fill);
 
-            float lampSize = Math.min(w, h) * 0.15f;
-            float cx = w * 0.74f;
-            float cy = h * 0.62f;
+            RectF leftLampBase = new RectF(w * 0.10f, h * 0.66f, w * 0.25f, h * 0.82f);
+            RectF ejectButton = new RectF(w * 0.74f, h * 0.66f, w * 0.90f, h * 0.82f);
+            fill.setColor(0xFFA7A7A7);
+            canvas.drawRect(leftLampBase, fill);
+            canvas.drawRect(ejectButton, fill);
+            fill.setColor(0xFFDBDBDB);
+            canvas.drawRect(ejectButton.left, ejectButton.top, ejectButton.right,
+                    ejectButton.top + ejectButton.height() * 0.42f, fill);
+            fill.setColor(0x55000000);
+            canvas.drawRect(ejectButton.left, ejectButton.bottom - ejectButton.height() * 0.18f,
+                    ejectButton.right, ejectButton.bottom, fill);
+
+            float lampSize = Math.min(w, h) * 0.13f;
+            float cx = w * 0.175f;
+            float cy = h * 0.74f;
             RectF lamp = new RectF(cx - lampSize * 0.5f, cy - lampSize * 0.5f,
                     cx + lampSize * 0.5f, cy + lampSize * 0.5f);
             if (active) {
                 RectF glow = new RectF(lamp);
-                glow.inset(-lampSize * 0.45f, -lampSize * 0.45f);
-                fill.setColor(0x553BFF88);
-                canvas.drawRoundRect(glow, dpF(2), dpF(2), fill);
+                glow.inset(-lampSize * 0.95f, -lampSize * 0.95f);
+                fill.setColor(0x663BFF88);
+                canvas.drawOval(glow, fill);
             }
-            fill.setColor(active ? 0xFF2EFF75 : 0xFF173C23);
+            fill.setColor(active ? 0xFF2EFF75 : 0xFF6C6C6C);
             canvas.drawRoundRect(lamp, dpF(0.8f), dpF(0.8f), fill);
-            canvas.drawRoundRect(lamp, dpF(0.8f), dpF(0.8f), stroke);
+
+            stroke.setColor(0x33000000);
+            stroke.setStrokeWidth(Math.max(1f, dpF(0.8f)));
+            canvas.drawRect(ejectButton, stroke);
         }
 
         private float dpF(float value) {
@@ -13154,17 +17969,37 @@ public final class MainActivity extends Activity {
 
     private static final class KeySpec {
         final String label;
+        final String secondary;
         final int usage;
         final float weight;
+        final int tone;
 
         KeySpec(String label, int usage) {
             this(label, usage, 1f);
         }
 
         KeySpec(String label, int usage, float weight) {
+            this(label, null, usage, weight, KEY_TONE_WHITE);
+        }
+
+        KeySpec(String label, String secondary, int usage) {
+            this(label, secondary, usage, 1f, KEY_TONE_WHITE);
+        }
+
+        KeySpec(String label, String secondary, int usage, float weight) {
+            this(label, secondary, usage, weight, KEY_TONE_WHITE);
+        }
+
+        KeySpec(String label, int usage, float weight, int tone) {
+            this(label, null, usage, weight, tone);
+        }
+
+        KeySpec(String label, String secondary, int usage, float weight, int tone) {
             this.label = label;
+            this.secondary = secondary;
             this.usage = usage;
             this.weight = weight;
+            this.tone = tone;
         }
     }
 
@@ -13185,64 +18020,60 @@ public final class MainActivity extends Activity {
     }
 
     private static final KeySpec[] BBK_KEYS = {
-            new KeySpec("Esc", 0x29, 1.25f),
             new KeySpec("F1", 0x3A), new KeySpec("F2", 0x3B),
             new KeySpec("F3", 0x3C), new KeySpec("F4", 0x3D),
-            new KeySpec("F5", 0x3E), new KeySpec("F6", 0x3F),
-            new KeySpec("F7", 0x40), new KeySpec("F8", 0x41),
+            new KeySpec("F5", 0x3E, 1f, KEY_TONE_GRAY),
+            new KeySpec("F6", 0x3F, 1f, KEY_TONE_GRAY),
+            new KeySpec("F7", 0x40, 1f, KEY_TONE_GRAY),
+            new KeySpec("F8", 0x41, 1f, KEY_TONE_GRAY),
             new KeySpec("F9", 0x42), new KeySpec("F10", 0x43),
             new KeySpec("F11", 0x44), new KeySpec("F12", 0x45),
-            new KeySpec("Brk", 0x48, 1.15f),
 
-            new KeySpec("`", 0x35), new KeySpec("1", 0x1E),
-            new KeySpec("2", 0x1F), new KeySpec("3", 0x20),
-            new KeySpec("4", 0x21), new KeySpec("5", 0x22),
-            new KeySpec("6", 0x23), new KeySpec("7", 0x24),
-            new KeySpec("8", 0x25), new KeySpec("9", 0x26),
-            new KeySpec("0", 0x27), new KeySpec("-", 0x2D),
-            new KeySpec("=", 0x2E), new KeySpec("Bksp", 0x2A, 1.55f),
+            new KeySpec("1", "!", 0x1E), new KeySpec("2", "@", 0x1F),
+            new KeySpec("3", "#", 0x20), new KeySpec("4", "$", 0x21),
+            new KeySpec("5", "%", 0x22), new KeySpec("6", "^", 0x23),
+            new KeySpec("7", "&", 0x24), new KeySpec("8", "*", 0x25),
+            new KeySpec("9", "(", 0x26), new KeySpec("0", ")", 0x27),
 
-            new KeySpec("Tab", 0x2B, 1.35f), new KeySpec("Q", 0x14),
-            new KeySpec("W", 0x1A), new KeySpec("E", 0x08),
-            new KeySpec("R", 0x15), new KeySpec("T", 0x17),
-            new KeySpec("Y", 0x1C), new KeySpec("U", 0x18),
-            new KeySpec("I", 0x0C), new KeySpec("O", 0x12),
-            new KeySpec("P", 0x13), new KeySpec("[", 0x2F),
-            new KeySpec("]", 0x30), new KeySpec("\\", 0x31, 1.15f),
+            new KeySpec("Q", 0x14), new KeySpec("W", 0x1A),
+            new KeySpec("E", 0x08), new KeySpec("R", 0x15),
+            new KeySpec("T", 0x17), new KeySpec("Y", 0x1C),
+            new KeySpec("U", 0x18), new KeySpec("I", 0x0C),
+            new KeySpec("O", 0x12), new KeySpec("P", 0x13),
 
-            new KeySpec("Caps", 0x39, 1.45f), new KeySpec("A", 0x04),
-            new KeySpec("S", 0x16), new KeySpec("D", 0x07),
-            new KeySpec("F", 0x09), new KeySpec("G", 0x0A),
-            new KeySpec("H", 0x0B), new KeySpec("J", 0x0D),
-            new KeySpec("K", 0x0E), new KeySpec("L", 0x0F),
-            new KeySpec(";", 0x33), new KeySpec("'", 0x34),
-            new KeySpec("Enter", 0x28, 1.75f),
+            new KeySpec("A", 0x04), new KeySpec("S", 0x16),
+            new KeySpec("D", 0x07), new KeySpec("F", 0x09),
+            new KeySpec("G", 0x0A), new KeySpec("H", 0x0B),
+            new KeySpec("J", 0x0D), new KeySpec("K", 0x0E),
+            new KeySpec("L", 0x0F),
 
-            new KeySpec("Shift", 0xE1, 1.75f), new KeySpec("Z", 0x1D),
-            new KeySpec("X", 0x1B), new KeySpec("C", 0x06),
-            new KeySpec("V", 0x19), new KeySpec("B", 0x05),
-            new KeySpec("N", 0x11), new KeySpec("M", 0x10),
-            new KeySpec(",", 0x36), new KeySpec(".", 0x37),
-            new KeySpec("/", 0x38), new KeySpec("Shift", 0xE5, 1.75f),
+            new KeySpec("SHIFT ↑", 0xE1, 1.55f, KEY_TONE_GRAY),
+            new KeySpec("Z", 0x1D), new KeySpec("X", 0x1B),
+            new KeySpec("C", 0x06), new KeySpec("V", 0x19),
+            new KeySpec("B", 0x05), new KeySpec("N", 0x11),
+            new KeySpec("M", 0x10),
+            new KeySpec("←", 0x2A, 1.55f, KEY_TONE_GRAY),
 
-            new KeySpec("Ctrl", 0xE0, 1.25f), new KeySpec("Alt", 0xE2, 1.15f),
-            new KeySpec("Space", 0x2C, 3.0f), new KeySpec("Ins", 0x49),
-            new KeySpec("Home", 0x4A), new KeySpec("PgUp", 0x4B),
-            new KeySpec("Del", 0x4C), new KeySpec("End", 0x4D),
-            new KeySpec("PgDn", 0x4E), new KeySpec("←", 0x50),
-            new KeySpec("↓", 0x51), new KeySpec("↑", 0x52),
-            new KeySpec("→", 0x4F),
+            new KeySpec("CTRL", 0xE0, 1.50f, KEY_TONE_GRAY),
+            new KeySpec("ALT", 0xE2, 1.00f, KEY_TONE_GRAY),
+            new KeySpec("", 0x2C, 5.50f, KEY_TONE_GRAY),
+            new KeySpec("ENTER", 0x28, 2.65f, KEY_TONE_GRAY),
 
-            new KeySpec("Num", 0x53, 1.25f), new KeySpec("N/", 0x54),
-            new KeySpec("N*", 0x55), new KeySpec("N-", 0x56),
-            new KeySpec("N7", 0x5F), new KeySpec("N8", 0x60),
-            new KeySpec("N9", 0x61), new KeySpec("N+", 0x57),
+            new KeySpec("-", "_", 0x2D), new KeySpec("=", "+", 0x2E),
+            new KeySpec("[", "{", 0x2F), new KeySpec("]", "}", 0x30),
+            new KeySpec("\\", "|", 0x31), new KeySpec("HOME", 0x4A),
+            new KeySpec("↑", 0x52, 1f, KEY_TONE_GRAY),
+            new KeySpec("END", 0x4D), new KeySpec("PAGE\nUP", 0x4B),
+            new KeySpec("PAGE\nDOWN", 0x4E),
 
-            new KeySpec("N4", 0x5C), new KeySpec("N5", 0x5D),
-            new KeySpec("N6", 0x5E), new KeySpec("N1", 0x59),
-            new KeySpec("N2", 0x5A), new KeySpec("N3", 0x5B),
-            new KeySpec("N0", 0x62), new KeySpec("N.", 0x63),
-            new KeySpec("NEnt", 0x58, 1.35f)
+            new KeySpec("<", ";", 0x36), new KeySpec(">", "\"", 0x37),
+            new KeySpec(":", ";", 0x33), new KeySpec("\"", "'", 0x34),
+            new KeySpec("/", "?", 0x38),
+            new KeySpec("←", 0x50, 1f, KEY_TONE_GRAY),
+            new KeySpec("↓", 0x51, 1f, KEY_TONE_GRAY),
+            new KeySpec("→", 0x4F, 1f, KEY_TONE_GRAY),
+            new KeySpec("DEL.", 0x4C),
+            new KeySpec("", SPECIAL_USAGE_MODE_SWITCH)
     };
 
     private static final KeySpec[] SB2K_KEYS = {
@@ -13361,14 +18192,14 @@ public final class MainActivity extends Activity {
     };
 
     private static final KeyboardRow[] BBK_KEY_ROWS = {
-            new KeyboardRow(14),
-            new KeyboardRow(14),
-            new KeyboardRow(14),
-            new KeyboardRow(13),
-            new KeyboardRow(12, 0.025f, 0.025f),
-            new KeyboardRow(13),
-            new KeyboardRow(8, 0.12f, 0.12f),
-            new KeyboardRow(9, 0.08f, 0.08f)
+            new KeyboardRow(12),
+            new KeyboardRow(10),
+            new KeyboardRow(10),
+            new KeyboardRow(9, 0.05f, 0.05f),
+            new KeyboardRow(9),
+            new KeyboardRow(4),
+            new KeyboardRow(10),
+            new KeyboardRow(10)
     };
 
     private static final KeyboardRow[] SB2K_KEY_ROWS = {
@@ -13400,12 +18231,14 @@ public final class MainActivity extends Activity {
         private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final RectF rect = new RectF();
+        private final RectF modeSwitchRect = new RectF();
         private final RectF[] keyRects;
         private final boolean[] activeKeys = new boolean[256];
         private final boolean[] hardwareKeys = new boolean[256];
         private int activeMask;
         private int mode = MODE_KEYBOARD;
         private int safeBottom;
+        private boolean printerPreviewActive;
         private boolean leftMouseDown;
         private boolean middleMouseDown;
         private boolean rightMouseDown;
@@ -13441,6 +18274,12 @@ public final class MainActivity extends Activity {
 
         void setMask(int mask) {
             activeMask = mask;
+            invalidate();
+        }
+
+        void setPrinterPreviewActive(boolean active) {
+            if (printerPreviewActive == active) return;
+            printerPreviewActive = active;
             invalidate();
         }
 
@@ -13498,6 +18337,8 @@ public final class MainActivity extends Activity {
             drawTurboAccent(canvas, w * 0.86f, h * 0.32f, actionRadius * 1.08f, "A");
             drawRoundButton(canvas, w * 0.72f, h * 0.64f, actionRadius, JOY_B, "B");
             drawRoundButton(canvas, w * 0.86f, h * 0.64f, actionRadius, JOY_A, "A");
+            layoutPanelModeSwitch(w, h);
+            drawPanelModeSwitch(canvas, true);
         }
 
         @Override
@@ -13511,6 +18352,9 @@ public final class MainActivity extends Activity {
 
             int action = event.getActionMasked();
             int skipIndex = action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
+            if (handleModeSwitchTouch(event, action)) {
+                return true;
+            }
             int mask = 0;
             if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
                 for (int i = 0; i < event.getPointerCount(); i++) {
@@ -13526,6 +18370,19 @@ public final class MainActivity extends Activity {
         private boolean handleKeyboardTouch(MotionEvent event) {
             int action = event.getActionMasked();
             int skipIndex = action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
+            if (handleModeSwitchTouch(event, action)) {
+                return true;
+            }
+            if (currentDevice.machine == MACHINE_BBK
+                    && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)) {
+                int pointerIndex = action == MotionEvent.ACTION_POINTER_DOWN
+                        ? event.getActionIndex() : 0;
+                int usage = keyAt(event.getX(pointerIndex), event.getY(pointerIndex));
+                if (usage == SPECIAL_USAGE_MODE_SWITCH) {
+                    cycleInputMode();
+                    return true;
+                }
+            }
             boolean[] next = new boolean[256];
             if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
                 for (int i = 0; i < event.getPointerCount(); i++) {
@@ -13552,6 +18409,9 @@ public final class MainActivity extends Activity {
         private boolean handlePanelMouseTouch(MotionEvent event) {
             float h = usableHeight();
             int action = event.getActionMasked();
+            if (handleModeSwitchTouch(event, action)) {
+                return true;
+            }
             float x = event.getX(0);
             float y = event.getY(0);
             boolean inButtonRow = y > h * 0.76f;
@@ -13585,26 +18445,208 @@ public final class MainActivity extends Activity {
         }
 
         private void drawKeyboard(Canvas canvas) {
+            if (currentDevice.machine == MACHINE_BBK) {
+                drawBbkKeyboard(canvas);
+                return;
+            }
             KeySpec[] keys = keyboardSpecs();
             KeyboardRow[] rows = keyboardRows();
             float w = getWidth();
             float h = usableHeight();
             float gap = Math.max(dp(3), w * 0.006f);
-            float keyH = (h - gap * (rows.length + 1f)) / (rows.length + 0.5f);
+            boolean sb2kKeyboard = currentDevice.machine == MACHINE_SB2K;
+            float switchReserve = sb2kKeyboard ? Math.max(dp(30), Math.min(dp(38), h * 0.12f)) + gap : 0f;
+            float keyH = (h - switchReserve - gap * (rows.length + 1f)) / (rows.length + 0.5f);
 
-            layoutKeyboardRows(keys, rows, w, keyH, gap);
+            layoutKeyboardRows(keys, rows, w, keyH, gap, gap + switchReserve);
+            if (sb2kKeyboard) {
+                layoutSb2kKeyboardModeSwitch(w, gap, switchReserve - gap);
+                drawPanelModeSwitch(canvas, false);
+            }
 
             for (int i = 0; i < keys.length; i++) {
                 KeySpec key = keys[i];
                 RectF r = keyRects[i];
                 boolean active = activeKeys[key.usage] || hardwareKeys[key.usage];
-                fill.setColor(active ? 0xFFE8EDF2 : 0xFF303741);
+                fill.setColor(active ? 0xFFFFE08A : 0xFF303741);
                 canvas.drawRoundRect(r, dp(5), dp(5), fill);
+                stroke.setColor(active ? 0xFF101010 : 0xFF777F8C);
+                stroke.setStrokeWidth(active ? dp(2) : Math.max(1f, dp(1)));
                 canvas.drawRoundRect(r, dp(5), dp(5), stroke);
                 text.setColor(active ? 0xFF15191F : Color.WHITE);
                 drawKeyLabel(canvas, r, key.label);
             }
+            stroke.setColor(0xFF777F8C);
+            stroke.setStrokeWidth(dp(2));
             text.setColor(Color.WHITE);
+            if (!sb2kKeyboard) {
+                layoutPanelModeSwitch(w, h);
+                drawPanelModeSwitch(canvas, false);
+            }
+        }
+
+        private void drawBbkKeyboard(Canvas canvas) {
+            KeySpec[] keys = BBK_KEYS;
+            KeyboardRow[] rows = BBK_KEY_ROWS;
+            float w = getWidth();
+            float h = usableHeight();
+            float outerPad = Math.max(dp(8), w * 0.018f);
+            float titleH = !printerPreviewActive && h > dp(245)
+                    ? Math.min(dp(64), h * 0.20f) : 0f;
+            if (titleH > 0f) {
+                drawBbkTitle(canvas, outerPad, titleH, w);
+            }
+
+            rect.set(outerPad, titleH + dp(4), w - outerPad, h - dp(8));
+            fill.setColor(0xFF252525);
+            canvas.drawRoundRect(rect, dp(8), dp(8), fill);
+            stroke.setColor(0x33222222);
+            stroke.setStrokeWidth(Math.max(1f, dp(1)));
+            canvas.drawRoundRect(rect, dp(8), dp(8), stroke);
+
+            float pad = Math.max(dp(8), rect.width() * 0.018f);
+            float gap = Math.max(dp(4), rect.width() * 0.010f);
+            float keyH = (rect.height() - pad * 2f - gap * (rows.length - 1f)) / rows.length;
+            layoutBbkKeyboardRows(keys, rows, rect.left + pad, rect.top + pad,
+                    rect.width() - pad * 2f, keyH, gap);
+
+            for (int i = 0; i < keys.length; i++) {
+                KeySpec key = keys[i];
+                RectF r = keyRects[i];
+                if (r.isEmpty()) continue;
+                boolean active = key.usage >= 0 && key.usage < activeKeys.length
+                        && (activeKeys[key.usage] || hardwareKeys[key.usage]);
+                drawBbkKey(canvas, r, key, active);
+            }
+            text.setColor(Color.WHITE);
+            stroke.setColor(0xFF777F8C);
+            stroke.setStrokeWidth(dp(2));
+        }
+
+        private void drawBbkTitle(Canvas canvas, float pad, float titleH, float w) {
+            float baseY = titleH * 0.64f;
+            text.setTypeface(Typeface.DEFAULT_BOLD);
+            text.setAntiAlias(true);
+            text.setTextAlign(Paint.Align.LEFT);
+            text.setTextSize(Math.min(dp(28), titleH * 0.58f));
+            float x = Math.max(pad, w * 0.22f);
+            text.setColor(0xFF3448E5);
+            canvas.drawText("BBK", x, baseY, text);
+            float nextX = x + text.measureText("BBK") + dp(16);
+            text.setColor(0xFF737373);
+            canvas.drawText("EMULATOR", nextX, baseY, text);
+            text.setTypeface(Typeface.MONOSPACE);
+            text.setAntiAlias(false);
+            text.setTextAlign(Paint.Align.CENTER);
+        }
+
+        private void layoutBbkKeyboardRows(KeySpec[] keys, KeyboardRow[] rows,
+                                           float x, float y, float width, float keyH, float gap) {
+            int index = 0;
+            float rowY = y;
+            for (KeyboardRow row : rows) {
+                float rowX = x + width * row.leftInset;
+                float rowW = width * (1f - row.leftInset - row.rightInset);
+                index = layoutRow(keys, index, rowX, rowY, rowW, keyH, gap, row.count);
+                rowY += keyH + gap;
+            }
+            while (index < keyRects.length) {
+                keyRects[index].setEmpty();
+                index++;
+            }
+        }
+
+        private void drawBbkKey(Canvas canvas, RectF r, KeySpec key, boolean active) {
+            int bg = key.tone == KEY_TONE_GRAY ? 0xFFC9C9C9 : 0xFFFDFDFD;
+            if (active) bg = key.tone == KEY_TONE_GRAY ? 0xFFFFD66B : 0xFFFFE8A3;
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(bg);
+            canvas.drawRoundRect(r, dp(6), dp(6), fill);
+            stroke.setColor(active ? 0xFF111111 : 0x22000000);
+            stroke.setStrokeWidth(active ? Math.max(2f, dp(2)) : Math.max(1f, dp(1)));
+            canvas.drawRoundRect(r, dp(6), dp(6), stroke);
+            if (active) {
+                RectF inner = new RectF(r);
+                inner.inset(dp(2), dp(2));
+                stroke.setColor(0xAAFFFFFF);
+                stroke.setStrokeWidth(Math.max(1f, dp(1)));
+                canvas.drawRoundRect(inner, dp(4), dp(4), stroke);
+            }
+
+            text.setColor(0xFF505050);
+            text.setTypeface(Typeface.MONOSPACE);
+            text.setFakeBoldText(false);
+            text.setAntiAlias(false);
+            if (key.usage == SPECIAL_USAGE_MODE_SWITCH) {
+                modeSwitchRect.set(r);
+                drawModeGlyphButton(canvas, r, MODE_KEYBOARD, false, true);
+            } else {
+                drawBbkKeyLabel(canvas, r, key);
+            }
+            text.setFakeBoldText(true);
+        }
+
+        private void drawBbkKeyLabel(Canvas canvas, RectF r, KeySpec key) {
+            String label = key.label == null ? "" : key.label;
+            if (label.isEmpty() && key.usage == 0x2C) return;
+            String[] lines = label.split("\\n", -1);
+            float available = Math.max(1f, r.width() - dp(8));
+            float mainSize = Math.min(dp(24), r.height() * (lines.length > 1 ? 0.30f : 0.54f));
+            if (key.secondary != null && !key.secondary.isEmpty()) {
+                mainSize = Math.min(dp(22), r.height() * 0.52f);
+            } else if (label.length() >= 5) {
+                mainSize = Math.min(dp(11), r.height() * 0.30f);
+            }
+            mainSize = fitBbkTextSize(lines, mainSize, dp(7), available);
+            text.setTextSize(mainSize);
+            text.setTextAlign(Paint.Align.CENTER);
+            if (lines.length > 1) {
+                Paint.FontMetrics fm = text.getFontMetrics();
+                float lineH = fm.descent - fm.ascent;
+                float startY = r.centerY() - lineH * 0.5f;
+                for (int i = 0; i < lines.length; i++) {
+                    canvas.drawText(lines[i], r.centerX(),
+                            startY + i * lineH - (fm.ascent + fm.descent) * 0.5f, text);
+                }
+            } else {
+                drawLabel(canvas, r.centerX(), r.centerY(), mainSize, label);
+            }
+            if (key.secondary != null && !key.secondary.isEmpty()) {
+                float secondarySize = fitBbkTextSize(new String[]{key.secondary},
+                        Math.min(dp(9), r.height() * 0.24f), dp(5), r.width() * 0.42f);
+                text.setTextSize(secondarySize);
+                text.setTextAlign(Paint.Align.RIGHT);
+                canvas.drawText(key.secondary, r.right - dp(5), r.top + dp(9), text);
+                text.setTextAlign(Paint.Align.CENTER);
+            }
+        }
+
+        private float fitBbkTextSize(String[] lines, float preferred, float minimum, float available) {
+            text.setTextSize(preferred);
+            float widest = 0f;
+            for (String line : lines) {
+                widest = Math.max(widest, text.measureText(line));
+            }
+            if (widest <= available) {
+                return preferred;
+            }
+            return Math.max(minimum, preferred * available / widest);
+        }
+
+        private void drawBbkMouseGlyph(Canvas canvas, RectF r) {
+            float size = Math.min(r.width(), r.height()) * 0.72f;
+            float cx = r.centerX();
+            float cy = r.centerY();
+            RectF body = new RectF(cx - size * 0.34f, cy - size * 0.48f,
+                    cx + size * 0.34f, cy + size * 0.48f);
+            stroke.setColor(0xFF111111);
+            stroke.setStrokeWidth(Math.max(1f, dp(1)));
+            canvas.drawRoundRect(body, size * 0.28f, size * 0.28f, stroke);
+            canvas.drawLine(cx, body.top, cx, body.top + body.height() * 0.34f, stroke);
+            canvas.drawLine(body.left, body.top + body.height() * 0.36f,
+                    body.right, body.top + body.height() * 0.36f, stroke);
+            canvas.drawCircle(cx, body.top + body.height() * 0.25f,
+                    Math.max(1f, size * 0.035f), stroke);
         }
 
         private KeyboardRow[] keyboardRows() {
@@ -13614,7 +18656,12 @@ public final class MainActivity extends Activity {
 
         private void layoutKeyboardRows(KeySpec[] keys, KeyboardRow[] rows,
                                         float w, float keyH, float gap) {
-            float y = gap;
+            layoutKeyboardRows(keys, rows, w, keyH, gap, gap);
+        }
+
+        private void layoutKeyboardRows(KeySpec[] keys, KeyboardRow[] rows,
+                                        float w, float keyH, float gap, float startY) {
+            float y = startY;
             int index = 0;
             for (KeyboardRow row : rows) {
                 float x = gap + w * row.leftInset;
@@ -13626,6 +18673,14 @@ public final class MainActivity extends Activity {
                 keyRects[index].setEmpty();
                 index++;
             }
+        }
+
+        private void layoutSb2kKeyboardModeSwitch(float w, float gap, float reserveHeight) {
+            float height = Math.max(dp(26), Math.min(dp(34), reserveHeight));
+            float width = Math.max(dp(46), Math.min(dp(58), w * 0.13f));
+            float top = Math.max(gap, (reserveHeight - height) * 0.5f + gap * 0.5f);
+            float cx = w * 0.5f;
+            modeSwitchRect.set(cx - width * 0.5f, top, cx + width * 0.5f, top + height);
         }
 
         private int layoutRow(KeySpec[] keys, int start, float x, float y, float width, float height,
@@ -13670,6 +18725,7 @@ public final class MainActivity extends Activity {
             float w = getWidth();
             float h = usableHeight();
             drawControlPanelBack(canvas, w, h);
+            layoutPanelModeSwitch(w, h);
 
             rect.set(dp(14), dp(12), w - dp(14), h * 0.72f);
             fill.setColor(0xFF242424);
@@ -13707,8 +18763,120 @@ public final class MainActivity extends Activity {
             fill.setColor(rightMouseDown ? 0xFF3D4C43 : 0x00242424);
             canvas.drawRect(rect, fill);
             drawLabel(canvas, rect.centerX(), rect.centerY(), Math.min(28f, rect.height() * 0.52f), "右键");
+            drawPanelModeSwitch(canvas, true);
             stroke.setColor(0xFF777F8C);
             stroke.setStrokeWidth(dp(2));
+        }
+
+        private boolean handleModeSwitchTouch(MotionEvent event, int action) {
+            if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_POINTER_DOWN) {
+                return false;
+            }
+            if (modeSwitchRect.isEmpty()) {
+                layoutPanelModeSwitch(getWidth(), usableHeight());
+            }
+            int pointerIndex = action == MotionEvent.ACTION_POINTER_DOWN
+                    ? event.getActionIndex() : 0;
+            if (!modeSwitchRect.contains(event.getX(pointerIndex), event.getY(pointerIndex))) {
+                return false;
+            }
+            cycleInputMode();
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            return true;
+        }
+
+        private void layoutPanelModeSwitch(float w, float h) {
+            float width = Math.max(dp(42), Math.min(dp(56), w * 0.13f));
+            float height = Math.max(dp(36), Math.min(dp(48), h * 0.18f));
+            float right = w - dp(18);
+            float bottom = h - dp(18);
+            modeSwitchRect.set(right - width, bottom - height, right, bottom);
+        }
+
+        private void drawPanelModeSwitch(Canvas canvas, boolean muted) {
+            drawModeGlyphButton(canvas, modeSwitchRect, mode, muted, false);
+        }
+
+        private void drawModeGlyphButton(Canvas canvas, RectF r, int drawMode,
+                                         boolean muted, boolean keyboardKey) {
+            if (r.isEmpty()) return;
+            int alpha = muted ? 118 : 255;
+            int bg = keyboardKey ? 0xFFFDFDFD : 0xFF1E2935;
+            int fg = keyboardKey ? 0xFF111111 : 0xFFDCE6F1;
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(withAlpha(bg, alpha));
+            canvas.drawRoundRect(r, dp(6), dp(6), fill);
+            stroke.setColor(withAlpha(keyboardKey ? 0x22000000 : 0xFF94A2B4, alpha));
+            stroke.setStrokeWidth(Math.max(1f, dp(1)));
+            canvas.drawRoundRect(r, dp(6), dp(6), stroke);
+            fill.setColor(withAlpha(fg, alpha));
+            stroke.setColor(withAlpha(fg, alpha));
+            stroke.setStrokeWidth(Math.max(1f, dp(1)));
+            RectF iconRect = new RectF(r);
+            if (!keyboardKey) {
+                float insetX = r.width() * 0.16f;
+                float insetY = r.height() * 0.16f;
+                iconRect.inset(insetX, insetY);
+            }
+            if (drawMode == MODE_KEYBOARD) {
+                drawKeyboardGlyph(canvas, iconRect);
+            } else if (drawMode == MODE_MOUSE) {
+                drawMouseGlyph(canvas, iconRect);
+            } else {
+                drawGamepadGlyph(canvas, iconRect);
+            }
+            stroke.setColor(0xFF777F8C);
+            stroke.setStrokeWidth(dp(2));
+        }
+
+        private void drawKeyboardGlyph(Canvas canvas, RectF r) {
+            RectF body = new RectF(r.left + r.width() * 0.19f, r.top + r.height() * 0.30f,
+                    r.right - r.width() * 0.19f, r.bottom - r.height() * 0.25f);
+            canvas.drawRoundRect(body, dp(2), dp(2), stroke);
+            float keyW = body.width() * 0.13f;
+            float keyH = body.height() * 0.13f;
+            for (int row = 0; row < 3; row++) {
+                for (int col = 0; col < 4; col++) {
+                    float x = body.left + body.width() * (0.14f + col * 0.19f);
+                    float y = body.top + body.height() * (0.22f + row * 0.22f);
+                    canvas.drawRoundRect(new RectF(x, y, x + keyW, y + keyH),
+                            dp(1), dp(1), fill);
+                }
+            }
+        }
+
+        private void drawMouseGlyph(Canvas canvas, RectF r) {
+            float w = r.width();
+            float h = r.height();
+            RectF body = new RectF(r.left + w * 0.34f, r.top + h * 0.18f,
+                    r.right - w * 0.34f, r.bottom - h * 0.18f);
+            canvas.drawRoundRect(body, w * 0.16f, w * 0.16f, stroke);
+            canvas.drawLine(body.centerX(), body.top, body.centerX(),
+                    body.top + body.height() * 0.36f, stroke);
+            canvas.drawLine(body.left, body.top + body.height() * 0.37f,
+                    body.right, body.top + body.height() * 0.37f, stroke);
+            canvas.drawCircle(body.centerX(), body.top + body.height() * 0.25f,
+                    Math.max(1f, Math.min(w, h) * 0.035f), fill);
+        }
+
+        private void drawGamepadGlyph(Canvas canvas, RectF r) {
+            float w = r.width();
+            float h = r.height();
+            RectF body = new RectF(r.left + w * 0.17f, r.top + h * 0.34f,
+                    r.right - w * 0.17f, r.bottom - h * 0.22f);
+            canvas.drawRoundRect(body, h * 0.16f, h * 0.16f, stroke);
+            canvas.drawRect(r.left + w * 0.30f, r.top + h * 0.51f,
+                    r.left + w * 0.43f, r.top + h * 0.57f, fill);
+            canvas.drawRect(r.left + w * 0.345f, r.top + h * 0.45f,
+                    r.left + w * 0.385f, r.top + h * 0.63f, fill);
+            canvas.drawCircle(r.left + w * 0.62f, r.top + h * 0.51f,
+                    Math.max(1f, Math.min(w, h) * 0.055f), fill);
+            canvas.drawCircle(r.left + w * 0.72f, r.top + h * 0.60f,
+                    Math.max(1f, Math.min(w, h) * 0.055f), fill);
+        }
+
+        private int withAlpha(int color, int alpha) {
+            return (Math.max(0, Math.min(255, alpha)) << 24) | (color & 0x00FFFFFF);
         }
 
         private int hitTest(float x, float y) {

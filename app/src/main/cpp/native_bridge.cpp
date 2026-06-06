@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "ergo/ergo_core_stub.h"
+#include "ergo_core/LPC_D6_SYNTH.H"
 
 extern "C" int bbk_android_load_rom_path(const char* rom_path, const char* disk_path);
 extern "C" int bbk_android_load_machine_path(int machine, const char* rom_path, const char* disk_path);
@@ -55,6 +56,21 @@ extern "C" const char* bbk_bbk_img_music_last_error(void);
 extern "C" int bbk_nes_nsf_rip_path(
         const char* nes_path, const char* nsf_output_path, char* report, int report_bytes);
 extern "C" const char* bbk_nes_nsf_last_error(void);
+
+struct LpcD6LabFeed {
+    const unsigned char* data;
+    int size;
+    int offset;
+};
+
+static int lpc_d6_lab_feed(void* host, unsigned char* food) {
+    LpcD6LabFeed* feed = static_cast<LpcD6LabFeed*>(host);
+    if (!feed || !food || feed->offset >= feed->size) {
+        return LPC_CMD_STOP;
+    }
+    *food = feed->data[feed->offset++];
+    return LPC_CMD_PAYLOAD;
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeStatus(JNIEnv* env, jclass) {
@@ -396,6 +412,56 @@ Java_com_garylab_bbkemulator_MainActivity_nativeNesNsfRip(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_garylab_bbkemulator_MainActivity_nativeNesNsfLastError(JNIEnv* env, jclass) {
     return env->NewStringUTF(bbk_nes_nsf_last_error());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_garylab_bbkemulator_MainActivity_nativeLpcD6Decode(
+        JNIEnv* env, jclass, jbyteArray hardwareBytes, jshortArray target,
+        jint maxSamples, jint variant) {
+    if (!hardwareBytes || !target || maxSamples <= 0) return 0;
+    const int inputSize = env->GetArrayLength(hardwareBytes);
+    const int capacity = env->GetArrayLength(target);
+    if (inputSize <= 0 || capacity <= 0) return 0;
+    if (maxSamples > capacity) maxSamples = capacity;
+
+    jbyte* input = env->GetByteArrayElements(hardwareBytes, nullptr);
+    jshort* output = env->GetShortArrayElements(target, nullptr);
+    if (!input || !output) {
+        if (input) env->ReleaseByteArrayElements(hardwareBytes, input, JNI_ABORT);
+        if (output) env->ReleaseShortArrayElements(target, output, JNI_ABORT);
+        return 0;
+    }
+
+    LpcD6LabFeed feed {
+            reinterpret_cast<const unsigned char*>(input),
+            inputSize,
+            0
+    };
+    void* synth = lpc_d6_synth_new(lpc_d6_lab_feed, &feed,
+            variant == LPC_STD_VARIANT_SB2K ? LPC_STD_VARIANT_SB2K : LPC_STD_VARIANT_BBK);
+    int total = 0;
+    if (synth) {
+        short chunk[1024];
+        for (int guard = 0; guard < 4096 && total < maxSamples; guard++) {
+            int pcmSize = 0;
+            int restart = 0;
+            int eos = lpc_d6_synth_do(synth, chunk, &pcmSize, &restart);
+            if (pcmSize > 0) {
+                const int copy = pcmSize > maxSamples - total ? maxSamples - total : pcmSize;
+                for (int i = 0; i < copy; i++) {
+                    output[total + i] = chunk[i];
+                }
+                total += copy;
+            }
+            if (eos || total >= maxSamples) break;
+            if (pcmSize <= 0 && feed.offset >= feed.size) break;
+        }
+        lpc_d6_synth_delete(synth);
+    }
+
+    env->ReleaseByteArrayElements(hardwareBytes, input, JNI_ABORT);
+    env->ReleaseShortArrayElements(target, output, 0);
+    return total;
 }
 
 extern "C" JNIEXPORT jstring JNICALL
