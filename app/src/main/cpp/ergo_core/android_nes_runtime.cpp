@@ -11,6 +11,8 @@
 #include <thread>
 #include <unordered_map>
 
+#include "bbk5980_core.h"
+
 extern "C" {
 #include "nes_apu.h"
 #include "nes_fdc.h"
@@ -164,6 +166,7 @@ constexpr int kMachineBbk = 0;
 constexpr int kMachineSb2k = 1;
 constexpr int kMachineYuxing98 = 2;
 constexpr int kMachineYuxingVcdPlayer = 3;
+constexpr int kMachineBbk5980 = 4;
 constexpr int kPrinterEventData = 1;
 constexpr int kPrinterEventCapacity = 32768;
 
@@ -1363,6 +1366,19 @@ int bbk_android_load_rom_path(const char* rom_path, const char* disk_path) {
 }
 
 int bbk_android_load_machine_path(int machine, const char* rom_path, const char* disk_path) {
+    const int previous_machine = bbk_android_machine_type;
+    if (machine == kMachineBbk5980) {
+        {
+            std::lock_guard<std::mutex> lock(g_core_mutex);
+            unload_core_locked();
+        }
+        bbk_android_machine_type = machine;
+        g_mouse_requested.store(0);
+        return bbk5980_load(rom_path, disk_path);
+    }
+    if (previous_machine == kMachineBbk5980) {
+        bbk5980_unload();
+    }
     bbk_android_machine_type = machine;
     g_mouse_requested.store(0);
     return bbk_android_load_rom_path(rom_path, disk_path);
@@ -1394,12 +1410,20 @@ int bbk_android_swap_disk_image(const char* disk_path) {
 }
 
 void bbk_android_unload(void) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        bbk5980_unload();
+        g_last_error = "No ROM loaded.";
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_core_mutex);
     unload_core_locked();
     g_last_error = "No ROM loaded.";
 }
 
 int bbk_android_step_frame(void) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return bbk5980_step_frame();
+    }
     std::lock_guard<std::mutex> lock(g_core_mutex);
     if (!g_core_loaded || !NES_Mapper) return 0;
 
@@ -1421,6 +1445,9 @@ const uint32_t* bbk_android_framebuffer(void) {
 }
 
 int bbk_android_copy_frame(uint32_t* target, int pixel_count) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return bbk5980_copy_frame(target, pixel_count);
+    }
     if (!target || pixel_count < kFrameWidth * kFrameHeight) return 0;
     std::unique_lock<std::mutex> lock(g_core_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
@@ -1434,14 +1461,23 @@ int bbk_android_copy_frame(uint32_t* target, int pixel_count) {
 }
 
 int bbk_android_frame_width(void) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return bbk5980_frame_width();
+    }
     return kFrameWidth;
 }
 
 int bbk_android_frame_height(void) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return bbk5980_frame_height();
+    }
     return kFrameHeight;
 }
 
 int bbk_android_is_loaded(void) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return bbk5980_is_loaded();
+    }
     std::lock_guard<std::mutex> lock(g_core_mutex);
     return g_core_loaded ? 1 : 0;
 }
@@ -1482,6 +1518,10 @@ void bbk_android_set_joypad(int player, int mask) {
 
 void bbk_android_set_key(int usage, int pressed) {
     if (usage < 0 || usage >= 256) return;
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        bbk5980_set_key(usage, pressed);
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_core_mutex);
     const unsigned char bit = static_cast<unsigned char>(1u << (usage % 8));
     volatile unsigned char* slot = &key_bitmap[usage / 8];
@@ -1512,10 +1552,16 @@ int bbk_android_mouse_requested(void) {
 }
 
 int bbk_android_audio_sample_rate(void) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return bbk5980_audio_sample_rate();
+    }
     return APU_SAMPLE_RATE;
 }
 
 int bbk_android_read_audio(int source, short* out, int max_samples) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return source == kAudioSourceSpeech ? bbk5980_read_audio(out, max_samples) : 0;
+    }
     AudioRing* ring = audio_ring_for_source(source);
     if (!ring) return 0;
     return audio_read(*ring, reinterpret_cast<int16_t*>(out), max_samples);
@@ -1581,6 +1627,9 @@ int bbk_android_save_disk_image(void) {
 }
 
 const char* bbk_android_last_error(void) {
+    if (bbk_android_machine_type == kMachineBbk5980) {
+        return bbk5980_last_error();
+    }
     return g_last_error.c_str();
 }
 

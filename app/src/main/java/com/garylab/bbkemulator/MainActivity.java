@@ -141,12 +141,14 @@ public final class MainActivity extends Activity {
     private static final int MACHINE_SB2K = 1;
     private static final int MACHINE_YUXING_98 = 2;
     private static final int MACHINE_YUXING_VCD_PLAYER = 3;
+    private static final int MACHINE_BBK5980 = 4;
     private static final int AUDIO_SOURCE_APU = 0;
     private static final int AUDIO_SOURCE_LPC = 1;
     private static final int AUDIO_SOURCE_DAC = 2;
     private static final long SB2K_AUDIO_PREROLL_MS = 180;
     private static final long SB2K_AUDIO_PREROLL_POLL_MS = 5;
     private static final String TAG_AUDIO = "BBKAudio";
+    private static final String TAG_BBK5980 = "BBK5980";
     private static final String APP_PUBLIC_ROOT = "6502-Emulator";
     private static final String EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents";
     private static final String USER_DISK_ROOT = "user-disks";
@@ -337,6 +339,16 @@ public final class MainActivity extends Activity {
             "裕兴 VCD 是独立的光盘镜像入口，"
                     + "使用 YuxingVCD315 BIOS 与 VCD/BIN 读取链路，面向 .bin 镜像。"
                     + "本入口与 BBK、SB2K、裕兴 98 型学习机解耦。");
+    private static final DeviceProfile BBK5980_PROFILE = new DeviceProfile(
+            MACHINE_BBK5980,
+            "BBK5980",
+            "bbk5980-pack",
+            "data.bin",
+            "BBK5980",
+            R.drawable.bbk5980_icon,
+            "BBK LM5980",
+            "BBK5980 使用独立 MS37020/65C02、Flash、键盘矩阵、159x96 LCD 与 SC691 语音链路。"
+                    + "本入口移植 PC 模拟器核心，不复用 BBK/SB2K 的 NES 机器路径。");
 
     private static final int JOY_A = 1;
     private static final int JOY_B = 1 << 1;
@@ -2644,6 +2656,26 @@ public final class MainActivity extends Activity {
             grid.addView(yuxingVcdItem, yuxingVcdParams);
         } else {
             secondRow.addView(yuxingVcdItem, yuxingVcdParams);
+        }
+
+        LinearLayout thirdRow = new LinearLayout(this);
+        thirdRow.setOrientation(LinearLayout.HORIZONTAL);
+        thirdRow.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout bbk5980Item = makeHomeIcon(
+                BBK5980_PROFILE.name, BBK5980_PROFILE.iconResId, landscape);
+        bbk5980Item.setOnClickListener(v -> showDeviceEmulator(BBK5980_PROFILE, true));
+        LinearLayout.LayoutParams bbk5980Params = new LinearLayout.LayoutParams(
+                landscape ? dp(116) : dp(128),
+                landscape ? dp(156) : dp(184));
+        if (landscape) {
+            bbk5980Params.leftMargin = dp(14);
+            grid.addView(bbk5980Item, bbk5980Params);
+        } else {
+            LinearLayout.LayoutParams thirdRowParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            thirdRowParams.topMargin = dp(18);
+            root.addView(thirdRow, thirdRowParams);
+            thirdRow.addView(bbk5980Item, bbk5980Params);
         }
 
         View homeSpacer = new View(this);
@@ -10456,6 +10488,9 @@ public final class MainActivity extends Activity {
 
         emulatorView = new EmulatorView(this);
         emulatorView.setOnTouchListener((v, event) -> {
+            if (isBbk5980Device()) {
+                return emulatorView.handleBbk5980Touch(event);
+            }
             if (inputMode != MODE_MOUSE) return false;
             handleMouseTouch(event, mouseTouchSensitivity());
             return true;
@@ -10542,16 +10577,24 @@ public final class MainActivity extends Activity {
             stage.setBackgroundColor(Color.BLACK);
             root.addView(stage, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-            stage.addView(emulatorView, new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1.45f));
-            stage.addView(gamepadView, new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+            if (currentDevice.machine == MACHINE_BBK5980) {
+                stage.addView(emulatorView, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT));
+            } else {
+                stage.addView(emulatorView, new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 1.45f));
+                stage.addView(gamepadView, new LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+            }
         } else {
             root.addView(emulatorView, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-            int panelHeight = currentDevice.machine == MACHINE_BBK ? dp(310) : dp(220);
-            root.addView(gamepadView, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, panelHeight));
+            if (currentDevice.machine != MACHINE_BBK5980) {
+                int panelHeight = currentDevice.machine == MACHINE_BBK ? dp(310) : dp(220);
+                root.addView(gamepadView, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, panelHeight));
+            }
         }
 
         setContentView(root, new ViewGroup.LayoutParams(
@@ -10574,7 +10617,9 @@ public final class MainActivity extends Activity {
         stopToolsRuntime();
         toolsUiActive = false;
         apuPlayerUiActive = false;
-        if (currentDevice != profile) {
+        boolean forceBbk5980FreshBoot = showLauncherIfNeeded
+                && profile.machine == MACHINE_BBK5980;
+        if (currentDevice != profile || forceBbk5980FreshBoot) {
             stopEmulatorRuntime();
             finishVirtualPrinter(false);
             clearInputState();
@@ -10586,21 +10631,79 @@ public final class MainActivity extends Activity {
                 currentImageName = null;
                 currentDiskReadOnly = false;
             }
-            if (isYuxingDevice(profile)) {
+            if (isYuxingDevice(profile) || profile.machine == MACHINE_BBK5980) {
                 inputMode = MODE_KEYBOARD;
                 if (modeButton != null) modeButton.setMode(inputMode);
                 if (gamepadView != null) gamepadView.setMode(inputMode);
             }
         }
+        boolean bootBbk5980 = showLauncherIfNeeded
+                && profile.machine == MACHINE_BBK5980
+                && currentRomPath == null
+                && prepareBbk5980Selection();
         boolean bootVcdBios = showLauncherIfNeeded
                 && profile.machine == MACHINE_YUXING_VCD_PLAYER
                 && currentRomPath == null
                 && prepareYuxingVcdBiosSelection();
         setPreferredRefreshRate(profile.machine == MACHINE_SB2K ? preferredSb2kRefreshRate() : 0f);
         showBbkEmulator(showLauncherIfNeeded);
-        if (bootVcdBios) {
+        if (bootBbk5980 || bootVcdBios) {
             loadCurrentSelection();
         }
+    }
+
+    private boolean prepareBbk5980Selection() {
+        try {
+            currentRomPath = copyBbk5980AssetAsOnce("data.bin", "data_pc_dict_v1.bin",
+                            20L * 1024L * 1024L, true)
+                    .getAbsolutePath();
+            currentDiskPath = copyBbk5980AssetAsOnce("fls.bin", "fls_pc_dict_v1.bin",
+                            2L * 1024L * 1024L, true)
+                    .getAbsolutePath();
+            copyBbk5980AssetOnce("data.bin", 20L * 1024L * 1024L, false);
+            copyBbk5980AssetOnce("fls.bin", 2L * 1024L * 1024L, false);
+            copyBbk5980AssetOnce("skin_n.bmp", 432054L, true);
+            copyBbk5980AssetOnce("skin_d.bmp", 59902L, true);
+            copyBbk5980AssetOnce("skin_o.bmp", 59902L, true);
+            copyBbk5980AssetOnce("icon.bmp", 2750L, true);
+            currentImageName = "BBK5980";
+            currentDiskReadOnly = false;
+            appendDebugLog("bbk5980 boot ready: data=" + currentRomPath
+                    + " flash=" + currentDiskPath);
+            appendBasicLog("BBK5980 词典资源: data_pc_dict_v1.bin + fls_pc_dict_v1.bin");
+            return true;
+        } catch (Exception e) {
+            appendDebugLog("bbk5980 boot failed: " + e.getMessage());
+            showMessage(e.getMessage());
+            return false;
+        }
+    }
+
+    private File copyBbk5980AssetOnce(String assetName, long expectedBytes,
+                                      boolean overwriteLengthMismatch) throws Exception {
+        return copyBbk5980AssetAsOnce(assetName, assetName, expectedBytes, overwriteLengthMismatch);
+    }
+
+    private File copyBbk5980AssetAsOnce(String assetName, String privateName, long expectedBytes,
+                                        boolean overwriteLengthMismatch) throws Exception {
+        File dir = new File(new File(getFilesDir(), "bundled"), BBK5980_PROFILE.assetDir);
+        if (!dir.exists() && !dir.mkdirs()) {
+            throw new IllegalStateException("Unable to create BBK5980 asset directory.");
+        }
+        File outFile = new File(dir, privateName);
+        if (outFile.exists()
+                && outFile.length() == expectedBytes
+                && (!overwriteLengthMismatch || outFile.length() > 0)) {
+            return outFile;
+        }
+        if (outFile.exists() && !overwriteLengthMismatch) {
+            return outFile;
+        }
+        try (InputStream in = getAssets().open(BBK5980_PROFILE.assetDir + "/" + assetName);
+             FileOutputStream out = new FileOutputStream(outFile)) {
+            copyStream(in, out);
+        }
+        return outFile;
     }
 
     private boolean prepareYuxingVcdBiosSelection() {
@@ -10761,6 +10864,7 @@ public final class MainActivity extends Activity {
     private float requestedFrameRateForDevice(DeviceProfile profile) {
         if (profile.machine == MACHINE_SB2K) return SB2K_REQUESTED_FRAME_RATE;
         if (isYuxingDevice(profile)) return YUXING_REQUESTED_FRAME_RATE;
+        if (profile.machine == MACHINE_BBK5980) return YUXING_REQUESTED_FRAME_RATE;
         return 0f;
     }
 
@@ -10776,6 +10880,10 @@ public final class MainActivity extends Activity {
 
     private boolean isBbkDevice() {
         return currentDevice != null && currentDevice.machine == MACHINE_BBK;
+    }
+
+    private boolean isBbk5980Device() {
+        return currentDevice != null && currentDevice.machine == MACHINE_BBK5980;
     }
 
     private void applyRequestedFrameRate(View root, float frameRate) {
@@ -11394,7 +11502,7 @@ public final class MainActivity extends Activity {
         finishVirtualPrinter(false);
         autoMouseSwitchDone = false;
         userSelectedInputMode = false;
-        if (isYuxingDevice(currentDevice)) {
+        if (isYuxingDevice(currentDevice) || isBbk5980Device()) {
             inputMode = MODE_KEYBOARD;
             if (modeButton != null) modeButton.setMode(inputMode);
             if (gamepadView != null) gamepadView.setMode(inputMode);
@@ -11955,6 +12063,23 @@ public final class MainActivity extends Activity {
     private synchronized void appendDebugLog(String message) {
         if (!isDebugBuild() || message == null || message.isEmpty()) return;
         appendLogLine(debugLogFile(), DEBUG_LOG_MAX_BYTES, "debug log", "APP " + message);
+    }
+
+    private void appendBbk5980DebugLog(String message) {
+        if (!isDebugBuild() || message == null || message.isEmpty()) return;
+        Log.d(TAG_BBK5980, message);
+        appendDebugLog("bbk5980 " + message);
+    }
+
+    private static String formatOneDecimal(float value) {
+        return String.format(Locale.US, "%.1f", value);
+    }
+
+    private static String bbk5980KeyLabel(int key) {
+        if (key >= 0 && key < BBK5980_KEYS.length) {
+            return BBK5980_KEYS[key].label;
+        }
+        return "NONE";
     }
 
     private synchronized void appendBasicLog(String message) {
@@ -12724,6 +12849,7 @@ public final class MainActivity extends Activity {
         if (machine == MACHINE_SB2K) return SB2K_PROFILE;
         if (machine == MACHINE_YUXING_98) return YUXING_98_PROFILE;
         if (machine == MACHINE_YUXING_VCD_PLAYER) return YUXING_VCD_PLAYER_PROFILE;
+        if (machine == MACHINE_BBK5980) return BBK5980_PROFILE;
         return BBK_PROFILE;
     }
 
@@ -12781,6 +12907,7 @@ public final class MainActivity extends Activity {
         boolean sb2k = ensureDir(new File(root, SB2K_PROFILE.userFolder));
         boolean yx = ensureDir(new File(root, YUXING_98_PROFILE.userFolder));
         boolean yxVcd = ensureDir(new File(root, YUXING_VCD_PLAYER_PROFILE.userFolder));
+        boolean bbk5980 = ensureDir(new File(root, BBK5980_PROFILE.userFolder));
         boolean nsf = ensureDir(new File(root, APU_NSF_USER_FOLDER));
         boolean screenshot = ensureDir(new File(root, SCREENSHOT_DIR));
         boolean recording = ensureDir(new File(root, SCREEN_RECORDING_DIR));
@@ -12792,6 +12919,7 @@ public final class MainActivity extends Activity {
         appendDebugLog("ensure user image dirs: root=" + root.getAbsolutePath()
                 + " publicAccess=" + hasPublicStorageAccess()
                 + " BBK=" + bbk + " SB2K=" + sb2k + " YX=" + yx + " YX-VCD=" + yxVcd
+                + " BBK5980=" + bbk5980
                 + " NSF=" + nsf + " screenshot=" + screenshot
                 + " recording=" + recording + " print=" + print
                 + " 8bit=" + eightBitMedia + " WAV=" + apuExport
@@ -12837,7 +12965,7 @@ public final class MainActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             new AlertDialog.Builder(this)
                     .setTitle("需要存储目录权限")
-                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD、NSF、WAV、LPC Lab、USERIMG、screenshot、screen recording、Print，并让导入镜像、画面、音频导出、LPC 导出和打印文件保存进入对应目录，需要授予“管理所有文件”权限。")
+                    .setMessage("为了自动创建 /sdcard/6502-Emulator/BBK、SB2K、YX、YX-VCD、BBK5980、NSF、WAV、LPC Lab、USERIMG、screenshot、screen recording、Print，并让导入镜像、画面、音频导出、LPC 导出和打印文件保存进入对应目录，需要授予“管理所有文件”权限。")
                     .setPositiveButton("去授权", (dialog, which) -> openManageStorageSettings())
                     .setNegativeButton("稍后", (dialog, which) ->
                             appendDebugLog("manage storage permission postponed"))
@@ -13266,14 +13394,28 @@ public final class MainActivity extends Activity {
     private void startEmulationThread() {
         if (emulationThread != null) return;
         final boolean sb2kMode = currentDevice.machine == MACHINE_SB2K;
+        final boolean bbk5980Mode = currentDevice.machine == MACHINE_BBK5980;
         emulationThread = new Thread(() -> {
             if (sb2kMode) {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
             }
             long nextFrame = System.nanoTime();
+            long nextBbk5980DiagAt = SystemClock.uptimeMillis() + 1000L;
+            int bbk5980DiagFrames = 0;
             while (running) {
                 if (nativeIsLoaded()) {
                     nativeStepFrame();
+                    if (bbk5980Mode && isDebugBuild()) {
+                        bbk5980DiagFrames++;
+                        long now = SystemClock.uptimeMillis();
+                        if (now >= nextBbk5980DiagAt) {
+                            appendBbk5980DebugLog("step frames=" + bbk5980DiagFrames
+                                    + " loaded=" + nativeIsLoaded()
+                                    + " image=" + currentImageName);
+                            bbk5980DiagFrames = 0;
+                            nextBbk5980DiagAt = now + 1000L;
+                        }
+                    }
                     nextFrame += EMULATION_FRAME_NS;
                     long sleepNs = nextFrame - System.nanoTime();
                     if (sleepNs > 0) {
@@ -13534,6 +13676,7 @@ public final class MainActivity extends Activity {
     }
 
     private KeySpec[] keyboardSpecs() {
+        if (isBbk5980Device()) return BBK5980_KEYS;
         if (isYuxingDevice(currentDevice)) return YUXING_KEYS;
         return currentDevice.machine == MACHINE_SB2K ? SB2K_KEYS : BBK_KEYS;
     }
@@ -15594,17 +15737,21 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static final class EmulatorView extends View {
-        private final int width = nativeFrameWidth();
-        private final int height = nativeFrameHeight();
-        private final int[] pixels = new int[width * height];
-        private final Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+    private final class EmulatorView extends View {
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final Paint previewFill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint previewStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF dest = new RectF();
         private final Rect previewSrc = new Rect();
         private final RectF previewDest = new RectF();
+        private final Rect bbk5980DownSrc = new Rect();
+        private final RectF bbk5980KeyDest = new RectF();
+        private int width = Math.max(1, nativeFrameWidth());
+        private int height = Math.max(1, nativeFrameHeight());
+        private int[] pixels = new int[width * height];
+        private Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        private Bitmap bbk5980SkinDown;
+        private int bbk5980PressedKey = -1;
         private Bitmap printerPreviewBitmap;
         private float printerPreviewFocusY;
         private boolean printerPreviewActive;
@@ -15616,6 +15763,7 @@ public final class MainActivity extends Activity {
             previewStroke.setStyle(Paint.Style.STROKE);
             previewStroke.setStrokeWidth(dpF(1));
             previewStroke.setColor(0x8898A8B9);
+            setHapticFeedbackEnabled(true);
         }
 
         void refreshFromNative() {
@@ -15623,6 +15771,7 @@ public final class MainActivity extends Activity {
         }
 
         void refreshFromNative(boolean onlyIfNew) {
+            ensureFrameBuffer();
             long frameSerial = 0;
             if (onlyIfNew) {
                 frameSerial = nativeFrameSerial();
@@ -15637,6 +15786,19 @@ public final class MainActivity extends Activity {
                 bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
                 invalidate();
             }
+        }
+
+        private void ensureFrameBuffer() {
+            int nextWidth = Math.max(1, nativeFrameWidth());
+            int nextHeight = Math.max(1, nativeFrameHeight());
+            if (nextWidth == width && nextHeight == height && bitmap != null && !bitmap.isRecycled()) {
+                return;
+            }
+            width = nextWidth;
+            height = nextHeight;
+            pixels = new int[width * height];
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            lastFrameSerial = -1;
         }
 
         void setPrinterPreview(Bitmap bitmap, float focusY, boolean active) {
@@ -15657,6 +15819,7 @@ public final class MainActivity extends Activity {
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             canvas.drawColor(Color.BLACK);
+            if (bitmap == null || bitmap.isRecycled()) return;
 
             float scale = Math.min((float) getWidth() / width, (float) getHeight() / height);
             float drawWidth = width * scale;
@@ -15665,7 +15828,153 @@ public final class MainActivity extends Activity {
             float top = (getHeight() - drawHeight) * 0.5f;
             dest.set(left, top, left + drawWidth, top + drawHeight);
             canvas.drawBitmap(bitmap, null, dest, paint);
+            drawBbk5980PressedKey(canvas);
             drawPrinterPreview(canvas);
+        }
+
+        boolean handleBbk5980Touch(MotionEvent event) {
+            int action = event.getActionMasked();
+            int pointerIndex = action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : 0;
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_MOVE) {
+                float x = event.getX(pointerIndex);
+                float y = event.getY(pointerIndex);
+                int key = bbk5980KeyAt(x, y);
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                    logBbk5980Touch("down", x, y, key);
+                }
+                if (key != bbk5980PressedKey) {
+                    bbk5980PressedKey = key;
+                    invalidate();
+                }
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+                float x = event.getX(pointerIndex);
+                float y = event.getY(pointerIndex);
+                int key = bbk5980PressedKey;
+                logBbk5980Touch("up", x, y, key);
+                bbk5980PressedKey = -1;
+                if (key >= 0) {
+                    appendBbk5980DebugLog("send key index=" + key
+                            + " label=" + bbk5980KeyLabel(key));
+                    nativeSetKey(key, true);
+                    nativeSetKey(key, false);
+                }
+                invalidate();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_CANCEL) {
+                bbk5980PressedKey = -1;
+                invalidate();
+                return true;
+            }
+            return true;
+        }
+
+        private void logBbk5980Touch(String phase, float x, float y, int key) {
+            RectF frame = currentFrameDest();
+            if (frame.isEmpty() || width <= 0 || height <= 0) {
+                appendBbk5980DebugLog("touch " + phase + " frame-empty x="
+                        + formatOneDecimal(x) + " y=" + formatOneDecimal(y)
+                        + " key=" + key + "/" + bbk5980KeyLabel(key));
+                return;
+            }
+            float skinX = (x - frame.left) * width / frame.width();
+            float skinY = (y - frame.top) * height / frame.height();
+            appendBbk5980DebugLog("touch " + phase
+                    + " screen=" + formatOneDecimal(x) + "," + formatOneDecimal(y)
+                    + " skin=" + formatOneDecimal(skinX) + "," + formatOneDecimal(skinY)
+                    + " frame=" + formatOneDecimal(frame.left) + "," + formatOneDecimal(frame.top)
+                    + "," + formatOneDecimal(frame.right) + "," + formatOneDecimal(frame.bottom)
+                    + " key=" + key + "/" + bbk5980KeyLabel(key));
+        }
+
+        private int bbk5980KeyAt(float x, float y) {
+            RectF frame = currentFrameDest();
+            if (!frame.contains(x, y) || width <= 0 || height <= 0) return -1;
+            float skinX = (x - frame.left) * width / frame.width();
+            float skinY = (y - frame.top) * height / frame.height();
+            for (int i = 0; i < BBK5980_SKIN_KEY_RECTS.length; i++) {
+                int[] r = BBK5980_SKIN_KEY_RECTS[i];
+                if (skinX >= r[0] && skinX <= r[2] && skinY >= r[1] && skinY <= r[3]) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private RectF currentFrameDest() {
+            if (!dest.isEmpty()) return dest;
+            float scale = Math.min((float) getWidth() / Math.max(1, width),
+                    (float) getHeight() / Math.max(1, height));
+            float drawWidth = width * scale;
+            float drawHeight = height * scale;
+            float left = (getWidth() - drawWidth) * 0.5f;
+            float top = (getHeight() - drawHeight) * 0.5f;
+            dest.set(left, top, left + drawWidth, top + drawHeight);
+            return dest;
+        }
+
+        private void drawBbk5980PressedKey(Canvas canvas) {
+            if (!isBbk5980Device() || bbk5980PressedKey < 0
+                    || bbk5980PressedKey >= BBK5980_SKIN_KEY_RECTS.length) {
+                return;
+            }
+            ensureBbk5980PressedSkin();
+            if (bbk5980SkinDown == null) return;
+            int[] r = BBK5980_SKIN_KEY_RECTS[bbk5980PressedKey];
+            bbk5980DownSrc.set(
+                    Math.max(0, Math.min(r[0], bbk5980SkinDown.getWidth())),
+                    Math.max(0, Math.min(r[1] - 220, bbk5980SkinDown.getHeight())),
+                    Math.max(0, Math.min(r[2], bbk5980SkinDown.getWidth())),
+                    Math.max(0, Math.min(r[3] - 220, bbk5980SkinDown.getHeight())));
+            if (bbk5980DownSrc.isEmpty()) return;
+
+            RectF frame = currentFrameDest();
+            bbk5980KeyDest.set(
+                    frame.left + r[0] * frame.width() / width,
+                    frame.top + r[1] * frame.height() / height,
+                    frame.left + r[2] * frame.width() / width,
+                    frame.top + r[3] * frame.height() / height);
+            canvas.drawBitmap(bbk5980SkinDown, bbk5980DownSrc, bbk5980KeyDest, paint);
+        }
+
+        private void ensureBbk5980PressedSkin() {
+            if (bbk5980SkinDown != null) return;
+            try (InputStream in = getAssets().open(BBK5980_PROFILE.assetDir + "/skin_d.bmp")) {
+                Bitmap decoded = BitmapFactory.decodeStream(in);
+                bbk5980SkinDown = makeBbk5980TransparentSkin(decoded);
+            } catch (Exception e) {
+                appendDebugLog("bbk5980 pressed skin missing: " + e.getMessage());
+            }
+        }
+
+        private Bitmap makeBbk5980TransparentSkin(Bitmap source) {
+            if (source == null) return null;
+            int bitmapWidth = source.getWidth();
+            int bitmapHeight = source.getHeight();
+            int[] values = new int[bitmapWidth * bitmapHeight];
+            source.getPixels(values, 0, bitmapWidth, 0, 0, bitmapWidth, bitmapHeight);
+            boolean changed = false;
+            for (int i = 0; i < values.length; i++) {
+                int color = values[i];
+                int red = Color.red(color);
+                int green = Color.green(color);
+                int blue = Color.blue(color);
+                if (red >= 235 && green <= 45 && blue >= 235) {
+                    values[i] = Color.TRANSPARENT;
+                    changed = true;
+                }
+            }
+            if (!changed) return source;
+            Bitmap result = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888);
+            result.setPixels(values, 0, bitmapWidth, 0, 0, bitmapWidth, bitmapHeight);
+            return result;
         }
 
         private void drawPrinterPreview(Canvas canvas) {
@@ -18191,6 +18500,47 @@ public final class MainActivity extends Activity {
             new KeySpec("N.", 0x63), new KeySpec("NEnt", 0x58, 1.25f)
     };
 
+    private static final KeySpec[] BBK5980_KEYS = {
+            new KeySpec("开关", 0), new KeySpec("菜单", 1),
+            new KeySpec("双解", 2), new KeySpec("十万", 3),
+            new KeySpec("中英", 4), new KeySpec("下载", 5),
+            new KeySpec("美音", 6), new KeySpec("英音", 7),
+
+            new KeySpec("1", 8), new KeySpec("2", 9),
+            new KeySpec("3", 10), new KeySpec("4", 11),
+            new KeySpec("5", 12), new KeySpec("6", 13),
+            new KeySpec("7", 14), new KeySpec("8", 15),
+            new KeySpec("9", 16), new KeySpec("0", 17),
+
+            new KeySpec("Q", 18), new KeySpec("W", 19),
+            new KeySpec("E", 20), new KeySpec("R", 21),
+            new KeySpec("T", 22), new KeySpec("Y", 23),
+            new KeySpec("U", 24), new KeySpec("I", 25),
+            new KeySpec("O", 26), new KeySpec("P", 27),
+            new KeySpec("空格", 28, 1.35f),
+
+            new KeySpec("A", 29), new KeySpec("S", 30),
+            new KeySpec("D", 31), new KeySpec("F", 32),
+            new KeySpec("G", 33), new KeySpec("H", 34),
+            new KeySpec("J", 35), new KeySpec("K", 36),
+            new KeySpec("L", 37),
+
+            new KeySpec("输入", 38, 1.2f), new KeySpec("Z", 39),
+            new KeySpec("X", 40), new KeySpec("C", 41),
+            new KeySpec("V", 42), new KeySpec("B", 43),
+            new KeySpec("N", 44), new KeySpec("M", 45),
+
+            new KeySpec("中英", 46), new KeySpec("帮助", 47),
+            new KeySpec("查询", 48), new KeySpec("插入", 49),
+            new KeySpec("修改", 50), new KeySpec("删除", 51),
+            new KeySpec("退出", 52), new KeySpec("回车", 53, 1.35f),
+            new KeySpec("←", 54), new KeySpec("→", 55),
+            new KeySpec("↑", 56), new KeySpec("↓", 57),
+            new KeySpec("上页", 58), new KeySpec("下页", 59),
+
+            new KeySpec("RESET", 60, 1.4f, KEY_TONE_GRAY)
+    };
+
     private static final KeyboardRow[] BBK_KEY_ROWS = {
             new KeyboardRow(12),
             new KeyboardRow(10),
@@ -18222,22 +18572,81 @@ public final class MainActivity extends Activity {
             new KeyboardRow(12, 0.04f, 0.04f)
     };
 
+    private static final KeyboardRow[] BBK5980_KEY_ROWS = {
+            new KeyboardRow(8, 0.06f, 0.06f),
+            new KeyboardRow(10),
+            new KeyboardRow(11),
+            new KeyboardRow(9, 0.045f, 0.045f),
+            new KeyboardRow(8, 0.065f, 0.065f),
+            new KeyboardRow(14),
+            new KeyboardRow(1, 0.38f, 0.38f)
+    };
+
     private static final int MAX_KEY_COUNT = Math.max(
-            Math.max(BBK_KEYS.length, SB2K_KEYS.length), YUXING_KEYS.length);
+            Math.max(Math.max(BBK_KEYS.length, SB2K_KEYS.length), YUXING_KEYS.length),
+            BBK5980_KEYS.length);
+
+    private static final int[][] BBK5980_SKIN_KEY_RECTS = buildBbk5980SkinKeyRects();
+
+    private static int[][] buildBbk5980SkinKeyRects() {
+        int[][] rects = new int[61][4];
+        for (int i = 0; i < 8; i++) {
+            rects[i] = new int[]{31 * i + 54, 225, 31 * i + 76, 243};
+        }
+        for (int i = 8; i < 18; i++) {
+            int k = i - 8;
+            rects[i] = new int[]{31 * k + 25, 249, 31 * k + 45, 270};
+        }
+        for (int i = 18; i < 29; i++) {
+            int k = i - 18;
+            rects[i] = new int[]{28 * k + 21, 271, 28 * k + 47, 291};
+        }
+        for (int i = 29; i < 37; i++) {
+            int k = i - 29;
+            rects[i] = new int[]{27 * k + 22, 296, 27 * k + 49, 315};
+        }
+        rects[37] = new int[]{241, 295, 266, 314};
+        for (int i = 38; i < 46; i++) {
+            int k = i - 38;
+            rects[i] = new int[]{29 * k + 21, 320, 29 * k + 47, 339};
+        }
+        for (int i = 46; i < 52; i++) {
+            int k = i - 46;
+            rects[i] = new int[]{27 * k + 21, 345, 27 * k + 49, 364};
+        }
+        rects[52] = new int[]{189, 345, 217, 364};
+        rects[53] = new int[]{216, 343, 268, 364};
+        rects[54] = new int[]{252, 319, 277, 340};
+        rects[55] = new int[]{289, 318, 315, 340};
+        rects[56] = new int[]{272, 294, 292, 320};
+        rects[57] = new int[]{272, 338, 294, 363};
+        rects[58] = new int[]{307, 294, 327, 320};
+        rects[59] = new int[]{307, 338, 327, 363};
+        rects[60] = new int[]{311, 236, 317, 241};
+        return rects;
+    }
 
     private final class GamepadView extends View {
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bitmapPaint = new Paint();
         private final Path path = new Path();
         private final RectF rect = new RectF();
         private final RectF modeSwitchRect = new RectF();
+        private final Rect bbk5980SkinSrc = new Rect();
+        private final Rect bbk5980DownSrc = new Rect();
+        private final RectF bbk5980SkinDst = new RectF();
+        private final RectF bbk5980KeyDst = new RectF();
         private final RectF[] keyRects;
         private final boolean[] activeKeys = new boolean[256];
         private final boolean[] hardwareKeys = new boolean[256];
         private int activeMask;
         private int mode = MODE_KEYBOARD;
         private int safeBottom;
+        private int bbk5980PressedKey = -1;
+        private Bitmap bbk5980SkinNormal;
+        private Bitmap bbk5980SkinDown;
         private boolean printerPreviewActive;
         private boolean leftMouseDown;
         private boolean middleMouseDown;
@@ -18259,6 +18668,8 @@ public final class MainActivity extends Activity {
             text.setTextAlign(Paint.Align.CENTER);
             text.setTypeface(Typeface.MONOSPACE);
             text.setFakeBoldText(true);
+            bitmapPaint.setFilterBitmap(false);
+            bitmapPaint.setDither(false);
         }
 
         void setMode(int mode) {
@@ -18295,6 +18706,7 @@ public final class MainActivity extends Activity {
                 if (activeKeys[i]) nativeSetKey(i, false);
                 activeKeys[i] = false;
             }
+            bbk5980PressedKey = -1;
             leftMouseDown = false;
             middleMouseDown = false;
             rightMouseDown = false;
@@ -18368,6 +18780,9 @@ public final class MainActivity extends Activity {
         }
 
         private boolean handleKeyboardTouch(MotionEvent event) {
+            if (isBbk5980Device()) {
+                return handleBbk5980SkinKeyboardTouch(event);
+            }
             int action = event.getActionMasked();
             int skipIndex = action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
             if (handleModeSwitchTouch(event, action)) {
@@ -18449,12 +18864,17 @@ public final class MainActivity extends Activity {
                 drawBbkKeyboard(canvas);
                 return;
             }
+            if (isBbk5980Device()) {
+                drawBbk5980SkinKeyboard(canvas);
+                return;
+            }
             KeySpec[] keys = keyboardSpecs();
             KeyboardRow[] rows = keyboardRows();
             float w = getWidth();
             float h = usableHeight();
             float gap = Math.max(dp(3), w * 0.006f);
             boolean sb2kKeyboard = currentDevice.machine == MACHINE_SB2K;
+            boolean modeSwitchAllowed = currentDevice.machine != MACHINE_BBK5980;
             float switchReserve = sb2kKeyboard ? Math.max(dp(30), Math.min(dp(38), h * 0.12f)) + gap : 0f;
             float keyH = (h - switchReserve - gap * (rows.length + 1f)) / (rows.length + 0.5f);
 
@@ -18479,10 +18899,159 @@ public final class MainActivity extends Activity {
             stroke.setColor(0xFF777F8C);
             stroke.setStrokeWidth(dp(2));
             text.setColor(Color.WHITE);
-            if (!sb2kKeyboard) {
+            if (!sb2kKeyboard && modeSwitchAllowed) {
                 layoutPanelModeSwitch(w, h);
                 drawPanelModeSwitch(canvas, false);
+            } else if (!modeSwitchAllowed) {
+                modeSwitchRect.setEmpty();
             }
+        }
+
+        private boolean handleBbk5980SkinKeyboardTouch(MotionEvent event) {
+            int action = event.getActionMasked();
+            int pointerIndex = action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : 0;
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_MOVE) {
+                int key = bbk5980SkinKeyAt(event.getX(pointerIndex), event.getY(pointerIndex));
+                if (key != bbk5980PressedKey) {
+                    bbk5980PressedKey = key;
+                    invalidate();
+                }
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                }
+                return true;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+                int key = bbk5980PressedKey;
+                bbk5980PressedKey = -1;
+                if (key >= 0) {
+                    nativeSetKey(key, true);
+                    nativeSetKey(key, false);
+                }
+                invalidate();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_CANCEL) {
+                bbk5980PressedKey = -1;
+                invalidate();
+                return true;
+            }
+            return true;
+        }
+
+        private void drawBbk5980SkinKeyboard(Canvas canvas) {
+            ensureBbk5980SkinBitmaps();
+            float w = getWidth();
+            float h = usableHeight();
+            if (bbk5980SkinNormal == null) {
+                fill.setColor(0xFF111719);
+                canvas.drawRect(0, 0, w, h, fill);
+                drawLabel(canvas, w * 0.5f, h * 0.5f, Math.min(dp(18), h * 0.16f), "BBK5980");
+                return;
+            }
+
+            bbk5980SkinSrc.set(0, 220, Math.min(360, bbk5980SkinNormal.getWidth()),
+                    Math.min(400, bbk5980SkinNormal.getHeight()));
+            float srcW = bbk5980SkinSrc.width();
+            float srcH = bbk5980SkinSrc.height();
+            float scale = Math.min(w / srcW, h / srcH);
+            float drawW = srcW * scale;
+            float drawH = srcH * scale;
+            float left = (w - drawW) * 0.5f;
+            float top = (h - drawH) * 0.5f;
+            bbk5980SkinDst.set(left, top, left + drawW, top + drawH);
+
+            canvas.drawBitmap(bbk5980SkinNormal, bbk5980SkinSrc, bbk5980SkinDst, bitmapPaint);
+            if (bbk5980PressedKey >= 0
+                    && bbk5980PressedKey < BBK5980_SKIN_KEY_RECTS.length
+                    && bbk5980SkinDown != null) {
+                int[] r = BBK5980_SKIN_KEY_RECTS[bbk5980PressedKey];
+                bbk5980DownSrc.set(
+                        Math.max(0, Math.min(r[0], bbk5980SkinDown.getWidth())),
+                        Math.max(0, Math.min(r[1] - 220, bbk5980SkinDown.getHeight())),
+                        Math.max(0, Math.min(r[2], bbk5980SkinDown.getWidth())),
+                        Math.max(0, Math.min(r[3] - 220, bbk5980SkinDown.getHeight())));
+                if (!bbk5980DownSrc.isEmpty()) {
+                    bbk5980KeyDst.set(
+                            bbk5980SkinDst.left + (r[0] - bbk5980SkinSrc.left) * scale,
+                            bbk5980SkinDst.top + (r[1] - bbk5980SkinSrc.top) * scale,
+                            bbk5980SkinDst.left + (r[2] - bbk5980SkinSrc.left) * scale,
+                            bbk5980SkinDst.top + (r[3] - bbk5980SkinSrc.top) * scale);
+                    canvas.drawBitmap(bbk5980SkinDown, bbk5980DownSrc, bbk5980KeyDst, bitmapPaint);
+                }
+            }
+        }
+
+        private void ensureBbk5980SkinBitmaps() {
+            if (bbk5980SkinNormal != null && bbk5980SkinDown != null) return;
+            if (bbk5980SkinNormal == null) {
+                bbk5980SkinNormal = decodeBbk5980AssetBitmap("skin_n.bmp");
+            }
+            if (bbk5980SkinDown == null) {
+                bbk5980SkinDown = decodeBbk5980AssetBitmap("skin_d.bmp");
+            }
+        }
+
+        private Bitmap decodeBbk5980AssetBitmap(String name) {
+            try (InputStream in = getAssets().open(BBK5980_PROFILE.assetDir + "/" + name)) {
+                Bitmap decoded = BitmapFactory.decodeStream(in);
+                return makeBbk5980TransparentSkin(decoded);
+            } catch (Exception e) {
+                appendDebugLog("bbk5980 skin bitmap missing: " + name + " " + e.getMessage());
+                return null;
+            }
+        }
+
+        private Bitmap makeBbk5980TransparentSkin(Bitmap source) {
+            if (source == null) return null;
+            int width = source.getWidth();
+            int height = source.getHeight();
+            int[] pixels = new int[width * height];
+            source.getPixels(pixels, 0, width, 0, 0, width, height);
+            boolean changed = false;
+            for (int i = 0; i < pixels.length; i++) {
+                if (isBbk5980TransparentPixel(pixels[i])) {
+                    pixels[i] = Color.TRANSPARENT;
+                    changed = true;
+                }
+            }
+            if (!changed) return source;
+            Bitmap result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            result.setPixels(pixels, 0, width, 0, 0, width, height);
+            return result;
+        }
+
+        private boolean isBbk5980TransparentPixel(int color) {
+            int red = Color.red(color);
+            int green = Color.green(color);
+            int blue = Color.blue(color);
+            return red >= 235 && green <= 45 && blue >= 235;
+        }
+
+        private int bbk5980SkinKeyAt(float x, float y) {
+            if (bbk5980SkinDst.isEmpty()) {
+                float w = getWidth();
+                float h = usableHeight();
+                float scale = Math.min(w / 360f, h / 180f);
+                float drawW = 360f * scale;
+                float drawH = 180f * scale;
+                bbk5980SkinDst.set((w - drawW) * 0.5f, (h - drawH) * 0.5f,
+                        (w + drawW) * 0.5f, (h + drawH) * 0.5f);
+            }
+            if (!bbk5980SkinDst.contains(x, y)) return -1;
+            float scaleX = bbk5980SkinDst.width() / 360f;
+            float scaleY = bbk5980SkinDst.height() / 180f;
+            float skinX = (x - bbk5980SkinDst.left) / scaleX;
+            float skinY = (y - bbk5980SkinDst.top) / scaleY + 220f;
+            for (int i = 0; i < BBK5980_SKIN_KEY_RECTS.length; i++) {
+                int[] r = BBK5980_SKIN_KEY_RECTS[i];
+                if (skinX >= r[0] && skinX <= r[2] && skinY >= r[1] && skinY <= r[3]) {
+                    return i;
+                }
+            }
+            return -1;
         }
 
         private void drawBbkKeyboard(Canvas canvas) {
@@ -18650,6 +19219,7 @@ public final class MainActivity extends Activity {
         }
 
         private KeyboardRow[] keyboardRows() {
+            if (isBbk5980Device()) return BBK5980_KEY_ROWS;
             if (isYuxingDevice(currentDevice)) return YUXING_KEY_ROWS;
             return currentDevice.machine == MACHINE_SB2K ? SB2K_KEY_ROWS : BBK_KEY_ROWS;
         }

@@ -443,9 +443,9 @@ VOWEL_FORMANTS = {
 
 PINYIN_PHRASES = {
     "我是盖瑞同学，你也喜欢步步高么？":
-        "wo3 shi4 gai4 rui4 tong2 xue2 ni3 ye3 xi3 huan1 bu4 bu4 gao1 me5",
+        "wo3 shi4 gai4 rui4 tong2 xue2 ni3 ye3 xi3 huan1 bu4 bu4 gao1 ma1",
     "我是盖瑞同学，你也喜欢步步高么":
-        "wo3 shi4 gai4 rui4 tong2 xue2 ni3 ye3 xi3 huan1 bu4 bu4 gao1 me5",
+        "wo3 shi4 gai4 rui4 tong2 xue2 ni3 ye3 xi3 huan1 bu4 bu4 gao1 ma1",
 }
 
 PINYIN_INITIALS = [
@@ -471,7 +471,10 @@ FINAL_UNITS = {
     "ang": [("a", 5), ("ng", 4)],
     "eng": [("e", 5), ("ng", 4)],
     "ong": [("o", 4), ("ng", 4)],
+    "er": [("e", 3), ("r", 4)],
+    "ia": [("i", 2), ("a", 5)],
     "ian": [("i", 2), ("a", 4), ("n", 3)],
+    "iang": [("i", 2), ("a", 4), ("ng", 4)],
     "iao": [("i", 2), ("a", 3), ("o", 4)],
     "ie": [("i", 2), ("e", 5)],
     "in": [("i", 5), ("n", 3)],
