@@ -44,8 +44,17 @@ target_compile_definitions(bbk_native PRIVATE
 )
 
 set_source_files_properties(ergo_core/LPC_D6_SYNTH.C ergo_core/LPC_PE_SYNTH.C PROPERTIES LANGUAGE C)
+set_source_files_properties(
+    bbk5980/390160.cpp
+    bbk5980/FileMapping.cpp
+    bbk5980/Keyboard.cpp
+    bbk5980/Memory.cpp
+    bbk5980/Ms37020.cpp
+    bbk5980/Sc691.cpp
+    bbk5980/bbk5980_core.cpp
+    PROPERTIES COMPILE_OPTIONS "-fsigned-char;-fwrapv;-fno-strict-aliasing")
 set_source_files_properties(bbk5980/Dmelp.cpp PROPERTIES
-    COMPILE_OPTIONS "-Wno-c++11-narrowing;-Wno-unknown-pragmas")
+    COMPILE_OPTIONS "-fsigned-char;-fwrapv;-fno-strict-aliasing;-Wno-c++11-narrowing;-Wno-unknown-pragmas")
 
 target_compile_options(bbk_native PRIVATE
     $<$<COMPILE_LANGUAGE:C>:-std=gnu11 -Wno-c23-extensions -Wno-dangling-else -Wno-parentheses -Wno-unused-variable -Wno-unused-function>

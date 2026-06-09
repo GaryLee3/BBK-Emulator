@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -12,6 +13,7 @@
 
 extern BYTE* pMemory;
 extern CPU_REGISTER CPU;
+extern BOOL SC691_IsSpeechStreaming();
 
 HINSTANCE g_hInstance = nullptr;
 RECT rtKey[MAX_KEY_NUM] = {};
@@ -33,7 +35,6 @@ constexpr int kLcdY = 45;
 constexpr int kLcdWidth = 159;
 constexpr int kLcdHeight = 96;
 constexpr int kAudioRate = 48000;
-constexpr int kAudioRingSamples = kAudioRate * 4;
 
 struct BmpImage {
     int width = 0;
@@ -49,13 +50,11 @@ struct BmpImage {
 std::mutex g_mutex;
 std::mutex g_audio_mutex;
 std::vector<uint32_t> g_frame(kFrameWidth * kFrameHeight, 0xFF101418u);
-std::vector<int16_t> g_audio_ring(kAudioRingSamples, 0);
+std::deque<int16_t> g_audio_queue;
 BmpImage g_skin_normal;
 BmpImage g_icon;
 RECT g_icon_rects[96] = {};
 BYTE g_icon_map[96] = {};
-int g_audio_read = 0;
-int g_audio_write = 0;
 bool g_loaded = false;
 bool g_icon_ready = false;
 uint32_t g_lcd_bg = 0xFF7C9A94u;
@@ -358,21 +357,15 @@ void render_frame() {
     draw_lcd();
 }
 
-void audio_push_48k(int16_t sample) {
-    const int next = (g_audio_write + 1) % kAudioRingSamples;
-    if (next == g_audio_read) {
-        g_audio_read = (g_audio_read + 1) % kAudioRingSamples;
-    }
-    g_audio_ring[g_audio_write] = sample;
-    g_audio_write = next;
-}
-
 void run_cpu_slice() {
     int pulses = 0;
-    int guard = 180000;
-    while (g_loaded && pulses < 2 && guard-- > 0) {
+    int guard = 1800000;
+    const bool speech_streaming = SC691_IsSpeechStreaming() != FALSE;
+    while (g_loaded && guard-- > 0) {
+        const int target_pulses = bIsHalt ? 2 : (speech_streaming ? 240 : 24);
+        if (pulses >= target_pulses) break;
         if (bIsHalt) {
-            if (!bIsSleep) MCU_SetTicks(100);
+            MCU_SetTicks(100);
             pulses++;
             continue;
         }
@@ -401,13 +394,25 @@ void LCD_SetCommand(int command) {
 
 void BBK5980_PushSpeechPcm(const short* samples, int sample_count, int sample_rate) {
     if (!samples || sample_count <= 0 || sample_rate <= 0) return;
-    std::lock_guard<std::mutex> lock(g_audio_mutex);
-    double src = 0.0;
+    const int output_count = std::max(1, static_cast<int>(
+            std::llround(static_cast<double>(sample_count) * kAudioRate / sample_rate)));
     const double step = static_cast<double>(sample_rate) / kAudioRate;
-    while (static_cast<int>(src) < sample_count) {
-        audio_push_48k(samples[static_cast<int>(src)]);
-        src += step;
+    std::vector<int16_t> converted;
+    converted.reserve(static_cast<size_t>(output_count));
+    for (int i = 0; i < output_count; ++i) {
+        const double src = i * step;
+        const int index = static_cast<int>(src);
+        if (index >= sample_count) break;
+        const int next = std::min(index + 1, sample_count - 1);
+        const double frac = src - index;
+        const double mixed = samples[index] + (samples[next] - samples[index]) * frac;
+        converted.push_back(static_cast<int16_t>(std::clamp(
+                static_cast<int>(std::lround(mixed)),
+                static_cast<int>(INT16_MIN),
+                static_cast<int>(INT16_MAX))));
     }
+    std::lock_guard<std::mutex> lock(g_audio_mutex);
+    g_audio_queue.insert(g_audio_queue.end(), converted.begin(), converted.end());
 }
 
 extern "C" int bbk5980_load(const char* data_path, const char* flash_path) {
@@ -442,7 +447,7 @@ extern "C" int bbk5980_load(const char* data_path, const char* flash_path) {
     bIsLcdPowerOff = FALSE;
     {
         std::lock_guard<std::mutex> audio_lock(g_audio_mutex);
-        g_audio_read = g_audio_write = 0;
+        g_audio_queue.clear();
     }
     g_loaded = true;
     render_frame();
@@ -455,6 +460,10 @@ extern "C" void bbk5980_unload() {
     if (g_loaded) {
         MEM_Destroy();
         g_loaded = false;
+    }
+    {
+        std::lock_guard<std::mutex> audio_lock(g_audio_mutex);
+        g_audio_queue.clear();
     }
     g_last_error = "BBK5980 unloaded.";
 }
@@ -507,9 +516,9 @@ extern "C" int bbk5980_read_audio(short* out, int max_samples) {
     if (!out || max_samples <= 0) return 0;
     std::lock_guard<std::mutex> lock(g_audio_mutex);
     int count = 0;
-    while (count < max_samples && g_audio_read != g_audio_write) {
-        out[count++] = g_audio_ring[g_audio_read];
-        g_audio_read = (g_audio_read + 1) % kAudioRingSamples;
+    while (count < max_samples && !g_audio_queue.empty()) {
+        out[count++] = g_audio_queue.front();
+        g_audio_queue.pop_front();
     }
     return count;
 }

@@ -74,6 +74,7 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -145,6 +146,8 @@ public final class MainActivity extends Activity {
     private static final int AUDIO_SOURCE_APU = 0;
     private static final int AUDIO_SOURCE_LPC = 1;
     private static final int AUDIO_SOURCE_DAC = 2;
+    private static final int HOME_ICONS_PER_PAGE = 6;
+    private static final int HOME_ICON_COLUMNS = 3;
     private static final long SB2K_AUDIO_PREROLL_MS = 180;
     private static final long SB2K_AUDIO_PREROLL_POLL_MS = 5;
     private static final String TAG_AUDIO = "BBKAudio";
@@ -2588,8 +2591,8 @@ public final class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.setPadding(dp(24), landscape ? dp(24) : dp(52), dp(24), landscape ? dp(18) : dp(24));
+        root.setGravity(Gravity.NO_GRAVITY);
+        root.setPadding(dp(18), landscape ? dp(20) : dp(46), dp(18), landscape ? dp(14) : dp(20));
         homeRoot.addView(root, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
@@ -2598,89 +2601,15 @@ public final class MainActivity extends Activity {
                 0xFF4AE283, landscape ? 18 : 20, true, Gravity.CENTER, true);
         brand.setAlpha(0.92f);
         LinearLayout.LayoutParams brandParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, landscape ? dp(38) : dp(46));
-        brandParams.topMargin = landscape ? dp(8) : dp(26);
+                LinearLayout.LayoutParams.MATCH_PARENT, landscape ? dp(34) : dp(42));
+        brandParams.topMargin = landscape ? dp(4) : dp(18);
         root.addView(brand, brandParams);
 
-        LinearLayout grid = new LinearLayout(this);
-        grid.setOrientation(LinearLayout.HORIZONTAL);
-        grid.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams gridParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        gridParams.topMargin = landscape ? dp(18) : dp(38);
-        root.addView(grid, gridParams);
-
-        LinearLayout bbkItem = makeHomeIcon(BBK_PROFILE.name, BBK_PROFILE.iconResId, landscape);
-        bbkItem.setOnClickListener(v -> showDeviceEmulator(BBK_PROFILE, true));
-        grid.addView(bbkItem, new LinearLayout.LayoutParams(
-                landscape ? dp(116) : dp(128),
-                landscape ? dp(156) : dp(184)));
-
-        LinearLayout sb2kItem = makeHomeIcon(SB2K_PROFILE.name, SB2K_PROFILE.iconResId, landscape);
-        sb2kItem.setOnClickListener(v -> showDeviceEmulator(SB2K_PROFILE, true));
-        LinearLayout.LayoutParams sb2kParams = new LinearLayout.LayoutParams(
-                landscape ? dp(116) : dp(128),
-                landscape ? dp(156) : dp(184));
-        sb2kParams.leftMargin = landscape ? dp(14) : dp(16);
-        grid.addView(sb2kItem, sb2kParams);
-
-        LinearLayout secondRow = new LinearLayout(this);
-        secondRow.setOrientation(LinearLayout.HORIZONTAL);
-        secondRow.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams secondRowParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        secondRowParams.topMargin = dp(18);
-        if (!landscape) {
-            root.addView(secondRow, secondRowParams);
-        }
-
-        LinearLayout yuxingItem = makeHomeIcon(YUXING_98_PROFILE.name, YUXING_98_PROFILE.iconResId, landscape);
-        yuxingItem.setOnClickListener(v -> showDeviceEmulator(YUXING_98_PROFILE, true));
-        LinearLayout.LayoutParams yuxingParams = new LinearLayout.LayoutParams(
-                landscape ? dp(116) : dp(128),
-                landscape ? dp(156) : dp(184));
-        if (landscape) {
-            yuxingParams.leftMargin = dp(14);
-            grid.addView(yuxingItem, yuxingParams);
-        } else {
-            secondRow.addView(yuxingItem, yuxingParams);
-        }
-        LinearLayout yuxingVcdItem = makeHomeIcon(
-                YUXING_VCD_PLAYER_PROFILE.name, YUXING_VCD_PLAYER_PROFILE.iconResId, landscape);
-        yuxingVcdItem.setOnClickListener(v -> showDeviceEmulator(YUXING_VCD_PLAYER_PROFILE, true));
-        LinearLayout.LayoutParams yuxingVcdParams = new LinearLayout.LayoutParams(
-                landscape ? dp(116) : dp(128),
-                landscape ? dp(156) : dp(184));
-        yuxingVcdParams.leftMargin = landscape ? dp(14) : dp(16);
-        if (landscape) {
-            grid.addView(yuxingVcdItem, yuxingVcdParams);
-        } else {
-            secondRow.addView(yuxingVcdItem, yuxingVcdParams);
-        }
-
-        LinearLayout thirdRow = new LinearLayout(this);
-        thirdRow.setOrientation(LinearLayout.HORIZONTAL);
-        thirdRow.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout bbk5980Item = makeHomeIcon(
-                BBK5980_PROFILE.name, BBK5980_PROFILE.iconResId, landscape);
-        bbk5980Item.setOnClickListener(v -> showDeviceEmulator(BBK5980_PROFILE, true));
-        LinearLayout.LayoutParams bbk5980Params = new LinearLayout.LayoutParams(
-                landscape ? dp(116) : dp(128),
-                landscape ? dp(156) : dp(184));
-        if (landscape) {
-            bbk5980Params.leftMargin = dp(14);
-            grid.addView(bbk5980Item, bbk5980Params);
-        } else {
-            LinearLayout.LayoutParams thirdRowParams = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            thirdRowParams.topMargin = dp(18);
-            root.addView(thirdRow, thirdRowParams);
-            thirdRow.addView(bbk5980Item, bbk5980Params);
-        }
-
-        View homeSpacer = new View(this);
-        root.addView(homeSpacer, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        HorizontalScrollView pager = makeHomeIconPager(landscape);
+        LinearLayout.LayoutParams pagerParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        pagerParams.topMargin = landscape ? dp(10) : dp(16);
+        root.addView(pager, pagerParams);
 
         LinearLayout footer = makeHomeFooter();
         root.addView(footer, new LinearLayout.LayoutParams(
@@ -2697,13 +2626,85 @@ public final class MainActivity extends Activity {
         return makeHomeIcon(label, iconResId, false);
     }
 
+    private HorizontalScrollView makeHomeIconPager(boolean landscape) {
+        HorizontalScrollView pager = new HorizontalScrollView(this);
+        pager.setHorizontalScrollBarEnabled(false);
+        pager.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        pager.setFillViewport(false);
+        pager.setSmoothScrollingEnabled(true);
+
+        LinearLayout pages = new LinearLayout(this);
+        pages.setOrientation(LinearLayout.HORIZONTAL);
+        pages.setGravity(Gravity.START | Gravity.TOP);
+        pager.addView(pages, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
+        ArrayList<DeviceProfile> profiles = new ArrayList<>();
+        Collections.addAll(profiles,
+                BBK_PROFILE,
+                SB2K_PROFILE,
+                YUXING_98_PROFILE,
+                YUXING_VCD_PLAYER_PROFILE,
+                BBK5980_PROFILE);
+
+        int pageWidth = homeIconPageWidth();
+        int pageCount = Math.max(1,
+                (profiles.size() + HOME_ICONS_PER_PAGE - 1) / HOME_ICONS_PER_PAGE);
+        for (int page = 0; page < pageCount; page++) {
+            LinearLayout pageView = new LinearLayout(this);
+            pageView.setOrientation(LinearLayout.VERTICAL);
+            pageView.setGravity(Gravity.START | Gravity.TOP);
+            LinearLayout.LayoutParams pageParams = new LinearLayout.LayoutParams(
+                    pageWidth, LinearLayout.LayoutParams.MATCH_PARENT);
+            if (page + 1 < pageCount) pageParams.rightMargin = dp(18);
+            pages.addView(pageView, pageParams);
+
+            int first = page * HOME_ICONS_PER_PAGE;
+            int rows = (HOME_ICONS_PER_PAGE + HOME_ICON_COLUMNS - 1) / HOME_ICON_COLUMNS;
+            for (int rowIndex = 0; rowIndex < rows; rowIndex++) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.START | Gravity.TOP);
+                LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT);
+                if (rowIndex > 0) rowParams.topMargin = landscape ? dp(6) : dp(10);
+                pageView.addView(row, rowParams);
+
+                for (int col = 0; col < HOME_ICON_COLUMNS; col++) {
+                    int index = first + rowIndex * HOME_ICON_COLUMNS + col;
+                    if (index >= profiles.size() || index >= first + HOME_ICONS_PER_PAGE) break;
+                    addHomeDeviceIcon(row, profiles.get(index), landscape, col);
+                }
+            }
+        }
+        return pager;
+    }
+
+    private void addHomeDeviceIcon(LinearLayout row, DeviceProfile profile,
+                                   boolean landscape, int column) {
+        LinearLayout item = makeHomeIcon(profile.name, profile.iconResId, true);
+        item.setOnClickListener(v -> showDeviceEmulator(profile, true));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                landscape ? dp(88) : dp(98),
+                landscape ? dp(112) : dp(130));
+        if (column > 0) params.leftMargin = landscape ? dp(8) : dp(10);
+        row.addView(item, params);
+    }
+
+    private int homeIconPageWidth() {
+        int screenWidth = getResources().getDisplayMetrics().widthPixels;
+        return Math.max(dp(280), screenWidth - dp(36));
+    }
+
     private LinearLayout makeHomeIcon(String label, int iconResId, boolean compact) {
         LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER_HORIZONTAL);
         item.setClickable(true);
         item.setFocusable(true);
-        item.setPadding(dp(8), dp(6), dp(8), dp(6));
+        item.setPadding(dp(4), dp(4), dp(4), dp(4));
 
         ImageView icon = new ImageView(this);
         icon.setImageResource(iconResId);
@@ -2711,19 +2712,19 @@ public final class MainActivity extends Activity {
         icon.setAdjustViewBounds(false);
         icon.setContentDescription(label);
         item.addView(icon, new LinearLayout.LayoutParams(
-                compact ? dp(92) : dp(116),
-                compact ? dp(108) : dp(142)));
+                compact ? dp(76) : dp(116),
+                compact ? dp(84) : dp(142)));
 
         TextView name = new TextView(this);
         name.setText(label);
         name.setTextColor(0xFFEAF0F4);
-        name.setTextSize(compact ? 12 : 14);
+        name.setTextSize(compact ? 11 : 14);
         name.setGravity(Gravity.CENTER);
         name.setMaxLines(2);
         name.setIncludeFontPadding(false);
         LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        nameParams.topMargin = compact ? dp(7) : dp(10);
+        nameParams.topMargin = compact ? dp(5) : dp(10);
         item.addView(name, nameParams);
         return item;
     }
@@ -10433,7 +10434,7 @@ public final class MainActivity extends Activity {
                 android.graphics.Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
                 safeBottom = Math.max(safeBottom, nav.bottom + dp(16));
             }
-            root.setPadding(dp(24), safeTop, dp(24), safeBottom);
+            root.setPadding(dp(18), safeTop, dp(18), safeBottom);
             return insets;
         });
         root.requestApplyInsets();
@@ -10657,7 +10658,7 @@ public final class MainActivity extends Activity {
             currentRomPath = copyBbk5980AssetAsOnce("data.bin", "data_pc_dict_v1.bin",
                             20L * 1024L * 1024L, true)
                     .getAbsolutePath();
-            currentDiskPath = copyBbk5980AssetAsOnce("fls.bin", "fls_pc_dict_v1.bin",
+            currentDiskPath = copyBbk5980AssetAsOnce("fls.bin", "fls_pc_dict_v5.bin",
                             2L * 1024L * 1024L, true)
                     .getAbsolutePath();
             copyBbk5980AssetOnce("data.bin", 20L * 1024L * 1024L, false);
@@ -10670,7 +10671,7 @@ public final class MainActivity extends Activity {
             currentDiskReadOnly = false;
             appendDebugLog("bbk5980 boot ready: data=" + currentRomPath
                     + " flash=" + currentDiskPath);
-            appendBasicLog("BBK5980 词典资源: data_pc_dict_v1.bin + fls_pc_dict_v1.bin");
+            appendBasicLog("BBK5980 词典资源: data_pc_dict_v1.bin + fls_pc_dict_v5.bin");
             return true;
         } catch (Exception e) {
             appendDebugLog("bbk5980 boot failed: " + e.getMessage());
@@ -10886,6 +10887,12 @@ public final class MainActivity extends Activity {
         return currentDevice != null && currentDevice.machine == MACHINE_BBK5980;
     }
 
+    private void stepBbk5980InputImmediately() {
+        if (isBbk5980Device() && running && nativeIsLoaded()) {
+            nativeStepFrame();
+        }
+    }
+
     private void applyRequestedFrameRate(View root, float frameRate) {
         if (android.os.Build.VERSION.SDK_INT < 35) {
             return;
@@ -10987,6 +10994,7 @@ public final class MainActivity extends Activity {
         int usage = hidUsageForKey(keyCode);
         if (usage >= 0) {
             nativeSetKey(usage, true);
+            stepBbk5980InputImmediately();
             if (gamepadView != null) gamepadView.setHardwareKey(usage, true);
             return true;
         }
@@ -13712,9 +13720,11 @@ public final class MainActivity extends Activity {
     private static final class AudioOutput implements Runnable {
         private static final int AUDIO_CHUNK_SAMPLES = 960;
         private static final int SB2K_AUDIO_CHUNK_SAMPLES = 480;
+        private static final int BBK5980_AUDIO_CHUNK_SAMPLES = 240;
         private final MainActivity activity;
         private final int sampleRate = nativeAudioSampleRate();
         private final boolean stableSb2kMode;
+        private final boolean bbk5980Mode;
         private final short[] apuBuffer = new short[AUDIO_CHUNK_SAMPLES];
         private final short[] speechBuffer = new short[AUDIO_CHUNK_SAMPLES];
         private final short[] dacBuffer = new short[AUDIO_CHUNK_SAMPLES];
@@ -13727,10 +13737,14 @@ public final class MainActivity extends Activity {
         AudioOutput(MainActivity activity, int machine) {
             this.activity = activity;
             stableSb2kMode = machine == MACHINE_SB2K;
+            bbk5980Mode = machine == MACHINE_BBK5980;
             int min = AudioTrack.getMinBufferSize(sampleRate,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT);
-            int bufferBytes = Math.max(min, sampleRate / 5 * 2);
+            int targetBytes = bbk5980Mode
+                    ? BBK5980_AUDIO_CHUNK_SAMPLES * 4 * 2
+                    : sampleRate / 5 * 2;
+            int bufferBytes = Math.max(min, targetBytes);
             audioTrack = buildTrack(bufferBytes);
         }
 
@@ -13776,9 +13790,11 @@ public final class MainActivity extends Activity {
         }
 
         private void runLegacy() {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+            int chunkSamples = bbk5980Mode ? BBK5980_AUDIO_CHUNK_SAMPLES : AUDIO_CHUNK_SAMPLES;
             while (active) {
-                int apu = nativeReadAudio(AUDIO_SOURCE_APU, apuBuffer, apuBuffer.length);
-                int speech = nativeReadAudio(AUDIO_SOURCE_LPC, speechBuffer, speechBuffer.length);
+                int apu = nativeReadAudio(AUDIO_SOURCE_APU, apuBuffer, chunkSamples);
+                int speech = nativeReadAudio(AUDIO_SOURCE_LPC, speechBuffer, chunkSamples);
                 int samples = Math.max(apu, speech);
                 if (samples > 0) {
                     mix(apu, speech, samples);
@@ -13786,7 +13802,7 @@ public final class MainActivity extends Activity {
                     continue;
                 }
                 try {
-                    Thread.sleep(3);
+                    Thread.sleep(bbk5980Mode ? 1 : 3);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;
@@ -13886,7 +13902,7 @@ public final class MainActivity extends Activity {
         }
 
         private AudioTrack buildTrack(int bufferBytes) {
-            return new AudioTrack.Builder()
+            AudioTrack.Builder builder = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_GAME)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -13897,8 +13913,11 @@ public final class MainActivity extends Activity {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build())
                     .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setBufferSizeInBytes(bufferBytes)
-                    .build();
+                    .setBufferSizeInBytes(bufferBytes);
+            if (bbk5980Mode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+            }
+            return builder.build();
         }
     }
 
@@ -18916,6 +18935,10 @@ public final class MainActivity extends Activity {
                 int key = bbk5980SkinKeyAt(event.getX(pointerIndex), event.getY(pointerIndex));
                 if (key != bbk5980PressedKey) {
                     bbk5980PressedKey = key;
+                    if (key >= 0) {
+                        nativeSetKey(key, true);
+                        MainActivity.this.stepBbk5980InputImmediately();
+                    }
                     invalidate();
                 }
                 if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -18924,12 +18947,7 @@ public final class MainActivity extends Activity {
                 return true;
             }
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
-                int key = bbk5980PressedKey;
                 bbk5980PressedKey = -1;
-                if (key >= 0) {
-                    nativeSetKey(key, true);
-                    nativeSetKey(key, false);
-                }
                 invalidate();
                 return true;
             }

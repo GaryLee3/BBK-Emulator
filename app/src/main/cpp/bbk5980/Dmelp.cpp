@@ -26,6 +26,12 @@
 #include	"stdhdr.h"
 #pragma		warning			(disable : 4305 4309)
 
+// The original LM5980 emulator was built as Win32, where `long` is 32 bits.
+// This MELP fixed-point decoder also type-puns `long*` over 16-bit RAM words,
+// so LP64 Android/macOS `long` would corrupt adjacent state and turn speech
+// into clipped noise. Keep this translation unit on Win32-width `long`.
+#define long int
+
 #define		PI				3.14159265
 #define		MELP_ROUND		0x00008000
 #define		MELP_ROUND3		0x00001000

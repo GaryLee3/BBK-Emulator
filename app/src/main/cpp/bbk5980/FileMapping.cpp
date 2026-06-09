@@ -53,6 +53,7 @@ void BBK5980_SetRomPaths(const char* dataPath, const char* flashPath) {
 
 BOOL MAP_Init() {
     g_mappings.clear();
+    g_mappings.reserve(4);
     return TRUE;
 }
 

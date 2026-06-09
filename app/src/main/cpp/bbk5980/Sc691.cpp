@@ -3,11 +3,12 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
 
-long start_decode_melp(short* output, long* p_freq);
+int start_decode_melp(short* output, int* p_freq);
 
 extern BOOL bIsHalt;
 
@@ -15,13 +16,20 @@ namespace {
 
 constexpr int kMaxMelpSamples = 0x80000;
 
+struct StreamToken {
+    BYTE byte = 0;
+    bool stop = false;
+};
+
 std::mutex g_mutex;
 std::condition_variable g_cv;
 std::thread g_thread;
 bool g_running = false;
-bool g_byte_ready = false;
-bool g_stop_decode = false;
+bool g_hard_stop = false;
+bool g_stop_command = false;
+bool g_speech_streaming = false;
 BYTE g_stream_byte = 0;
+std::deque<StreamToken> g_stream_queue;
 int g_byte_high_low = 1;
 int g_master_command = 0;
 int g_command_level = 0;
@@ -53,16 +61,20 @@ void decoder_loop() {
             if (!g_running) break;
         }
 
-        long freq = 0;
-        long length_bytes = start_decode_melp(g_speech.data(), &freq);
+        int freq = 0;
+        int length_bytes = start_decode_melp(g_speech.data(), &freq);
         if (length_bytes > 0 && freq > 0) {
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_speech_streaming = false;
+            }
             set_in_ready(FALSE);
             BOOL mcu_halt_flag = bIsHalt;
             bIsHalt = TRUE;
             BBK5980_PushSpeechPcm(g_speech.data(),
                                   static_cast<int>(length_bytes / sizeof(short)),
                                   static_cast<int>(freq));
-            long playback_ms = length_bytes * 500 / freq;
+            int playback_ms = length_bytes * 500 / freq;
             if (playback_ms > 0) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(playback_ms));
             }
@@ -71,6 +83,7 @@ void decoder_loop() {
         } else {
             std::unique_lock<std::mutex> lock(g_mutex);
             if (!g_running) break;
+            g_speech_streaming = false;
             g_cv.wait_for(lock, std::chrono::milliseconds(1));
         }
     }
@@ -82,16 +95,29 @@ short get_nbits(int bits) {
     std::unique_lock<std::mutex> lock(g_mutex);
     if (g_bits_left < bits) {
         g_melp_data <<= 8;
-        set_in_ready(TRUE);
-        g_cv.wait(lock, [] { return g_byte_ready || g_stop_decode || !g_running; });
-        if (g_stop_decode || !g_running) {
-            g_stop_decode = false;
+        if (g_stream_queue.empty()) {
+            set_in_ready(TRUE);
+            g_cv.wait(lock, [] {
+                return !g_stream_queue.empty() || g_hard_stop || !g_running;
+            });
+        }
+        if (g_hard_stop || !g_running) {
+            g_hard_stop = false;
+            g_stop_command = false;
+            g_speech_streaming = false;
+            g_stream_queue.clear();
             get_bits_init_locked();
             return -1;
         }
-        g_melp_data |= g_stream_byte;
+        StreamToken token = g_stream_queue.front();
+        g_stream_queue.pop_front();
+        if (token.stop) {
+            g_speech_streaming = false;
+            get_bits_init_locked();
+            return -1;
+        }
+        g_melp_data |= token.byte;
         g_bits_left += 8;
-        g_byte_ready = false;
     }
 
     unsigned short data = static_cast<unsigned short>(g_melp_data << (16 - g_bits_left));
@@ -109,8 +135,10 @@ void SC691_Reset() {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_byte_high_low = 1;
-        g_stop_decode = true;
-        g_byte_ready = false;
+        g_hard_stop = true;
+        g_stop_command = false;
+        g_speech_streaming = false;
+        g_stream_queue.clear();
         g_command_level = 0;
         g_param_count = 0;
         get_bits_init_locked();
@@ -137,8 +165,10 @@ BOOL SC691_Destroy() {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_running = false;
-        g_stop_decode = true;
-        g_byte_ready = true;
+        g_hard_stop = true;
+        g_stop_command = false;
+        g_speech_streaming = false;
+        g_stream_queue.clear();
     }
     g_cv.notify_all();
     if (g_thread.joinable()) {
@@ -159,8 +189,16 @@ void SC691_WriteCommand(BYTE data) {
             case 1: g_param_count = 6; break;
             case 2: g_param_count = 1; break;
             case 3: g_param_count = 2; break;
-            case 4: g_param_count = 1; g_stop_decode = false; break;
-            case 5: g_param_count = 1; g_stop_decode = true; break;
+            case 4:
+                g_param_count = 1;
+                g_stop_command = false;
+                g_speech_streaming = true;
+                break;
+            case 5:
+                g_param_count = 1;
+                g_stop_command = true;
+                g_speech_streaming = false;
+                break;
             case 10: g_param_count = 5; break;
             default: g_param_count = 1; break;
         }
@@ -168,7 +206,6 @@ void SC691_WriteCommand(BYTE data) {
         g_param_count--;
         if (g_param_count == 0) g_command_level = 0;
     }
-    g_cv.notify_all();
 }
 
 void SC691_WriteData(BYTE data) {
@@ -180,7 +217,13 @@ void SC691_WriteData(BYTE data) {
         } else {
             g_stream_byte = static_cast<BYTE>(g_stream_byte | (data & 0x0F));
             g_byte_high_low = 1;
-            g_byte_ready = true;
+            StreamToken token;
+            token.byte = g_stream_byte;
+            token.stop = g_stop_command;
+            if (g_stop_command) {
+                g_stop_command = false;
+            }
+            g_stream_queue.push_back(token);
             set_in_ready(FALSE);
         }
     }
@@ -196,6 +239,11 @@ BYTE SC691_ReadData() {
         set_out_ready(FALSE);
     }
     return ret;
+}
+
+BOOL SC691_IsSpeechStreaming() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_speech_streaming ? TRUE : FALSE;
 }
 
 BYTE SC691_Strobe(BYTE data, BOOL data_cmd, BOOL r_w) {
