@@ -8,9 +8,9 @@
 
 - 当前版本：`V1.0.5`。
 - 首页提供四个独立入口：`BBK Emulator`、`SB2K`、`裕兴98型学习机` 和 `裕兴VCD`。
-- BBK 使用 `assets/bbk-img-pack/`，内置 `bbk_bios10.nes` 和多张 `.IMG` / `.img` 镜像。
-- SB2K 使用 `assets/sb2k-img-pack/`，内置 `SB2K_BIOS.NES` 和多张 `.ima` 镜像。
-- 裕兴98型学习机使用 `assets/yuxing-98-pack/`，内置 `YX98.NES` 和 `.img` / `.ima` 镜像。
+- BBK 使用 `assets/bbk-img-pack/`，内置 `bbk_bios10.nes`、步步高 DEMO 演示系统、8 位机课堂和 Debug 诊断盘。
+- SB2K 使用 `assets/sb2k-img-pack/`，内置 `SB2K_BIOS.NES` 和 001 系统演示盘。
+- 裕兴98型学习机使用 `assets/yuxing-98-pack/`，内置 `YX98.NES`。
 - 裕兴 VCD 使用 `assets/yuxing-vcd-player-pack/`，内置 `YuxingVCD315.NES`；用户 `.bin` 镜像作为 VCD media 导入。
 - 首次进入机型时显示说明弹窗，不再提供 `仅启动 BIOS`、`选择内置磁盘`、`外部磁盘` 三个启动按钮。
 - `DISK` 是当前唯一镜像入口：可列出内置镜像，也可导入和管理用户从手机中选择的镜像。
@@ -101,7 +101,7 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
 
 ### BBK 可运行镜像开发
 
-仓库保留了官方开发系统镜像：
+如需使用官方开发系统，请自行准备镜像并放到本地路径
 
 - `bbk-img/步步高开发系统BASM_EDIT_DEBUG.IMG`
 
@@ -140,7 +140,7 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
 - `--variant cool`：正式炫酷版，不加载中文系统；固化已验证的公共初始化流程，重置 mapper 171 图形状态后冗余写入 pattern table 与全部 nametable，再显示像素艺术和音乐动画。
 - `--variant cool-diagnostic`：炫酷诊断版，保留橙、绿、青、红四套初始化方案循环。该版本用于后续定位 mapper 171 图形页、nametable、pattern table 或启动残留状态问题，不作为普通用户首选。
 
-当前内置了 `盖瑞演示2026_稳妥版.IMG`、`盖瑞演示2026_炫酷版.IMG` 和 `盖瑞演示2026_炫酷诊断版.IMG` 三个独立镜像；三者均为新生成镜像，不覆盖官方开发系统盘和其他原始镜像。`盖瑞演示2026.IMG` 同步为正式炫酷版，避免旧测试镜像残留造成误选。
+脚本生成的演示盘供本地调试使用，不随仓库分发。
 
 ## 目录结构
 
@@ -166,8 +166,7 @@ Android 升级安装只要求新的 `versionCode` 大于旧版本；`versionName
 │           │   │   ├── SB2K_BIOS.NES
 │           │   │   └── *.ima
 │           │   ├── yuxing-98-pack/
-│           │   │   ├── YX98.NES
-│           │   │   └── *.img / *.ima
+│           │   │   └── YX98.NES
 │           │   └── yuxing-vcd-player-pack/
 │           │       └── YuxingVCD315.NES
 │           ├── cpp/
@@ -269,6 +268,8 @@ BBK、裕兴98和裕兴 VCD 使用 handler 每 20 ms 刷新画面和指示灯。
 ## 软盘和文件
 
 ### 内置磁盘
+
+商业镜像请放在本地的 `bbk-img/`、`sb2k-img/` 等目录，通过 `DISK` 导入。Git 会忽略这些目录以及新增的 `.img`、`.ima`、`.imz` 文件。放入下列资源目录的额外镜像也会被 Git 忽略，但仍会打包进本机构建的 APK。
 
 `showDiskPicker()` 会枚举当前机型的 asset 目录：
 

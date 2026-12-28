@@ -36,10 +36,29 @@ private/release-signing/*
 *.keystore
 keystore.properties
 
-# Local source copy of legacy TF-card files. The APK-packaged BBK copy lives in
-# app/src/main/assets/bbk-img-pack/ and is intentionally tracked.
+# Local emulator sources and disk libraries
 /tfcard/
-
-# Local source copy of the SB2K emulator project. The APK-packaged SB2K images
-# live in app/src/main/assets/sb2k-img-pack/ and are intentionally tracked.
 /sb2k/
+/bbk-img/
+/sb2k-img/
+/yuxing-img/
+/yuxing-98-img/
+/yuxing-vcd-img/
+
+# Keep imported disks out of Git, including copies in Android assets.
+*.[iI][mM][gGaAzZ]
+/app/src/*/assets/bbk-img-pack/*
+/app/src/*/assets/sb2k-img-pack/*
+/app/src/*/assets/yuxing*-pack/*
+
+# Bundled firmware, startup demos, teaching disk and project diagnostics
+!/app/src/main/assets/bbk-img-pack/bbk_bios10.nes
+!/app/src/main/assets/sb2k-img-pack/SB2K_BIOS.NES
+!/app/src/main/assets/yuxing-98-pack/YX98.NES
+!/app/src/main/assets/yuxing-vcd-player-pack/YuxingVCD315.NES
+!/app/src/main/assets/bbk-img-pack/步步高DEMO演示系统.IMG
+!/app/src/main/assets/bbk-img-pack/8位机课堂-6502与红白机硬核原理解析.IMG
+!/app/src/main/assets/bbk-img-pack/Debug诊断盘2026.IMG
+!/app/src/main/assets/sb2k-img-pack/001_系统演示DEMO_随机赠送.ima
+!/diagnostics/SB2K_DIAG.ima
+!/diagnostics/SB2K_*_DIAG.ima
